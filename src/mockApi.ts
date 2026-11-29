@@ -2229,6 +2229,12 @@ const isTrashed = (id: string) => {
       current: '0.25.0',
       latest: '0.26.0',
       asset: { name: 'test-tool-Setup-0.26.0-x64.exe', size: 125000000, url: 'https://example.com/x.exe' },
+      /*
+       * v0.73.1：真实 updater 一定会带 integrity（取 latest.yml 的结果）。
+       * 预览模拟的是**正常网络**（ok: true），否则一进设置页就挂着一条警告，
+       * 反而误导人。想看警告长什么样，把 ok 改成 false 跑一次 preview 即可。
+       */
+      integrity: { ok: true, message: '' },
       notes: '预览模式：这是模拟的更新说明。',
       publishedAt: new Date().toISOString()
     }),

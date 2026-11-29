@@ -256,7 +256,22 @@ export default function SettingsPage({ boot, onChanged }: Props) {
       setUpdateInfo(res);
       if (res.hasNew) {
         setUpdateState('found');
-        toast(res.cached ? `发现新版本 v${res.latest}（缓存）` : `发现新版本 v${res.latest}`);
+        /*
+         * v0.73.1：完整性拿不到就别只说「发现新版本」。
+         *
+         * 用户的真实遭遇：检查更新提示有新版本，点下载却报
+         * 「没有拿到官方 latest.yml 的 sha512」，看着像平台坏了。
+         * 真正原因是**取 latest.yml 失败**——它的下载地址会 302 到
+         * release-assets.githubusercontent.com，那个域名在部分网络下不可达
+         * （而 github.com 可达，所以「能检查到新版本」）。
+         *
+         * 所以这里把原因直接说出来，并且说明「可以手动下」。
+         */
+        if (res.integrity && !res.integrity.ok) {
+          toast('发现新版本 v' + res.latest + '，但更新校验文件取不到：' + (res.integrity.message || '未知原因'), 'warning');
+        } else {
+          toast(res.cached ? `发现新版本 v${res.latest}（缓存）` : `发现新版本 v${res.latest}`);
+        }
       } else {
         setUpdateState('latest');
         toast(res.cached ? '已是最新版本（缓存）' : '已是最新版本');
@@ -272,6 +287,21 @@ export default function SettingsPage({ boot, onChanged }: Props) {
   const doDownloadUpdate = async () => {
     if (!updateInfo || !updateInfo.asset) {
       toast('没有可下载的安装包', 'error');
+      return;
+    }
+    /*
+     * v0.73.1：先看校验文件拿到没有，再决定要不要下。
+     *
+     * 以前是直接下，被后端以「没有拿到 sha512」拒绝，用户看到的是
+     * 「没有 SHA512」——而真正的失败发生在**更早一步**（取 latest.yml）。
+     * 那种报错会让人以为平台有 bug，实际是网络访问不了 GitHub 的资源域名。
+     * 这里提前拦住并把真正原因和「怎么手动更新」一起说清。
+     */
+    if (updateInfo.integrity && !updateInfo.integrity.ok) {
+      const why = updateInfo.integrity.message || '未知原因';
+      setUpdateState('failed');
+      setUpdateError('拿不到官方校验文件（latest.yml）：' + why + '。可以手动下载安装包。');
+      toast('拿不到校验文件，已停止下载：' + why, 'error');
       return;
     }
     setUpdateState('downloading');
@@ -1396,6 +1426,36 @@ export default function SettingsPage({ boot, onChanged }: Props) {
 
           {updateState === 'found' && updateInfo ? (
             <div style={{ marginTop: 10 }}>
+              {/*
+                v0.73.1：校验文件拿不到时，在按钮**之前**就说清楚。
+                否则用户点下去才失败，且失败原因是二手的（「没有 sha512」）。
+              */}
+              {updateInfo.integrity && !updateInfo.integrity.ok ? (
+                <div
+                  style={{
+                    marginBottom: 8,
+                    padding: '8px 10px',
+                    background: 'var(--warn-bg, #fffbe6)',
+                    border: '1px solid var(--warn-line, #ffe58f)',
+                    borderRadius: 6,
+                    fontSize: 12,
+                    lineHeight: 1.7,
+                    color: 'var(--text-2)'
+                  }}
+                >
+                  <div style={{ marginBottom: 2 }}>
+                    ⚠ 取不到官方校验文件（latest.yml），无法校验安装包完整性，所以不能自动下载。
+                  </div>
+                  <div style={{ opacity: 0.85 }}>原因：{updateInfo.integrity.message || '未知'}</div>
+                  <div style={{ marginTop: 4, opacity: 0.85 }}>
+                    常见原因是网络访问不了 GitHub 的资源域名（它的下载地址会跳转到
+                    release-assets.githubusercontent.com）。可以挂代理重试，或者到 Releases 页面手动下载：
+                  </div>
+                  <div className="mono" style={{ marginTop: 2, fontSize: 11.5, wordBreak: 'break-all' }}>
+                    https://github.com/1148872017/test-tool/releases/latest
+                  </div>
+                </div>
+              ) : null}
               {updateInfo.notes ? <div className="update-notes">{updateInfo.notes.slice(0, 600)}</div> : null}
               <Button type="primary" size="small" style={{ marginTop: 8 }} onClick={doDownloadUpdate}>
                 下载 v{updateInfo.latest}
