@@ -1,5 +1,6 @@
 import React from 'react';
 import { Input, InputNumber, Modal, Select, Switch, Tag } from 'antd';
+import { DIALOG_W } from '../../dialogWidth';
 import { elementOptions, locatorModeShort } from './brickHelpers';
 import ElementCountTip from './ElementCountTip';
 import { msHint } from '../../../shared/uiActions';
@@ -45,7 +46,7 @@ export default function ActionParamModal(props: Props) {
       cancelText="取消"
       onOk={onOk}
       onCancel={onCancel}
-      width={480}
+      width={DIALOG_W.sm}
     >
       {action.desc ? (
         <div className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
@@ -58,7 +59,7 @@ export default function ActionParamModal(props: Props) {
         const label = (
           <div style={LABEL}>
             {p.label || p.key}
-            {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+            {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
           </div>
         );
 
@@ -75,7 +76,7 @@ export default function ActionParamModal(props: Props) {
               <ElementCountTip elements={elements}>
                 <div style={LABEL}>
                   {p.label || p.key}
-                  {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+                  {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
                   {filled ? (
                     <span
                       className="muted"
@@ -87,7 +88,7 @@ export default function ActionParamModal(props: Props) {
                 </div>
               </ElementCountTip>
               {!pageId ? (
-                <div style={{ fontSize: 12, color: '#d46b08', marginBottom: 4 }}>
+                <div style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 4 }}>
                   先在上面选页面，元素下拉才有内容
                 </div>
               ) : null}
@@ -183,7 +184,7 @@ export default function ActionParamModal(props: Props) {
       })}
 
       {error ? (
-        <div style={{ color: '#cf1322', fontSize: 12, marginTop: 4 }}>{error}</div>
+        <div style={{ color: 'var(--danger)', fontSize: 12, marginTop: 4 }}>{error}</div>
       ) : null}
     </Modal>
   );

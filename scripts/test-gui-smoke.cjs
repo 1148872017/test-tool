@@ -16,8 +16,12 @@
  * 产物不在会自动构建一次（`node scripts/build.mjs -- --preview`），换台干净机器也能直接跑。
  *
  * 用法：
- *   node scripts/test-gui-smoke.cjs                 # 建议由 run-unit 当普通套件跑
+ *   node scripts/test-gui-smoke.cjs                 # 归属 env 档（要本机 chromium + 构建产物）
+ *   npm run test:one -- test-gui-smoke.cjs          # 只跑这一套
  *   $env:CHROME_PATH="D:\...\chrome.exe"; node scripts/test-gui-smoke.cjs   # 指定浏览器
+ *
+ * 为什么不放 unit 档（T11）：它会起 HTTP 服务 + 无头 chromium，还要本机 ms-playwright 缓存，
+ * 干净机器上必然红；而 unit 档的契约是「不设任何环境变量也必须全绿」。
  *
  * 退出码：0 全通过 / 1 有失败（包括「预览产物构建失败」「找不到 chromium」）
  */
@@ -76,64 +80,27 @@ function expectedRoutes() {
 /* 预览产物：不在**或已过期**就构建一次（不许静默跳过）                  */
 /* ------------------------------------------------------------------ */
 
-/**
- * 递归取一个目录里最新的文件修改时间。
- *
- * v0.70 加的：这里原来只判断「产物存不存在」，不看新旧 ——
- * 于是改了 src/ 或 shared/ 但没重建 preview 时，GUI 冒烟会拿**旧产物**去跑，
- * 结果是假红（源码已改、断言跟着改，产物还是老的）甚至假绿（新代码有 bug 但旧产物能过）。
- * 实测踩到过一次：交换侧栏两项后，测试期望是新顺序、实际读到旧产物，报「第 3 项期望测试执行，实际接口记录」。
+/*
+ * 新鲜度判据在 scripts/lib/artifacts.cjs（与 test-bundle 共用一份）。
+ * 为什么不能再各写一套：这里原来只判「产物存不存在 + 比 src 老就重建」，只在本地生效；
+ * test-bundle 那边是「存在即通过」，于是同一件事两个说法 —— 一边重建、一边拿旧包全绿。
  */
-function newestMtime(dir) {
-  let newest = 0;
-  const walk = (p) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(p, { withFileTypes: true });
-    } catch (e) {
-      return;
-    }
-    for (const e of entries) {
-      const full = path.join(p, e.name);
-      if (e.isDirectory()) {
-        if (e.name === 'node_modules' || e.name === 'assets') continue;
-        walk(full);
-      } else {
-        try {
-          const t = fs.statSync(full).mtimeMs;
-          if (t > newest) newest = t;
-        } catch (e2) {
-          /* 读不到就算了，不影响判断 */
-        }
-      }
-    }
-  };
-  walk(dir);
-  return newest;
-}
+const { checkStale } = require('./lib/artifacts.cjs');
+/*
+ * 只拿 preview.js 当时间基准：preview.html / styles.css 是 copyFileSync 复制过来的，
+ * Windows 会把源文件的 mtime 一起复制，重建完看着还是旧的（详见 lib/artifacts.cjs）。
+ */
+const PREVIEW_ARTIFACTS = ['dist/preview/preview.js'];
 
 function ensurePreviewBuild() {
   const js = path.join(FIX_DIR, 'preview.js');
   const html = path.join(FIX_DIR, HTML);
   const exists = fs.existsSync(js) && fs.existsSync(html);
 
-  let stale = false;
-  if (exists) {
-    // 产物时间 vs 源码时间：源码更新过就重建
-    const builtAt = Math.min(fs.statSync(js).mtimeMs, fs.statSync(html).mtimeMs);
-    const srcAt = Math.max(
-      newestMtime(path.join(ROOT, 'src')),
-      newestMtime(path.join(ROOT, 'shared')),
-      fs.existsSync(path.join(ROOT, 'src', 'styles.css'))
-        ? fs.statSync(path.join(ROOT, 'src', 'styles.css')).mtimeMs
-        : 0
-    );
-    stale = srcAt > builtAt;
-    if (stale) console.log('  [build] 源码比 dist/preview 新，先重建（避免拿旧产物测出假结果）…');
-  }
-
-  if (exists && !stale) return true;
-  if (!exists) console.log('  [build] dist/preview 不完整，先跑一次 preview 构建…');
+  const before = checkStale({ artifacts: PREVIEW_ARTIFACTS });
+  if (exists && !before.stale) return true;
+  if (exists) console.log('  [build] ' + before.reason + '，先重建（避免拿旧产物测出假结果）…');
+  else console.log('  [build] dist/preview 不完整，先跑一次 preview 构建…');
 
   const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'build.mjs'), '--', '--preview'], {
     cwd: ROOT,
@@ -145,6 +112,10 @@ function ensurePreviewBuild() {
     return '预览构建失败（exit=' + r.status + '）：先手工跑 node scripts/build.mjs -- --preview 看报错';
   }
   if (!fs.existsSync(js)) return '预览构建跑完了但没有 dist/preview/preview.js';
+
+  // 构建完再判一次：构建脚本漏更新某个产物时，这里必须拦下来，不能带着半新半旧的产物去跑
+  const after = checkStale({ artifacts: PREVIEW_ARTIFACTS });
+  if (after.stale) return '预览构建跑完了但产物仍然过期（' + after.reason + '）';
   return true;
 }
 
@@ -452,7 +423,13 @@ async function main() {
 
     /* ---------- 4. 表格分页 ---------- */
     currentStep = '表格分页';
-    /* 预览 mock 每个集合只有几条，先在页面里用 mock API 灌到 60+，分页才会出现 */
+    /*
+     * 预览 mock 每个集合只有几条，先在页面里用 mock API 灌到 60+，分页才会出现。
+     *
+     * 注意 `records()` 的返回形状：v0.73 起是 `{items, total, truncated}`（U5：`LIMIT 5000` 不能再冒充全集），
+     * 之前是裸数组。这里两种都认 —— 页面内联代码里没法 require 共用工具，
+     * 写成「数组就用数组、有 items 就取 items」，免得两边的迁移顺序一错就整套假红。
+     */
     const seeded = await page.evaluate(async () => {
       for (let i = 1; i <= 60; i++) {
         await window.api.saveRecord({
@@ -462,7 +439,9 @@ async function main() {
           favorite: false
         });
       }
-      return (await window.api.records('sites')).length;
+      const listed = await window.api.records('sites');
+      const items = Array.isArray(listed) ? listed : (listed && listed.items) || [];
+      return items.length;
     });
     record('预览数据可灌入（sites 现有 ' + seeded + ' 条）', seeded >= 61, '只有 ' + seeded + ' 条');
 
@@ -495,7 +474,10 @@ async function main() {
 
     /* ---------- 5. 表单保存 ---------- */
     currentStep = '表单保存';
-    const beforeSave = await page.evaluate(async () => (await window.api.records('sites')).length);
+    const beforeSave = await page.evaluate(async () => {
+      const listed = await window.api.records('sites');
+      return (Array.isArray(listed) ? listed : (listed && listed.items) || []).length;
+    });
     await page.click('.pg-actions button:has-text("新增")', { timeout: 8000 });
     await page.waitForSelector('.ant-modal-wrap:visible', { timeout: 8000 });
     await sleep(400);
@@ -510,11 +492,14 @@ async function main() {
     await sleep(150);
     await page.click('.ant-modal-wrap:visible .ant-modal-footer .ant-btn-primary', { timeout: 8000 });
     await sleep(1300);
-    const afterSave = await page.evaluate(async () => ({
-      msgs: [...document.querySelectorAll('.ant-message-notice-content')].map((e) => (e.innerText || '').trim()),
-      total: (await window.api.records('sites')).length,
-      rows: [...document.querySelectorAll('.ant-table-tbody tr.ant-table-row td')].map((e) => (e.innerText || '').trim())
-    }));
+    const afterSave = await page.evaluate(async () => {
+      const listed = await window.api.records('sites');
+      return {
+        msgs: [...document.querySelectorAll('.ant-message-notice-content')].map((e) => (e.innerText || '').trim()),
+        total: (Array.isArray(listed) ? listed : (listed && listed.items) || []).length,
+        rows: [...document.querySelectorAll('.ant-table-tbody tr.ant-table-row td')].map((e) => (e.innerText || '').trim())
+      };
+    });
     afterSave.openModals = await visibleModalCount(page);
     record('保存后弹窗关闭', afterSave.openModals === 0, '还有 ' + afterSave.openModals + ' 个弹窗');
     record('保存后提示「已新增」', afterSave.msgs.join('|').indexOf('已新增') >= 0, afterSave.msgs.join('|'));

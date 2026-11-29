@@ -31,6 +31,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { StringDecoder } = require('string_decoder');
 const { buildTaskkillArgs } = require('../shared/codelab');
 const { buildCmdExeInvocation } = require('../shared/shell-safety');
 
@@ -63,6 +64,44 @@ function killTree(proc) {
   } catch (e) {
     return false;
   }
+}
+
+/**
+ * killTree 的可等待版本（退出流程用）。
+ *
+ * 为什么需要「等」：taskkill 本身是异步进程，`spawn` 完立刻 app.exit() 的话
+ * taskkill 还没把树杀干净，主进程就没了 —— 可见结果和没杀一样（下次启动照样占文件）。
+ *
+ * 上限 5 秒：退出流程宁可放行也不能挂死（taskkill 在杀软/网络盘上偶尔会卡）。
+ * @param {import('child_process').ChildProcess} proc
+ * @returns {Promise<boolean>}
+ */
+function killTreeAsync(proc) {
+  return new Promise((resolve) => {
+    if (!proc || !proc.pid) return resolve(false);
+    try {
+      if (process.platform !== 'win32') {
+        proc.kill('SIGKILL');
+        return resolve(true);
+      }
+      const args = buildTaskkillArgs(proc.pid);
+      if (!args.length) return resolve(false);
+      const tk = spawn('taskkill', args, { windowsHide: true });
+      let settled = false;
+      const done = (v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(v);
+      };
+      const timer = setTimeout(() => done(true), 5000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      tk.on('error', () => done(false));
+      tk.on('close', () => done(true));
+    } catch (e) {
+      resolve(false);
+    }
+  });
 }
 
 /** 当前正在跑的进程（id → { proc, timer }） */
@@ -135,8 +174,40 @@ function detect(name) {
  *   3. 从 PATH 里的 java 反推（java.exe 在 {JAVA_HOME}/bin/java.exe）
  */
 /**
+ * 从目录名 / 版本串里解析 JDK 版本（M7）。
+ *
+ * 为什么不能用一条 `/(?:jdk-?)(\d+)/` 了事：
+ *   JDK 8 的目录名是 `jdk1.8.0_371` —— 老正则取到的是**1**，
+ *   于是「按 pom.xml 要 8 选 JAVA_HOME」永远匹配不上（要么用错 JDK，
+ *   要么退回到 JAVA_HOME 环境变量的旧版本 → 编译报「无效的目标发行版」）。
+ *
+ * 输出可比较的 {major, minor}：
+ *   jdk1.8.0_371  → {8, 0}   （1.x 是 JDK 8 及以前的老命名，major 取第二段）
+ *   1.8.0_371     → {8, 0}
+ *   jdk-17        → {17, 0}
+ *   jdk-17.0.12   → {17, 0}  （Java 9 起是 feature 版本，第二个数是 interim，通常 0）
+ *   jdk-11.0.2    → {11, 0}
+ *   17.0.1+12     → {17, 0}  （build 号不要）
+ *   jdk8u371      → {8, 0}
+ *
+ * @param {string} name
+ * @returns {{major: number, minor: number}}
+ */
+function parseJdkVersion(name) {
+  const s = String(name === undefined || name === null ? '' : name).trim();
+  const m = /(\d+)(?:[._\-](\d+))?(?:[._\-](\d+))?/.exec(s);
+  if (!m) return { major: 0, minor: 0 };
+  const first = Number(m[1]);
+  const second = m[2] === undefined ? 0 : Number(m[2]);
+  const third = m[3] === undefined ? 0 : Number(m[3]);
+  // 1.8.0_x 这种老命名：真正的 feature 版本在第二段
+  if (first === 1 && m[2] !== undefined) return { major: second, minor: third };
+  return { major: first, minor: second };
+}
+
+/**
  * 找所有已安装的 JDK。
- * @returns {{version: string, home: string}[]} 按版本降序
+ * @returns {{version: number, major: number, minor: number, home: string, name: string}[]} 按版本降序
  */
 function listJdks() {
   const roots = ['D:\\Java', 'C:\\Program Files\\Java', 'C:\\Program Files\\Eclipse Adoptium', 'C:\\Program Files\\Microsoft'];
@@ -153,13 +224,24 @@ function listJdks() {
       const home = path.join(root, ent.name);
       const javaExe = path.join(home, 'bin', 'java.exe');
       if (!fs.existsSync(javaExe)) continue;
-      // 从目录名猜版本：jdk-17 / jdk1.8.0_371 / jdk-17.0.12
-      const m = /(?:jdk-?)(\d+)(?:\.(\d+))?/i.exec(ent.name);
-      const major = m ? Number(m[1]) : 0;
-      out.push({ version: major, home, name: ent.name });
+      // 从目录名猜版本：jdk-17 / jdk1.8.0_371 / jdk-17.0.12 / jdk-11.0.2
+      const v = parseJdkVersion(ent.name);
+      /**
+       * version 保持数字（界面里 `JDK ${j.version}` 直接显示，改成对象会显示 [object Object]），
+       * major/minor 是给比较和匹配用的成对字段。
+       */
+      out.push({ version: v.major, major: v.major, minor: v.minor, home, name: ent.name });
     }
   }
-  return out.sort((a, b) => b.version - a.version);
+  /**
+   * 同版本里把 jdk- 排在 jre- 前面：Maven 要的是 JDK（javac），
+   * 只装了 JRE 的目录给了它，编译一样会失败（顺带说明，这里不硬过滤，
+   * 因为有些机器目录名就叫 jre 但其实是完整 JDK）。
+   */
+  const rank = (j) => (/^jre/i.test(String(j.name)) ? 1 : 0);
+  return out.sort(
+    (a, b) => b.major - a.major || b.minor - a.minor || rank(a) - rank(b) || String(a.name).localeCompare(String(b.name))
+  );
 }
 
 /**
@@ -174,9 +256,10 @@ function listJdks() {
 function detectJavaHome(wantVersion) {
   const jdks = listJdks();
 
-  // 1. 项目要求了版本 → 找匹配的
-  if (wantVersion) {
-    const hit = jdks.find((j) => j.version === wantVersion);
+  // 1. 项目要求了版本 → 找匹配的（比较 major：pom 里写 8，目录可能叫 jdk1.8.0_371）
+  const want = Number(wantVersion) || 0;
+  if (want) {
+    const hit = jdks.find((j) => j.major === want);
     if (hit) return hit.home;
   }
 
@@ -428,27 +511,35 @@ function run(opts) {
     killTree(proc);
   }, timeout);
 
-  // 输出解码：Windows 中文是 GBK
-  const decode = (buf) => {
-    // 先试 UTF-8，失败再试 GBK
-    const utf8 = buf.toString('utf8');
-    // 如果出现大量替换字符（U+FFFD），说明不是 UTF-8
-    if (utf8.indexOf('\uFFFD') >= 0) {
-      try {
-        // Node 没有内置 GBK，用 TextDecoder
-        return new TextDecoder('gbk').decode(buf);
-      } catch (e) {
-        return utf8;
-      }
+  /**
+   * 输出解码（P2：跨块多字节字符）。
+   *
+   * 老实现是 `chunk.toString('utf8')` —— 一个中文字符 3 个字节，
+   * 如果 stdout 的块边界正好切在它中间，两块各解一次就是两个 U+FFFD（界面上的「锟斤拷」）。
+   * StringDecoder 会把不完整的尾巴**留到下一块**再拼，这才是流式解码的正确姿势。
+   *
+   * 为什么还留着 GBK 回退：Windows 控制台上有些程序（含 mvn 的输出转发）
+   * 吐的是 GBK 字节，UTF-8 解出来是替换符，那就按块退回 GBK —— 这条路上
+   * 跨块的多字节字符仍可能坏（GBK 是 2 字节，边界更密），但那是「源程序编码」问题，
+   * 不是这次要修的 P2；至少不会因为解码状态被污染而越错越多。
+   */
+  const decodeChunk = (decoder, buf) => {
+    const text = decoder.write(buf);
+    if (text.indexOf('\uFFFD') < 0) return text;
+    try {
+      return new TextDecoder('gbk').decode(buf);
+    } catch (e) {
+      return text;
     }
-    return utf8;
   };
+  const stdoutDecoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
 
   proc.stdout.on('data', (buf) => {
-    opts.onData({ stream: 'stdout', text: decode(buf) });
+    opts.onData({ stream: 'stdout', text: decodeChunk(stdoutDecoder, buf) });
   });
   proc.stderr.on('data', (buf) => {
-    opts.onData({ stream: 'stderr', text: decode(buf) });
+    opts.onData({ stream: 'stderr', text: decodeChunk(stderrDecoder, buf) });
   });
 
   /**
@@ -464,6 +555,16 @@ function run(opts) {
     settled = true;
     clearTimeout(timer);
     running.delete(id);
+    // 解码器里可能还压着半个多字节字符（进程被杀在字符中间）：冲出来再收尾，
+    // 不然最后一行输出会少半句
+    try {
+      const restOut = stdoutDecoder.end();
+      if (restOut) opts.onData({ stream: 'stdout', text: restOut });
+      const restErr = stderrDecoder.end();
+      if (restErr) opts.onData({ stream: 'stderr', text: restErr });
+    } catch (e) {
+      /* 解码器收尾失败不影响退出回调 */
+    }
     opts.onExit(result);
   };
 
@@ -505,21 +606,49 @@ function cancel(id) {
   return true;
 }
 
-/** 取消所有正在跑的任务（退出时调用） */
+/** 现在有几个任务在跑（退出流程用它决定「要不要拦一下等杀干净」） */
+function runningCount() {
+  return running.size;
+}
+
+/**
+ * 取消所有正在跑的任务（**进程退出时调用**）。
+ *
+ * M2：这个函数以前全仓零调用点 —— 于是在跑的 Maven / JMeter 子进程树
+ * 在主进程退出后继续活着，占着 target/ 和端口，下次启动直接报文件占用。
+ *
+ * 返回 Promise：`taskkill /T /F` 是异步子进程，调用方（main.js 的 before-quit）
+ * 必须等它收工再退出，否则等于没杀。
+ *
+ * @returns {Promise<number>} 真正杀掉的任务数
+ */
 function cancelAll() {
-  for (const id of Array.from(running.keys())) cancel(id);
+  const ids = Array.from(running.keys());
+  const kills = [];
+  for (const id of ids) {
+    const hit = running.get(id);
+    if (!hit) continue;
+    // 取消也要杀整棵树：否则孙子进程留在后台继续占端口
+    kills.push(killTreeAsync(hit.proc));
+    clearTimeout(hit.timer);
+    running.delete(id);
+  }
+  return Promise.all(kills).then(() => ids.length);
 }
 
 module.exports = {
   run,
   cancel,
   cancelAll,
+  runningCount,
   killTree,
+  killTreeAsync,
   detect,
   detectAll,
   detectJavaHome,
   detectPlaywrightBrowsers,
   listJdks,
+  parseJdkVersion,
   listPythons,
   readJavaVersion,
   DEFAULT_TIMEOUT

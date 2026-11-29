@@ -47,6 +47,42 @@ function recordLabel(kind, data, it) {
   return name && url && name !== url ? head + ' · ' + name : head;
 }
 
+/**
+ * 把 store.list() 的结果整理成「带真数的清单」（D3）。
+ *
+ * 为什么这么写而不是直接调 store.listPage：
+ *   · store.list() 现在会挂 total / truncated 两个非枚举元信息（见 store.js 的注释）；
+ *   · scripts/test-codescan.cjs 有一条文本护栏「IPC 从 pages 集合读」，
+ *     盯着 `store.list('pages')` 这个调用形态 —— 保留它，护栏不用改，
+ *     而元信息照样拿得到（注入桩只实现了 list 时退化成「按条数算」= 没截断）。
+ *
+ * @param {object} items store.list() 的数组
+ * @returns {{items: object[], total: number, truncated: boolean}}
+ */
+function pageMeta(items) {
+  const arr = Array.isArray(items) ? items : [];
+  return {
+    items: arr,
+    total: typeof arr.total === 'number' ? arr.total : arr.length,
+    truncated: !!arr.truncated
+  };
+}
+
+/**
+ * 需要**全量**清单的场景（覆盖率的分母）：被截断就再取一次，不截断。
+ *
+ * 为什么覆盖率必须全量：「120/5000 而库里 6300」正是 D3 点名的那个错数。
+ * 退化：注入桩里没有 listPage（测试桩只有 list）→ 拿到多少算多少，行为不比以前差。
+ */
+function expandAll(store, collection, meta) {
+  if (!meta.truncated) return meta;
+  if (store && typeof store.listPage === 'function') {
+    const full = store.listPage(collection, { limit: Infinity });
+    return { items: full.items || [], total: full.total, truncated: full.truncated };
+  }
+  return meta;
+}
+
 function register(deps) {
   const { handle, dialog, store, getWindow, getSettings, assertUnlocked, assertPathIn, rememberPicked } = deps;
 
@@ -91,7 +127,14 @@ function register(deps) {
   handle('codescan:modules', async (e, { kind } = {}) => {
     assertUnlocked();
     const k = kind === 'page' ? 'page' : 'api';
-    const items = k === 'page' ? store.list('pages') : store.list('apis');
+    /**
+     * D3：这里原来直接拿 `store.list(...)` 的数组，而它最多 5000 条，
+     * 却把 `items.length` 当 total 回给界面 —— 库里有 6300 条时，
+     * 「一共 6300 条接口」这件事在范围下拉里根本不存在。
+     * 现在 total 是真数，truncated 单独回，界面能说明「下拉只列了前 5000 条」。
+     */
+    const page = k === 'page' ? pageMeta(store.list('pages')) : pageMeta(store.list('apis'));
+    const items = page.items;
     const counter = new Map();
     const records = [];
     for (const it of items) {
@@ -123,7 +166,10 @@ function register(deps) {
       kind: k,
       modules,
       records,
-      total: items.length,
+      // total = 库里的真实条数（不是这次返回的条数）；truncated 说明下拉是否只列了一部分
+      total: page.total,
+      truncated: page.truncated,
+      listed: records.length,
       noModule: items.length - [...counter.values()].reduce((a, b) => a + b, 0)
     };
   });
@@ -172,7 +218,14 @@ function register(deps) {
      * ids：再细一档，直接点名几条记录（回归时只盯自己改的那两个接口）。
      */
     const k = kind === 'page' ? 'page' : 'api';
-    let items = k === 'page' ? store.list('pages') : store.list('apis');
+    /**
+     * D3：覆盖率的分母**必须**是全部记录，所以这里被截断时会再取一次全量（expandAll）。
+     * 原来拿的是 LIMIT 5000 的数组，库里 6300 条时覆盖率的分母直接少了 1300，
+     * 算出来的「已覆盖 120/5000」是自信的错误数字。
+     */
+    const pageRaw = k === 'page' ? pageMeta(store.list('pages')) : pageMeta(store.list('apis'));
+    const page = expandAll(store, k === 'page' ? 'pages' : 'apis', pageRaw);
+    let items = page.items;
 
     const mods = (Array.isArray(modules) ? modules : []).map((m) => String(m)).filter(Boolean);
     const idList = (Array.isArray(ids) ? ids : [])
@@ -198,7 +251,10 @@ function register(deps) {
     return Object.assign({}, res, {
       filtered: scopeMode !== 'all',
       scopeMode,
-      scopeCount: items.length
+      scopeCount: items.length,
+      // D3：清单总数与是否截断 —— 覆盖率分母要对得上「库里有几条」
+      listTotal: page.total,
+      listTruncated: page.truncated
     });
   });
 

@@ -25,10 +25,15 @@ const ELECTRON_DIR = path.join(__dirname, '..', 'electron');
  *       sniff:status / -start / -highlight / -reopen / -stop → 当前实际 120
  *   +1 拉起 Playwright codegen（v0.54.1）：sniff:codegen → 当前实际 121
  *
+ *   v0.73（2026-11-29 评审修复轮）：
+ *   +1 data:persistState（D2 写盘失败要在界面上看得见，只读通道）
+ *   +1 runs:cases（S5 用例级执行结果落库后读回来）
+ *   → 当前实际 124
+ *
  * 注意：这个数字是**整个 electron/ 目录的通道总数**，多人并行改不同域时
  * 以最后一次实测为准（合并后跑一遍 node scripts/test-ipc-unique.cjs 对一下）。
  */
-const EXPECTED_CHANNELS = 122;
+const EXPECTED_CHANNELS = 124;
 
 /**
  * 递归列出 electron/ 下所有 .js。

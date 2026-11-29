@@ -6,7 +6,7 @@
  * 为什么和 shared/codegen.js 分开
  * ============================================================
  * codegen.js 顶部 require('ejs')，渲染进程（src/**）一 import 就把 ejs / fs 打进浏览器包。
- * 这个生成器只做字符串拼装，依赖只有零依赖的 locatorModes.js + 纯数据的 uiActions.js，
+ * 这个生成器只做字符串拼装，依赖只有零依赖的 locatorModes.js / javaPackage.js + 纯数据的 uiActions.js，
  * 所以 CodegenPage 能直接调用 —— 预览、测试、真实生成用的是同一份逻辑，不会各写一遍。
  *
  * 元素定位复用 v0.45 的 previewLocatorCode：
@@ -22,6 +22,13 @@ const {
   escapeDoubleQuoted
 } = require('./locatorModes.js');
 const { actionById, summaryOf } = require('./uiActions.js');
+/**
+ * Java 包名规则：和 shared/codegen.js、渲染层用的是**同一个**零依赖模块。
+ *
+ * 这个 require 不会把 fs / ejs 拖进浏览器包（javaPackage.js 只用内置正则和 Set），
+ * 所以本文件仍然可以直接被渲染层 import —— 见文件头「为什么和 codegen.js 分开」。
+ */
+const { javaPackageOf, JAVA_DEFAULT_PACKAGES } = require('./javaPackage.js');
 
 /** POM 三种模式（顺序即前端单选项顺序） */
 const POM_MODES = ['none', 'generated', 'existing'];
@@ -101,6 +108,29 @@ function pomClassNameFromPage(pageName, pageUrl, className) {
 }
 
 /**
+ * POM 页面对象类**所在的包**（M5）。
+ *
+ * 为什么必须有：`fileCode` 是「完整文件」，会写盘、会被 IDEA 直接编译。
+ * 方法体里有 `LoginPage loginPage = new LoginPage(page);`，
+ * 但以前 imports 里只有 Playwright 自己的类 —— 保存出来的文件必然
+ * `cannot find symbol: class LoginPage`，等于交出去一个编译不过的文件。
+ *
+ * 包名怎么定：**不自己拼了**，直接问 shared/javaPackage.js 的 javaPackageOf('page', …) ——
+ * 和 codegen 生成页面对象文件时走的是同一个函数，所以「积木 import 的包」与
+ * 「页面对象 package 行」不可能对不上（以前两边各拼一遍，就是要漂的那一处）：
+ *   · 传了 packageName = com.acme → com.acme.pages
+ *   · 没传 → codegen 的页面对象默认包 com.test.pages
+ *   · 已经以 .pages 结尾的不再叠一层，避免 com.test.pages.pages
+ *
+ * 非法包名（界面那侧本来就会拦）退到默认包，而不是拼出 `.LoginPage` 这种半截 import：
+ * 交一个包名不对但能编译的文件，比交一个语法就错的文件好。
+ */
+function pomPackageOf(packageName) {
+  const res = javaPackageOf('page', packageName);
+  return res.ok ? res.pkg : JAVA_DEFAULT_PACKAGES.page;
+}
+
+/**
  * 测试方法名：类名（去 Test 后缀）> 页面名 > 页面路径 > Flow。
  *   LoginFlowTest → testLoginFlow / test_login_flow
  *   login         → testLogin     / test_login
@@ -155,6 +185,42 @@ function testClassName(o, lang) {
 }
 
 /**
+ * Java fileCode 的类体成员（v0.74）：把方法体里用到的**自由变量**补成字段声明。
+ *
+ * 为什么得在这里推、而不是只让 generateSteps 传进来：
+ *   积木面板的「复制 / 保存完整文件」是**自己**调 `wrapAsFile({code, imports, className, packageName, lang})`，
+ *   并不经过 generateSteps。字段只写在 generateSteps 里的话，面板那条路仍然交出一个
+ *   `page` 没声明的文件 —— 用户点「复制」拿到的还是编不过的东西。所以判定必须落在
+ *   `wrapAsFile` 这个两条路都必经的地方。
+ *
+ * 为什么**只声明、不 new**：
+ *   「谁来管浏览器生命周期」是产品决策，不该由代码生成偷偷决定。用户项目多半已有基类
+ *   （BaseTest）或 TestNG `@BeforeClass` 在 create/launch；这里再生成一套
+ *   `Playwright.create()` 只会两处打架：两个浏览器实例、两次登录，而且关不掉。
+ *   所以只声明字段，运行期由用户注入（继承 / @BeforeClass / 手工赋值都行），
+ *   编译期先把「名字和类型是对的」这一条守住。
+ *
+ * 另一个约束：**类型没 import 就不声明**。声明一个 `Page` 字段却没 import `Page`，
+ * 只是把一个错误换成另一个错误，还把 javac 的报错位置挪到了字段上。
+ */
+function inferJavaFields(code, imports) {
+  const text = String(code || '');
+  const hasType = (name) => (imports || []).some((i) => new RegExp('\\.' + name + '$').test(String(i)));
+  const fields = [];
+  if (/\bpage\b/.test(text) && hasType('Page')) {
+    fields.push({
+      comment: '由你的基类 / 测试初始化负责创建；本文件只演示步骤，不负责启动浏览器。',
+      code: 'protected Page page;'
+    });
+  }
+  // 只有「清 Cookie / 关上下文」这两个动作会用到 context
+  if (/\bcontext\b/.test(text) && hasType('BrowserContext')) {
+    fields.push({ comment: '同上：context 也由你的基类 / 测试初始化负责创建。', code: 'protected BrowserContext context;' });
+  }
+  return fields;
+}
+
+/**
  * 把「方法 + import 清单」包成一个**真正能编译的文件**（v0.65）。
  *
  * 为什么必须这么做：
@@ -165,7 +231,10 @@ function testClassName(o, lang) {
  *   粘进 IDE 的结果就是用户实际遇到的那个文件：前几行是裸名字、然后直接 @Test，
  *   整个文件编译不过。v0.60 起说的「落盘即可编译」是错的，这里补正。
  *
- * @param {{code:string, imports:string[], className:string, packageName?:string, lang:string}} o
+ * @param {{code:string, imports:string[], className:string, packageName?:string, lang:string,
+ *          fields?: Array<{comment?: string, code: string}>}} o
+ *   fields 是**类体成员声明**（v0.74）：是为 `fileCode` 补的，`code`（纯方法体）里不出现。
+ *   不传时按 `inferJavaFields` 从方法体里自己推（见下面的注释：面板会绕过 generateSteps 直接调这里）。
  * @returns {string} 完整文件内容
  */
 function wrapAsFile(o) {
@@ -175,6 +244,11 @@ function wrapAsFile(o) {
   const imports = Array.isArray(o.imports) ? o.imports.filter(Boolean) : [];
   const className = String((o && o.className) || (lang === 'python' ? 'TestFlow' : 'FlowTest'));
   const pkg = String((o && o.packageName) || '').trim();
+  const fields = Array.isArray(o && o.fields)
+    ? o.fields.filter((f) => f && String(f.code || '').trim())
+    : lang === 'java'
+      ? inferJavaFields(code, imports)
+      : [];
 
   if (lang === 'java') {
     const importLines = imports.map((i) => 'import ' + i + ';');
@@ -185,8 +259,15 @@ function wrapAsFile(o) {
       .split('\n')
       .map((l) => (l.trim() === '' ? '' : INDENT + l))
       .join('\n');
+    // 成员声明块：字段 + 一个空行，接在 class 左括号后面（class 体里先有字段、后有方法，符合 Java 阅读习惯）
+    const fieldLines = [];
+    for (const f of fields) {
+      if (f.comment) fieldLines.push(INDENT + '// ' + f.comment);
+      fieldLines.push(INDENT + String(f.code));
+    }
+    const fieldBlock = fieldLines.length ? fieldLines.join('\n') + '\n\n' : '';
     // head 已经以空串结尾（join 后是 "\n"），再补一个换行才是「import 块 + 空行 + class」
-    return head.join('\n') + '\npublic class ' + className + ' {\n\n' + body + '\n}\n';
+    return head.join('\n') + '\npublic class ' + className + ' {\n\n' + fieldBlock + body + '\n}\n';
   }
 
   // Python：imports 本身就是完整语句（from ... import ...），不用加关键字
@@ -364,6 +445,11 @@ function generateSteps(o) {
     pomVar,
     warnings,
     usesRole: false,
+    /**
+     * v0.74：方法体里直接用了 `context`（清 Cookie / 关上下文两个动作）时，类里也得有这个字段。
+     * 置位在拼 import 之前（看实际生成的代码，而不是猜动作 id）。
+     */
+    usesContext: false,
     /** v0.72：出现过「原生表达式 + 非 Java」→ 产物里那段代码是原样直出的，要警告 */
     rawCrossLang: false,
     /** 当前第几步（1 开始）：注释前缀用得到 */
@@ -455,11 +541,27 @@ function generateSteps(o) {
   lines.push.apply(lines, body);
   if (lang === 'java') lines.push('}');
 
+  /**
+   * v0.74：先看「实际生成的代码用了哪些自由变量」，再决定 import 和字段。
+   * 猜动作 id 迟早会漏（「退出并清空浏览器」就是后来加的动作），看代码不会漏。
+   */
+  const methodText = lines.join('\n');
+  ctx.usesContext = /\bcontext\b/.test(methodText);
+
   /* ---------- import ---------- */
   const imports = [];
   const has = (prefix) => usedIds.some((id) => id.indexOf(prefix) === 0);
 
   if (lang === 'java') {
+    /**
+     * `@Test` 的类型必须自己 import（v0.74）。
+     *
+     * 以前 import 清单里只有 Playwright 的类，方法体里的 `@Test` 却照发不误。
+     * 门禁那侧用 CONTEXT_ANNOTATIONS（「注解归属由用户工程决定」）把它放过去了 ——
+     * 结果是门禁不撒谎了，交出去的文件依然编不过：`cannot find symbol: class Test`。
+     * 积木产物是一个**独立类**、不继承任何基类，注解类型只能自己带。
+     */
+    imports.push('org.testng.annotations.Test');
     // 只要方法体里出现 page（导航 / 按键 / 等 URL / 断言标题 / POM 注入），就要 Page
     imports.push('com.microsoft.playwright.Page');
     if (has('assert-')) {
@@ -471,8 +573,37 @@ function generateSteps(o) {
       imports.push('com.microsoft.playwright.options.WaitForSelectorState');
     }
     if (ctx.usesRole) imports.push('com.microsoft.playwright.options.AriaRole');
+    // 「清 Cookie / 关上下文」两个动作用的是 context 字段（字段本身在下面 fields 里声明）
+    if (ctx.usesContext) imports.push('com.microsoft.playwright.BrowserContext');
+
+    /**
+     * M5：POM 模式必须把**被调用的页面对象类**一起 import。
+     *
+     * 只有 generated 能推：那类是按 `pomClassNameFromPage` 命名的、由本平台生成，
+     * 包名 = `<用户填的包名>.pages`（没填就退到 codegen 模板里的 com.test.pages）。
+     * existing 是「用户自己项目里已有的类」，包名无从得知 —— 猜一个只会让
+     * 编译器报「程序包不存在」，比不 import 更难排查，所以只提示不猜。
+     */
+    if (pomMode === 'generated' && pomClass) {
+      imports.push(pomPackageOf(input.packageName) + '.' + pomClass);
+    } else if (pomMode === 'existing' && pomClass) {
+      warnings.push(
+        '选了「用已有页面类」，fileCode 里没法替你猜 ' + pomClass + ' 的包名 —— 请自己补 import，' +
+          '或改用「用本页生成的」让平台连包名一起写对'
+      );
+    }
   } else if (has('assert-')) {
     imports.push('from playwright.sync_api import expect');
+  }
+
+  /**
+   * M5（Python 侧）：生成的页面对象模块名和文件名同源（codegen 的 Python 页面对象是
+   * `login_page.py` / `class LoginPage`），所以 import 能精确推出来：
+   *   LoginPage → from login_page import LoginPage
+   * 不 import 的话 fileCode 一运行就是 NameError（语法能过、跑起来必炸）。
+   */
+  if (lang === 'python' && pomMode === 'generated' && pomClass) {
+    imports.push('from ' + (snake(pomClass.replace(/Page$/, '')) || 'my') + '_page import ' + pomClass);
   }
 
   const finalImports = Array.from(new Set(imports)).sort();
@@ -502,6 +633,10 @@ function generateSteps(o) {
    *   · 很多测试逐字比对了 code（改了会大面积红）；
    *   · 有些场景用户就是想拿一段方法体贴进自己已有类里。
    * 而「复制 / 保存到文件」用的是 fileCode —— 那是要交给 IDE 的东西。
+   *
+   * v0.74：类体成员（`protected Page page;` 之类）不由这里传，交给 wrapAsFile 的
+   * `inferJavaFields` 自己推 —— 面板的「复制 / 保存完整文件」是直接调 wrapAsFile 的，
+   * 字段判定必须落在两条路都必经的位置，否则面板那条路漏字段（见 inferJavaFields 注释）。
    */
   const clsName = testClassName(input, lang);
   const fileCode = wrapAsFile({
@@ -527,6 +662,7 @@ module.exports = {
   POM_MODES,
   generateSteps,
   pomClassNameFromPage,
+  pomPackageOf,
   testMethodName,
   testClassName,
   wrapAsFile,

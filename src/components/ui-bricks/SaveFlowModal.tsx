@@ -1,5 +1,6 @@
 import React from 'react';
 import { Input, Modal } from 'antd';
+import { DIALOG_W } from '../../dialogWidth';
 
 /**
  * 「保存为流程」弹窗。
@@ -41,7 +42,7 @@ export default function SaveFlowModal(props: Props) {
       cancelText="取消"
       onOk={onOk}
       onCancel={onCancel}
-      width={480}
+      width={DIALOG_W.sm}
     >
       <div className="muted" style={{ fontSize: 12, marginBottom: 10, lineHeight: 1.7 }}>
         {'把当前 ' +
@@ -50,7 +51,7 @@ export default function SaveFlowModal(props: Props) {
       </div>
 
       <div style={LABEL}>
-        流程名<span style={{ color: '#cf1322' }}> *</span>
+        流程名<span style={{ color: 'var(--danger)' }}> *</span>
       </div>
       <Input
         value={name}
@@ -69,7 +70,7 @@ export default function SaveFlowModal(props: Props) {
       />
 
       {error ? (
-        <div style={{ color: '#cf1322', fontSize: 12, marginTop: 6 }}>{error}</div>
+        <div style={{ color: 'var(--danger)', fontSize: 12, marginTop: 6 }}>{error}</div>
       ) : null}
     </Modal>
   );

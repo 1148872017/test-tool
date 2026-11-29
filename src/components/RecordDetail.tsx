@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Drawer, Button, Tag, Space, Popconfirm, Select, Tooltip } from 'antd';
 import {
   CopyOutlined,
@@ -11,7 +11,8 @@ import {
   LinkOutlined,
   FileTextOutlined,
   CloseOutlined,
-  CaretRightOutlined
+  CaretRightOutlined,
+  CodeOutlined
 } from '@ant-design/icons';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -42,8 +43,37 @@ import {
   type PageElement
 } from './PageElementsEditor';
 import { previewLocatorCode } from '../../shared/locatorModes';
+// 「接口记录 → 代码生成」的一次性交接槽（S3）：这里只负责**写**，取走是 CodegenPage 的事
+import { setCodegenHandoff } from '../features/codegen/handoff';
 
 marked.setOptions({ gfm: true, breaks: true });
+
+/**
+ * 详情里 markdown 字段的渲染块（F12）。
+ *
+ * 为什么单独拆出来 + useMemo：
+ *   抽屉是常驻挂载的，任何一次父级 setState（展开密码、切复制格式、读回关联、
+ *   校验会话每 2.5s 轮询发 state）都会把整个详情体重渲染一遍，
+ *   而 `marked.parse + DOMPurify.sanitize` 是同步的重活 —— 一段几千字的
+ *   markdown 正文每次都被完整重解析一次，滚动和其它操作就跟着掉帧。
+ *   拆成子组件后，parse 只在 text 变化时跑一次；text 不变时直接复用上次的 html，
+ *   dangerouslySetInnerHTML 拿到同一个字符串也就不会动 DOM。
+ */
+function MarkdownBlock({ text }: { text: string }) {
+  const html = useMemo(() => DOMPurify.sanitize(String(marked.parse(String(text)))), [text]);
+  return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+/**
+ * `records:list` 的回包归一化。
+ *
+ * 契约已经改成 `{ items, total, truncated }`（total = 同过滤条件的全量条数）。
+ * 这里只要行，外加兜一层裸数组：预览模式的 mock / 尚未升级的主进程还会回数组。
+ */
+function listItems(res: any): any[] {
+  if (Array.isArray(res)) return res;
+  return res && Array.isArray(res.items) ? res.items : [];
+}
 
 /**
  * 「定位方式」的短标签。
@@ -315,9 +345,38 @@ type Props = {
    * 目前只有「流程模板」用（去生成代码并自动载入）；其余集合不传就不渲染。
    */
   extraActions?: React.ReactNode;
+  /**
+   * 点「关联用例」里的一条 → 打开那条用例（S2 / 评审 §4.6）。
+   *
+   * 为什么做成可选回调而不是在这里自己跳路由：
+   *   RecordDetail 是**受控**的展示组件（record 由父页给、关也是回调），
+   *   它不该知道路由长什么样。跳转由 App 的 openCaseRecord(filePath, caseTitle) 负责，
+   *   中间 CollectionPage 只做透传。
+   * 不传就退化成不可点的纯文本 —— 老调用方（以及只在只读场景里用它的地方）
+   * 不用改一行代码，也不会看到一个点了没反应的入口。
+   */
+  onOpenCase?: (filePath: string, caseTitle: string) => void;
+  /**
+   * 跳到别的页面（S3：接口记录 →「用这条接口生成代码」）。
+   *
+   * 同样可选：不传就不渲染那个按钮。交接载荷（哪条接口）走
+   * features/codegen/handoff 的一次性槽位，路由只管「去哪一页」。
+   */
+  onNavigate?: (route: any) => void;
 };
 
-export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, onDeleted, onLogRun, extraActions }: Props) {
+export default function RecordDetail({
+  record,
+  conf,
+  linkMap,
+  onClose,
+  onEdit,
+  onDeleted,
+  onLogRun,
+  extraActions,
+  onOpenCase,
+  onNavigate
+}: Props) {
   const [showSecret, setShowSecret] = useState<Record<string, boolean>>({});
   /** 复制整条的格式：详情（人话）/ JSON / cURL（只有接口记录有） */
   const [copyFormat, setCopyFormat] = useState<'text' | 'json' | 'curl'>('text');
@@ -335,6 +394,12 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
   const [linkRows, setLinkRows] = useState<any[]>([]);
   const [staleIds, setStaleIds] = useState<number[]>([]);
   const [linkOpen, setLinkOpen] = useState(false);
+  /**
+   * 鼠标停在哪一行关联用例上（只用于给可点行一个悬停底色）。
+   * 为什么不靠 CSS：.link-item 没有 hover 规则，而 styles.css 这一轮不归本文件改，
+   * 用 --primary-soft（皮肤层注入的变量）内联，深浅主题都跟得上。
+   */
+  const [hoverLinkId, setHoverLinkId] = useState<any>(null);
   // 这个接口最近跑过的几次（接口测试 / 压测都算一个「执行」）
   const [runs, setRuns] = useState<any[]>([]);
   const [opts, setOpts] = useState<OptionsMap>(getOptionsSync());
@@ -371,6 +436,23 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
   };
 
   const isApis = conf.key === 'apis';
+
+  /**
+   * 「用这条接口生成代码」→ 代码生成页（S3 / 评审 §4.6）。
+   *
+   * 两步顺序不能反：先写交接槽、再切页。目标页是「挂载时 take」，
+   * 反过来的话它挂载那一刻槽还是空的，用户看到的就是「跳过去了但什么都没选中」。
+   * 交接槽自带 60s TTL（features/codegen/handoff.ts）：用户中途放弃、几分钟后再进
+   * 代码生成页时，不会突然被一条早就不相关的接口改掉选择。
+   *
+   * apiId 统一 String()：库里 records.id 是整数、mock 里是字符串，而代码生成页的下拉
+   * 值是字符串 —— 不统一就会出现「明明点了却匹配不到那条接口」。
+   */
+  const useForCodegen = () => {
+    if (!record || !onNavigate) return;
+    setCodegenHandoff({ apiId: String(record.id), apiName: String(record.title || '') });
+    onNavigate({ type: 'tool', key: 'codegen' });
+  };
 
   /**
    * 按当前格式复制整条。
@@ -471,8 +553,9 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
     }
     api
       .records('runs')
-      .then((rows: any[]) => {
-        if (alive) setRuns(recentForApi(rows, recordId, 3));
+      .then((res: any) => {
+        // records:list 回的是 { items, total, truncated }，recentForApi 要的是数组
+        if (alive) setRuns(recentForApi(listItems(res), recordId, 3));
       })
       .catch(() => {
         if (alive) setRuns([]);
@@ -645,12 +728,8 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
           </Space>
         );
       case 'markdown':
-        return (
-          <div
-            className="markdown-body"
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(String(marked.parse(String(raw)))) }}
-          />
-        );
+        // 解析 + 消毒都在 MarkdownBlock 里做一次就够（原来每次渲染重解析，见 F12）
+        return <MarkdownBlock text={String(raw)} />;
       case 'datetime':
         return <span className="muted">{fmtTime(Number(raw), true)}</span>;
       case 'change': {
@@ -752,6 +831,11 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
           v0.71：单个元素定位语句的「复制语言」。
           一次浏览里语言不会变，所以放在表级（每行再塞下拉会把 520px 的表格挤爆）。
           标题写清楚它影响的是「行末那个复制图标」。
+
+          注意底色用的是 `--primary-soft`（U3）：`--primary-bg` 这个变量全项目
+          根本没人注入（App.tsx 的 useSkin 只设 --primary / --primary-text / --primary-soft），
+          原来那两处 `var(--primary-bg, #efedff)` 一直在吃写死的紫色 fallback ——
+          切到蓝 / 绿 / 红主题时，这个切换钮永远还是紫的。
         */}
         {rows.length ? (
           <span
@@ -760,10 +844,11 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
           >
             <button
               type="button"
+              aria-pressed={copyLang === 'java'}
               onClick={() => setCopyLang('java')}
               style={{
                 border: 'none',
-                background: copyLang === 'java' ? 'var(--primary-bg, #efedff)' : 'transparent',
+                background: copyLang === 'java' ? 'var(--primary-soft)' : 'transparent',
                 color: copyLang === 'java' ? 'var(--primary-text, #5b4dd6)' : 'var(--text-3)',
                 borderRadius: 4,
                 padding: '1px 6px',
@@ -775,10 +860,11 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
             </button>
             <button
               type="button"
+              aria-pressed={copyLang === 'python'}
               onClick={() => setCopyLang('python')}
               style={{
                 border: 'none',
-                background: copyLang === 'python' ? 'var(--primary-bg, #efedff)' : 'transparent',
+                background: copyLang === 'python' ? 'var(--primary-soft)' : 'transparent',
                 color: copyLang === 'python' ? 'var(--primary-text, #5b4dd6)' : 'var(--text-3)',
                 borderRadius: 4,
                 padding: '1px 6px',
@@ -987,6 +1073,16 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
           </Button>
         ) : null}
         {/* 原来这里有独立的「复制 cURL」按钮，已经并进下面的格式下拉了 */}
+        {/*
+          S3：接口记录 →「代码生成」的唯一入口。
+          以前用户要手工三步：复制接口 id → 切到代码生成页 → 在几百项的下拉里找回它。
+          只有拿到 onNavigate 时才渲染 —— 否则就是一个点了没反应的按钮。
+        */}
+        {isApis && onNavigate ? (
+          <Button size="small" icon={<CodeOutlined />} onClick={useForCodegen} title="跳到「代码生成」并自动选中这条接口">
+            用这条接口生成代码
+          </Button>
+        ) : null}
         {conf.key === 'sqls' ? (
           <Button size="small" icon={<CopyOutlined />} onClick={() => setVarOpen(true)}>
             填充变量并复制
@@ -1096,8 +1192,68 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
             <div className="link-list">
               {linkRows.map((row: any) => {
                 const stale = staleIds.indexOf(row.id) >= 0;
+                /**
+                 * S2（评审 §2 C2 / §4.6）：这里原来只是「渲染了用例名的一段死文本」——
+                 * 数据层、IPC、消费端（CasePage 的 openCase）全都在，唯独差这一次点击，
+                 * 用户只能自己记住用例名再去「测试用例」里翻。
+                 *
+                 * 可点条件：父级给了 onOpenCase，且这条用例在用例目录里还找得到。
+                 * 失效行（stale）**故意不给点**：跳过去也只会看到「找不到这条用例」，
+                 * 比不可点更让人困惑；它的出口是同一行右边的「取消关联」。
+                 */
+                const openable = !!onOpenCase && !stale;
+                const openCase = () => {
+                  if (!openable) return;
+                  // 空文件名 / 空标题的脏行不跳：目标页按「文件 + 标题」定位，缺一个都打不开
+                  const filePath = String(row.file_path || '');
+                  const caseTitle = String(row.case_title || '');
+                  if (!filePath || !caseTitle) return;
+                  onOpenCase!(filePath, caseTitle);
+                };
                 return (
-                  <div className="link-item" key={row.id}>
+                  <div
+                    className="link-item"
+                    key={row.id}
+                    /* 可点击的 div 必须有键盘通道（报告 U2 的同类缺陷）：
+                       role + tabIndex 让读屏和 Tab 能到达，Enter / Space 等价于点击。
+                       CSS 里没有 .link-item 的 hover / focus 规则（styles.css 不归我改），
+                       所以悬停底色用主题变量内联给，焦点框用浏览器默认的那圈。
+                       ⚠ 已知不完美：行里还有一个真按钮（取消关联），
+                       「role=button 里嵌 button」在 ARIA 上不算标准写法。
+                       不把 DOM 拆成「可点子容器 + 独立按钮」是为了不破坏
+                       styles.css 里 .link-item 的 flex 布局（.link-title 的 flex:1 依赖直接子元素）。
+                       CasePage 的 .api-link-row 也是同一套做法，这里保持一致。 */
+                    role={openable ? 'button' : undefined}
+                    tabIndex={openable ? 0 : undefined}
+                    aria-label={openable ? '打开用例：' + String(row.case_title || '') : undefined}
+                    title={
+                      openable
+                        ? '点开跳到这条用例'
+                        : '这条用例在用例目录里已经找不到了（可能改名或被删），右边的 × 可以清掉这条关联'
+                    }
+                    onClick={openable ? openCase : undefined}
+                    onKeyDown={
+                      openable
+                        ? (e) => {
+                            if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                              // Space 默认会滚页面，按住别让它滚
+                              e.preventDefault();
+                              openCase();
+                            }
+                          }
+                        : undefined
+                    }
+                    onMouseEnter={openable ? () => setHoverLinkId(row.id) : undefined}
+                    onMouseLeave={openable ? () => setHoverLinkId(null) : undefined}
+                    style={
+                      openable
+                        ? {
+                            cursor: 'pointer',
+                            background: hoverLinkId === row.id ? 'var(--primary-soft)' : undefined
+                          }
+                        : undefined
+                    }
+                  >
                     <FileTextOutlined className="link-item-icon" />
                     <span className={'link-title' + (stale ? ' is-stale' : '')} title={row.case_title}>
                       {row.case_title}
@@ -1111,7 +1267,11 @@ export default function RecordDetail({ record, conf, linkMap, onClose, onEdit, o
                       size="small"
                       icon={<CloseOutlined />}
                       title="取消关联"
-                      onClick={() => removeLink(row)}
+                      onClick={(e) => {
+                        // 这一行整体可点，× 必须拦住冒泡，否则「删关联」会顺带跳走一次
+                        e.stopPropagation();
+                        removeLink(row);
+                      }}
                     />
                   </div>
                 );

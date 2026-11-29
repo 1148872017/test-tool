@@ -19,6 +19,7 @@ import { FileDoneOutlined } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
 import { ENV_OPTIONS, RUN_KIND_OPTIONS } from '../../shared/collections';
+import { DIALOG_W } from '../dialogWidth';
 
 /**
  * 归档时可以选的类型：Allure 报告既可能是接口（REST Assured / pytest），
@@ -153,7 +154,7 @@ export default function AllureArchive({ dir, summary, onNavigate }: Props) {
         open={open}
         title="归档到「测试执行」"
         onCancel={() => setOpen(false)}
-        width={520}
+        width={DIALOG_W.sm}
         footer={
           done ? (
             <Space>

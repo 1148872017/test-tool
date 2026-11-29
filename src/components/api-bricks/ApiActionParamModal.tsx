@@ -2,6 +2,7 @@ import React from 'react';
 import { AutoComplete, Input, InputNumber, Modal, Select, Tag } from 'antd';
 import { msHint } from '../../../shared/uiActions';
 import { apiOptions, apiSnapshot, identOk, insertVarToken, variableOptions, type FlowVar } from './apiBrickHelpers';
+import { DIALOG_W } from '../../dialogWidth';
 
 /**
  * 点积木后弹出的参数面板：按动作的 params 定义自动出控件。
@@ -47,7 +48,7 @@ const WARN: React.CSSProperties = {
   fontSize: 11.5,
   lineHeight: 1.6,
   marginTop: 3,
-  color: '#d46b08'
+  color: 'var(--warning)'
 };
 
 export default function ApiActionParamModal(props: Props) {
@@ -88,7 +89,7 @@ export default function ApiActionParamModal(props: Props) {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={LABEL}>
             {p.label || p.key}
-            {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+            {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
           </div>
           {varOpts.length ? (
             <Select
@@ -128,7 +129,7 @@ export default function ApiActionParamModal(props: Props) {
       cancelText="取消"
       onOk={onOk}
       onCancel={onCancel}
-      width={520}
+      width={DIALOG_W.sm}
     >
       {action.desc ? (
         <div className="muted" style={{ fontSize: 12, marginBottom: 10 }}>
@@ -147,7 +148,7 @@ export default function ApiActionParamModal(props: Props) {
             <div key={p.key} style={{ marginBottom: 10 }}>
               <div style={LABEL}>
                 {p.label || p.key}
-                {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+                {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
               </div>
               <Select
                 style={{ width: '100%' }}
@@ -185,7 +186,7 @@ export default function ApiActionParamModal(props: Props) {
               <div key={p.key} style={{ marginBottom: 10 }}>
                 <div style={LABEL}>
                   {p.label || p.key}
-                  {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+                  {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
                 </div>
                 <AutoComplete
                   style={{ width: '100%' }}
@@ -207,7 +208,7 @@ export default function ApiActionParamModal(props: Props) {
             <div key={p.key} style={{ marginBottom: 10 }}>
               <div style={LABEL}>
                 {p.label || p.key}
-                {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+                {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
               </div>
               <Input
                 value={raw === undefined || raw === null ? '' : String(raw)}
@@ -233,7 +234,7 @@ export default function ApiActionParamModal(props: Props) {
             <div key={p.key} style={{ marginBottom: 10 }}>
               <div style={LABEL}>
                 {p.label || p.key}
-                {p.required ? <span style={{ color: '#cf1322' }}> *</span> : null}
+                {p.required ? <span style={{ color: 'var(--danger)' }}> *</span> : null}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <InputNumber
@@ -255,7 +256,7 @@ export default function ApiActionParamModal(props: Props) {
       })}
 
       {error ? (
-        <div style={{ color: '#cf1322', fontSize: 12, marginTop: 4 }}>{error}</div>
+        <div style={{ color: 'var(--danger)', fontSize: 12, marginTop: 4 }}>{error}</div>
       ) : null}
     </Modal>
   );

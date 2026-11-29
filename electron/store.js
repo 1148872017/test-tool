@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const initSqlJs = require('sql.js');
 const { encrypt, decrypt, decryptResult } = require('./security');
 const { COLLECTION_MAP, SECRET_KEYS, OPTION_SETS } = require('../shared/collections');
@@ -22,6 +23,83 @@ let lastMigration = null;
  * 所以候选库阶段把写盘整个关掉，只有确定成功、切完库才打开。
  */
 let persistMuted = false;
+
+/* ------------------------------------------------------------------ *
+ * 写盘可信度（D1 / D2）
+ *
+ * 为什么要有这一段：原来 persist() 把 writeSync 的返回值直接丢掉，
+ * 磁盘满 / 杀软截断时写出来的 .tmp 是**语法合法的截断库**，rename 上去
+ * 就等于用坏库覆盖好库，而且没有任何回滚点。
+ * 现在写盘分五道：循环写满 → fsync → 尺寸校验 → 读回魔数 → 先留 .prev 再 rename。
+ * 任一步失败：.tmp 删掉、主库不动、抛带 code 的错误，并把失败记进 persistState。
+ * ------------------------------------------------------------------ */
+
+/** SQLite 文件头：16 字节魔数。读回来对不上就说明写坏了 */
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\u0000', 'latin1');
+/** 魔数校验读多少字节（SQLite 头固定 100 字节，这里只比前 16 个足够识别） */
+const SQLITE_MAGIC_LEN = 16;
+/** 主库旁边那份「上一代完整库」（rename 前把旧库挪成它，不删） */
+const PREV_SUFFIX = '.prev';
+
+/**
+ * 写盘状态（D2）：界面靠它判断「已保存」到底是真是假。
+ *
+ * 字段口径**和 src/platform/api.ts 里冻结的 PersistState 对齐**（改之前先去对一眼）：
+ *   ok        最近一次写盘是否成功（= 当前是否健康）
+ *   lastOkAt  最近一次成功的时间戳；null = 本进程还没成功过（不是 0，0 会被渲染成 1970）
+ *   failedAt  最近一次失败的时间戳；null = 从没失败过
+ *   attempts  累计写盘尝试次数（成功 + 失败）。界面用它判断「是不是一直在重试」
+ *   failures  连续失败次数（成功即清零）。指数退避按它算，所以和 attempts 分开
+ *   lastError 最近一次失败的文案（界面直接显示）
+ *   pending   有未落盘的改动（400ms 防抖还没跑，或者正在等重试）
+ */
+const persistState = {
+  ok: true,
+  lastOkAt: null,
+  failedAt: null,
+  attempts: 0,
+  failures: 0,
+  lastError: '',
+  pending: false
+};
+
+/** 写盘失败的重试退避：1s / 2s / 4s … 上限 30s（成功即清） */
+const PERSIST_RETRY_MIN_MS = 1000;
+const PERSIST_RETRY_MAX_MS = 30000;
+let retryTimer = null;
+
+/** 备份巡检定时器（D4）：托盘常驻是常态，备份不能只在启动那一次做 */
+const BACKUP_TICK_MS = 60 * 60 * 1000;
+let backupTimer = null;
+
+/**
+ * 数据目录 pid 锁（D13）。
+ *
+ * 两套安装 / 两个进程指向同一个数据目录时，各自持一份全量内存库，
+ * 谁先 persist 谁赢 —— 后写的整库覆盖前写的，等于无声丢数据。
+ * lock 文件里写 pid + 启动时间；进程已死视为陈旧锁直接接管。
+ */
+const LOCK_FILE_NAME = 'data.db.lock';
+/** 判断不了 pid 死活时（容器/沙箱里拿不到任务列表）退化成「锁文件 mtime 在 N 分钟内算活锁」 */
+const LOCK_STALE_MS = 10 * 60 * 1000;
+let lockPath = '';
+let lockHeld = false;
+let lockStartedAt = 0;
+
+/**
+ * 安全副本保留份数（D6）。
+ *
+ * data-before-*（迁移前 / 恢复前）和 data-corrupt-*（隔离的坏库）以前**永不清理**，
+ * 而备份目录每次 restore 尝试都会多一份 → 无界增长。
+ * 这里给它们一个上限：只按「最旧优先」删，最新的 10 份一定留着。
+ * 单独一个常量（不复用 backupKeep）：这两类是安全副本，不是轮转备份，
+ * 用户把每日备份改成 3 份，不该把救命的那份一起删掉。
+ */
+const DEFAULT_SAFETY_BACKUP_KEEP = 10;
+let safetyBackupKeep = DEFAULT_SAFETY_BACKUP_KEEP;
+
+/** 列表上限（D3）：超过这个数只回前 5000 条，**但 total 一定是真数** */
+const LIST_LIMIT = 5000;
 
 /**
  * 回收站保留天数：软删除的记录超过这么多天自动清掉。
@@ -109,6 +187,93 @@ function run(sql, params) {
   else db.run(sql, params);
 }
 
+/* ------------------------------------------------------------------ *
+ * 事务（D11）：全 store 只有这里能开事务
+ *
+ * 为什么非要把 BEGIN/COMMIT 收成一对函数：
+ *   1. **事务里 db.export() 会抛**（实测 sql.js 1.x）：
+ *        Unable to export: SQLite is busy or locked.
+ *        Finish active write transactions before exporting.
+ *      这个错误既没有 code，也不说「是谁在事务里调的」，排查全靠猜；
+ *   2. sql.js 的 Database **没有 inTransaction 属性**（实测是 undefined），
+ *      所以「现在到底在不在事务里」只能自己记账；
+ *   3. SQLite 里嵌套 BEGIN 是错误（cannot start a transaction within a transaction），
+ *      深度计数让「内层函数复用外层事务」变成正常用法 —— 归档时
+ *      「写记录 + 写用例明细」要同一个事务，而写明细自己也得能单独调用。
+ * ------------------------------------------------------------------ */
+let txDepth = 0;
+
+/** 现在是否在事务里（persist 的护栏、测试断言用） */
+function inTransaction() {
+  return txDepth > 0;
+}
+
+/**
+ * 开一个事务（必须是本文件里**唯一**的 BEGIN）。
+ * 已经在事务里再 BEGIN 会抛 SQLite 错误且信息不可读，所以在门口就拦住。
+ */
+function txBegin() {
+  if (txDepth > 0) {
+    throw errWithCode('TRANSACTION_NESTED', '已经在事务里了，不能再 BEGIN（应当复用外层事务）');
+  }
+  run('BEGIN');
+  txDepth = 1;
+}
+
+/** 提交：COMMIT 自己失败时也要把记账清零，否则 persist 会永久被拦 */
+function txCommit() {
+  try {
+    run('COMMIT');
+  } finally {
+    txDepth = 0;
+  }
+}
+
+/** 回滚：ROLLBACK 失败（库已经坏了）只记日志，不能盖住上层真正的错误 */
+function txRollback() {
+  try {
+    run('ROLLBACK');
+  } catch (e) {
+    console.error('[store] 事务回滚失败', e);
+  } finally {
+    txDepth = 0;
+  }
+}
+
+/**
+ * 在事务里跑一段同步代码。
+ *
+ * 语义：
+ *   · 最外层：BEGIN → fn() → COMMIT；fn 抛错就 ROLLBACK 再原样抛；
+ *   · 嵌套调用：直接跟着外层事务走（不 BEGIN），外层回滚时一起回滚。
+ * 只支持同步 fn —— 异步代码在 await 处会离开事务的栈，sql.js 只有一个连接，
+ * 那种用法迟早出乱子，所以这里不提供。
+ *
+ * @param {() => any} fn
+ * @returns {any} fn 的返回值
+ */
+function withTransaction(fn) {
+  if (typeof fn !== 'function') throw errWithCode('BAD_PARAM', 'withTransaction 需要一个函数');
+  if (txDepth > 0) {
+    // 内层：跟随外层事务。commit/rollback 由最外层负责。
+    txDepth += 1;
+    try {
+      return fn();
+    } finally {
+      txDepth -= 1;
+    }
+  }
+  txBegin();
+  try {
+    const result = fn();
+    txCommit();
+    return result;
+  } catch (e) {
+    txRollback();
+    throw e;
+  }
+}
+
 function getMeta(key, fallback = null) {
   const rows = all('SELECT v FROM meta WHERE k = ?', [key]);
   if (!rows.length) return fallback;
@@ -123,31 +288,273 @@ function setMeta(key, value) {
   run('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', [key, JSON.stringify(value)]);
 }
 
-function persist() {
-  if (!db || !dbPath) return;
-  if (persistMuted) return;
-  const bytes = Buffer.from(db.export());
-  const tmp = dbPath + '.tmp';
-  const fd = fs.openSync(tmp, 'w');
+/**
+ * 读文件头 n 个字节（校验 SQLite 魔数用）。读不满 / 打不开都返回 null。
+ */
+function readFileHead(file, n) {
+  let fd = null;
   try {
-    fs.writeSync(fd, bytes);
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(n);
+    const got = fs.readSync(fd, buf, 0, n, 0);
+    return got === n ? buf : null;
+  } catch (e) {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (e2) {
+        /* 关不掉不影响结论 */
+      }
+    }
+  }
+}
+
+function tryUnlink(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch (e) {
+    /* 删不掉就留着，反正它不叫 data.db */
+  }
+}
+
+/**
+ * 把一整份库字节**安全地**写进 target（D1 的唯一写入口）。
+ *
+ * 顺序（改之前先看这段）：写满 → fsync → 尺寸校验 → 读回魔数 → 旧库挪 .prev → rename。
+ * 为什么每一步都必要：
+ *   · while(off<n)：writeSync 允许短写（磁盘满、信号、杀软），一次调用不代表写完；
+ *   · statSync 尺寸：短写之后 rename 上去的是「SQLite 语法合法但内容截断」的库，
+ *     这种库还能打开、integrity_check 甚至可能过，最坑；
+ *   · 读回魔数：即使尺寸对，也可能写进去的是别的东西（句柄错位 / 文件系统缓存坏了）；
+ *   · 旧库挪 .prev：rename 会把旧库顶掉，出事就再也回不到上一代。
+ *
+ * @throws 带 code 的错误（PERSIST_*），失败时 target 一个字节都没动
+ */
+function writeDbAtomically(target, bytes) {
+  const tmp = target + '.tmp';
+  try {
+    writeThenVerify(tmp, bytes);
+    rotateAndRename(tmp, target);
+  } catch (e) {
+    /**
+     * 任何一步失败都不留半截文件：.tmp 既占空间又会让下一次写盘撞上「文件已存在」，
+     * 更糟的是它长得像备份，排查时会被当成证据。
+     */
+    tryUnlink(tmp);
+    throw e;
+  }
+}
+
+/** 写满 + 校验（尺寸 + 魔数）。失败一律抛带 code 的错误 */
+function writeThenVerify(tmp, bytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'w');
+    let off = 0;
+    while (off < bytes.length) {
+      const n = fs.writeSync(fd, bytes, off, bytes.length - off);
+      if (!Number.isFinite(n) || n <= 0) {
+        throw errWithCode(
+          'PERSIST_SHORT_WRITE',
+          '写盘没写满：只写了 ' + off + '/' + bytes.length + ' 字节（磁盘满 / 杀软拦截 / 句柄异常）'
+        );
+      }
+      off += n;
+    }
     fs.fsyncSync(fd);
   } finally {
-    fs.closeSync(fd);
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (e) {
+        /* 关不掉不影响后面的校验 */
+      }
+    }
   }
-  fs.renameSync(tmp, dbPath);
+
+  const size = fs.statSync(tmp).size;
+  if (size !== bytes.length) {
+    throw errWithCode('PERSIST_SIZE_MISMATCH', '写盘尺寸不对：期望 ' + bytes.length + ' 字节，实际 ' + size + ' 字节');
+  }
+
+  const head = readFileHead(tmp, SQLITE_MAGIC_LEN);
+  if (!head || !head.equals(SQLITE_MAGIC)) {
+    throw errWithCode('PERSIST_BAD_MAGIC', '写出去的文件不是 SQLite 库（文件头对不上），主库没动');
+  }
+}
+
+/** 旧库先挪成 .prev，再把新库换上去 */
+function rotateAndRename(tmp, target) {
+  /**
+   * 旧库先挪成 .prev（而不是被 rename 直接顶掉）。
+   * 挪失败**不能**拦住本次写入：写成功比留副本重要，所以降级成「直接覆盖」并记一记日志。
+   */
+  let rotated = false;
+  if (fs.existsSync(target)) {
+    try {
+      fs.renameSync(target, target + PREV_SUFFIX);
+      rotated = true;
+    } catch (e) {
+      console.error('[store] 旧库留 .prev 失败，直接覆盖', e);
+    }
+  }
+  try {
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    // 换名失败：把 .prev 挪回去，保证 target 还是上一代完整库
+    if (rotated) {
+      try {
+        fs.renameSync(target + PREV_SUFFIX, target);
+      } catch (e2) {
+        console.error('[store] 回滚 .prev 失败', e2);
+      }
+    }
+    throw errWithCode('PERSIST_RENAME_FAILED', '临时库换名失败：' + ((e && e.message) || e), e);
+  }
+}
+
+/**
+ * 把整库写盘。
+ *
+ * 失败时：抛错 + 更新 persistState（不谎报成功）；schedulePersist 那边会接住重试。
+ * 注意 persistMuted（restoreFrom 候选项阶段）时这里直接返回，不是失败。
+ */
+function persist() {
+  if (!db || !dbPath) return getPersistState();
+  if (persistMuted) return getPersistState();
+  /**
+   * D11：事务内调 persist 必须**当场**拒，不能让它走到 db.export()。
+   *
+   * 以前这里直接 export：sql.js 会抛「Unable to export: SQLite is busy or locked.
+   * Finish active write transactions before exporting.」——
+   *   · 没有 code（渲染层没法按类型分支）；
+   *   · 不说是谁在事务里调的（调用栈一路是定时器，看不出源头）；
+   *   · 更坏的一种：写盘被当成普通失败进重试，界面上弹出「写盘失败」的假警报。
+   * 现在提前拦，给可识别的 code。
+   *
+   * 注意：这是**编程错误**，不是磁盘故障 —— 所以不写 persistState、不进退避重试。
+   */
+  if (inTransaction()) {
+    throw errWithCode(
+      'PERSIST_IN_TRANSACTION',
+      'persist() 不能在事务里调用：整库导出会把未提交的中间态写进磁盘，sql.js 也会直接报 busy。请在 COMMIT 之后再写盘（用 store.withTransaction 时提交顺序已经帮你处理好了）。'
+    );
+  }
+  const bytes = Buffer.from(db.export());
+  // attempts 是「累计尝试次数」（成功+失败都算），界面靠它判断是不是一直在重试
+  persistState.attempts += 1;
+  try {
+    writeDbAtomically(dbPath, bytes);
+  } catch (e) {
+    notePersistFailure(e);
+    throw e;
+  }
+  persistState.ok = true;
+  persistState.lastOkAt = Date.now();
+  persistState.failures = 0;
+  persistState.lastError = '';
+  persistState.pending = false;
+  return getPersistState();
+}
+
+/** 写盘状态快照（IPC data:persistState 直接回它；字段口径见 persistState 的注释） */
+function getPersistState() {
+  return {
+    ok: persistState.ok,
+    // null 而不是 0：src 侧冻结的类型是 number | null，0 会被渲染成 1970-01-01
+    lastOkAt: persistState.lastOkAt || null,
+    failedAt: persistState.failedAt || null,
+    attempts: persistState.attempts,
+    failures: persistState.failures,
+    lastError: persistState.lastError,
+    pending: persistState.pending
+  };
+}
+
+/** 记一次写盘失败（状态 + debug.log 双写；日志写不进去不影响主流程） */
+function notePersistFailure(e) {
+  persistState.ok = false;
+  persistState.failedAt = Date.now();
+  persistState.failures += 1;
+  persistState.lastError = String((e && e.message) || e);
+  persistState.pending = true;
+  try {
+    if (dbPath) {
+      fs.appendFileSync(
+        path.join(path.dirname(dbPath), 'debug.log'),
+        `[${new Date().toISOString()}] PERSIST_FAILED code=${(e && e.code) || '-'} failures=${persistState.failures} attempts=${persistState.attempts} ${(e && e.stack) || e}\n`
+      );
+    }
+  } catch (e2) {
+    /* 日志本身写不进去也不能影响主流程 */
+  }
+}
+
+/**
+ * 写盘失败后的指数退避重试（D2）：1s / 2s / 4s … 上限 30s，成功即清。
+ *
+ * 为什么必须重试：写盘失败往往是瞬时的（文件被杀软占用、U 盘掉线又插回来）。
+ * 只打一条日志的话，用户后面每一次保存都继续失败，直到他自己重启。
+ */
+function schedulePersistRetry() {
+  if (retryTimer) return;
+  const exp = Math.max(0, Math.min(5, persistState.failures - 1));
+  const delay = Math.min(PERSIST_RETRY_MAX_MS, PERSIST_RETRY_MIN_MS * Math.pow(2, exp));
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (!db || !dbPath) return;
+    try {
+      persist();
+    } catch (e) {
+      notePersistFailure(e);
+      schedulePersistRetry();
+    }
+  }, delay);
+  // 定时器不能把进程吊着：Electron 退出时不该等它
+  if (retryTimer.unref) retryTimer.unref();
 }
 
 function schedulePersist() {
   if (saveTimer) clearTimeout(saveTimer);
+  persistState.pending = true;
   saveTimer = setTimeout(() => {
     saveTimer = null;
     try {
       persist();
     } catch (e) {
-      console.error('[store] persist failed', e);
+      // 状态与重试都在 notePersistFailure/schedulePersistRetry 里（persist 已经记过一次）
+      schedulePersistRetry();
     }
   }, 400);
+}
+
+/**
+ * 立刻把待写的数据落盘（D5）。
+ *
+ * 谁需要它：backup:now / 导出整库 / 进程退出。
+ * 为什么：save 有 400ms 防抖，「保存后立刻点备份」备份到的是 400ms 前的快照 ——
+ * 用户以为备份了刚改的那条，实际没有。
+ *
+ * @returns {{ok: boolean, state: object, error?: string}}
+ */
+function flushPersist() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  try {
+    persist();
+    return { ok: true, state: getPersistState() };
+  } catch (e) {
+    schedulePersistRetry();
+    return { ok: false, state: getPersistState(), error: String((e && e.message) || e) };
+  }
 }
 
 /**
@@ -183,8 +590,26 @@ function ensureTrashSchema() {
 function openMainDb(existed) {
   const integrity = { ok: true, messages: [] };
   if (!existed) {
-    db = new SQL.Database();
-    return { integrity, recoveredFrom: '', quarantined: '' };
+    /**
+     * D1 的断电现场：data.db 不在但 data.db.prev 在。
+     *
+     * 写盘顺序是「旧库 → .prev，tmp → data.db」两步 rename，
+     * 中间断电就会正好停在这里。这时**绝对不能**当成新用户建空库 ——
+     * 那等于把上一代完整数据当没存在过。先把 .prev 认回来再说。
+     */
+    if (fs.existsSync(dbPath + PREV_SUFFIX)) {
+      try {
+        fs.renameSync(dbPath + PREV_SUFFIX, dbPath);
+        existed = true;
+        console.error('[store] data.db 缺失但 .prev 在，已用上一代完整库顶上');
+      } catch (e) {
+        console.error('[store] .prev 认回失败，按新库处理', e);
+      }
+    }
+    if (!existed) {
+      db = new SQL.Database();
+      return { integrity, recoveredFrom: '', quarantined: '' };
+    }
   }
 
   let opened = null;
@@ -216,6 +641,16 @@ function openMainDb(existed) {
   // 坏库先挪进 backups/ 留证据，再回落（不挪的话 persist 会把它覆盖掉）
   const quarantined = quarantineCorruptDb();
   const why = integrity.messages.join('; ') || '完整性检查没通过';
+  /**
+   * 回落顺序：先试 data.db.prev（上一代完整库，最贴近当前数据），再试 backups/。
+   * 为什么 .prev 排前面：它是「上一次性写入前」的库，比按天备份新得多。
+   */
+  const prevFallback = usablePrevDb();
+  if (prevFallback) {
+    db = prevFallback.handle;
+    console.error('[store] 主库不可用，已回落到上一代库 .prev', why);
+    return { integrity, recoveredFrom: prevFallback.file, quarantined };
+  }
   const fallback = usableBackup();
   if (!fallback) {
     throw errWithCode(
@@ -228,6 +663,41 @@ function openMainDb(existed) {
   return { integrity, recoveredFrom: fallback.file, quarantined };
 }
 
+/**
+ * 试着用 data.db.prev 顶上主库。
+ *
+ * 校验标准与备份一致（integrity_check + 关键列）；通过之后把它**拷回 data.db**，
+ * 让主库路径重新有文件（否则下一次 persist 的 .prev 轮换会把唯一的完整库顶掉）。
+ *
+ * @returns {{file: string, handle: object}|null}
+ */
+function usablePrevDb() {
+  const prev = dbPath + PREV_SUFFIX;
+  if (!fs.existsSync(prev)) return null;
+  let handle = null;
+  try {
+    handle = new SQL.Database(new Uint8Array(fs.readFileSync(prev)));
+    if (!checkIntegrity(handle).ok) {
+      handle.close();
+      return null;
+    }
+    validateDbHandle(handle);
+    // 拷回主库路径（先写 .tmp 再 rename，别在半路留下半个文件）
+    fs.copyFileSync(prev, dbPath + '.tmp');
+    fs.renameSync(dbPath + '.tmp', dbPath);
+    return { file: prev, handle };
+  } catch (e) {
+    if (handle) {
+      try {
+        handle.close();
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    return null;
+  }
+}
+
 async function init(dataDir) {
   fs.mkdirSync(dataDir, { recursive: true });
   dbPath = path.join(dataDir, 'data.db');
@@ -238,46 +708,358 @@ async function init(dataDir) {
     locateFile: (file) => path.join(path.dirname(require.resolve('sql.js')), file)
   });
 
-  const existed = fs.existsSync(dbPath);
-  const opened = openMainDb(existed);
-  db.run(SCHEMA);
-  // 关联表：新库直接建好；老库由迁移 v3 建（同一条 DDL，幂等）
-  db.run(migrations.LINK_DDL);
-
-  // 老数据库先升级结构，再写回磁盘
-  if (existed) {
-    lastMigration = migrate();
-  } else {
-    setMeta('schemaVersion', migrations.SCHEMA_VERSION);
-  }
-  // 迁移之后才补回收站字段（老库这时才有 deleted_at 列）
-  ensureTrashSchema();
-  persist();
-
   /**
-   * 返回给装配层（main.js）的启动信息：
-   *   migration   从哪个版本升到哪个版本、跑了哪些脚本、迁移前备份在哪
-   *   integrity   integrity_check 的结果
-   *   recovered   true = 主库坏了，这一轮跑的是备份（界面上要告诉用户）
+   * D13：先拿 pid 锁，再碰库。
+   * 顺序不能反 —— 先开库再上锁，等于「两个进程都已经把全量内存库读进来了」，
+   * 那时锁只能拦住后来的写，拦不住「谁先 persist 谁赢」。
    */
-  const common = {
-    dbPath,
-    backupDir,
-    migration: lastMigration,
-    integrity: opened.integrity,
-    recovered: !!opened.recoveredFrom,
-    recoveredFrom: opened.recoveredFrom,
-    quarantined: opened.quarantined
-  };
+  acquireLock(dataDir);
 
-  const today = new Date().toISOString().slice(0, 10);
-  if (getMeta('lastBackup') !== today) {
-    const file = backup();
-    setMeta('lastBackup', today);
+  try {
+    const existed = fs.existsSync(dbPath);
+    const opened = openMainDb(existed);
+
+    /**
+     * D8：版本降级保护。
+     *
+     * 必须在**任何写盘动作之前**判：下面 SCHEMA / LINK_DDL / migrate / persist
+     * 都会动库。旧版程序打开新版库（比如回滚安装包）时，
+     * 迁移脚本里有破坏性 DELETE，跑完用户的字段就真没了。
+     * 判据取「meta.schemaVersion」和「PRAGMA user_version」里更大的那个 —— 双保险。
+     */
+    assertNotDowngraded();
+
+    db.run(SCHEMA);
+    // 关联表：新库直接建好；老库由迁移 v3 建（同一条 DDL，幂等）
+    db.run(migrations.LINK_DDL);
+    /**
+     * 用例级执行结果表（v8）：新库直接建好；v7 及更老的库由迁移 v8 建。
+     * 这里和 LINK_DDL 一样是「双保险」：
+     *   restoreFrom 换上来的 .db、clearLocalData 重建的空库都不一定走 migrate()，
+     *   但都走这个函数/那两处 DDL —— 少了它，那些路径上 run_cases 会「写着写着表没了」。
+     */
+    db.run(migrations.RUN_CASES_DDL);
+
+    // 老数据库先升级结构，再写回磁盘
+    if (existed) {
+      lastMigration = migrate();
+    } else {
+      setMeta('schemaVersion', migrations.SCHEMA_VERSION);
+    }
+    // 迁移之后才补回收站字段（老库这时才有 deleted_at 列）
+    ensureTrashSchema();
+    syncUserVersion();
     persist();
-    return Object.assign(common, { backupFile: file });
+
+    /**
+     * 返回给装配层（main.js）的启动信息：
+     *   migration   从哪个版本升到哪个版本、跑了哪些脚本、迁移前备份在哪
+     *   integrity   integrity_check 的结果
+     *   recovered   true = 主库坏了，这一轮跑的是备份（界面上要告诉用户）
+     */
+    const common = {
+      dbPath,
+      backupDir,
+      migration: lastMigration,
+      integrity: opened.integrity,
+      recovered: !!opened.recoveredFrom,
+      recoveredFrom: opened.recoveredFrom,
+      quarantined: opened.quarantined,
+      // 数据目录锁：拿到锁才允许写（拿不到上面就抛 DB_LOCKED 了）
+      locked: lockHeld,
+      persistState: getPersistState()
+    };
+
+    // 每日备份：启动跑一次，之后由每小时巡检补（D4）
+    const daily = dailyBackupTick();
+    startBackupTimer();
+    return Object.assign(common, { backupFile: daily.file || '' });
+  } catch (e) {
+    // 启动失败不能把锁留着：下次启动会被自己挡住
+    releaseLock();
+    stopBackupTimer();
+    // 已经打开的库句柄要关掉（半启动状态不该继续持有文件）
+    if (db && typeof db.close === 'function') {
+      try {
+        db.close();
+      } catch (e2) {
+        /* 关不掉不影响「启动失败」这个结论 */
+      }
+    }
+    db = null;
+    throw e;
   }
-  return Object.assign(common, { backupFile: '' });
+}
+
+/**
+ * D8：库的结构版本比程序新 → 拒绝启动。
+ *
+ * 为什么不在 restoreFrom 里判就够了：restoreFrom 只管「恢复别人的库」，
+ * 而回滚安装包 / 两个版本共用便携目录时，是**正常启动**撞上新库。
+ *
+ * @throws {Error} code='DB_VERSION_TOO_NEW'
+ */
+function assertNotDowngraded() {
+  const supported = Number(migrations.SCHEMA_VERSION) || 0;
+  /**
+   * 新库（还只有空 schema）里没有 meta 表，读版本会抛 no such table ——
+   * 这不是错误，读不到就是 0。这里必须自己吞掉这次读失败，
+   * 但不能把真错误（比如磁盘坏了）一起吞：只兜「表不存在」这种情况。
+   */
+  let stored = 0;
+  try {
+    stored = Number(getMeta('schemaVersion', 0)) || 0;
+  } catch (e) {
+    stored = 0;
+  }
+  const userVersion = readUserVersion();
+  const found = Math.max(stored, userVersion);
+  if (found > supported) {
+    throw errWithCode(
+      'DB_VERSION_TOO_NEW',
+      '这个数据目录的结构是 v' +
+        found +
+        '，当前程序只支持到 v' +
+        supported +
+        '（多半是用旧版程序打开了新版的数据）。' +
+        '为避免旧版迁移脚本破坏新结构，本次启动已中止，磁盘上的数据没有任何改动。' +
+        '请升级到最新版程序后再打开。'
+    );
+  }
+  return { stored, userVersion, supported };
+}
+
+/** 读库里的 PRAGMA user_version（读不到就当 0，不让它拦住启动） */
+function readUserVersion() {
+  try {
+    const rows = all('PRAGMA user_version');
+    if (!rows.length) return 0;
+    const v = rows[0].user_version !== undefined ? rows[0].user_version : rows[0]['user_version'];
+    return Number(v) || 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+/**
+ * 把 schemaVersion 同步写进 PRAGMA user_version。
+ *
+ * 为什么同时写两处：meta 表是业务口径（迁移脚本靠它），user_version 是 SQLite 自带口径，
+ * 好处是哪怕 meta 表被写坏 / 被别的工具删掉，也还能判断「这个文件比程序新」。
+ * 尽力而为：写不进去不影响启动（老库可能是只读挂载进来的）。
+ */
+function syncUserVersion() {
+  try {
+    const v = Number(migrations.SCHEMA_VERSION) || 0;
+    if (readUserVersion() !== v) db.run('PRAGMA user_version = ' + v);
+  } catch (e) {
+    /* 只是辅助信号，失败不影响 */
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 数据目录 pid 锁（D13）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 判断 pid 是否还活着。
+ * @returns {boolean|null} true=活 false=死 null=判断不了（容器/沙箱里拿不到任务列表）
+ */
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    // ESRCH = 没这个进程；EPERM 等 = 有进程但没权限问，按「判断不了」处理
+    if (e && e.code === 'ESRCH') return false;
+    return null;
+  }
+}
+
+function readLockFile() {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 写锁文件（含心跳时间，给「判断不了 pid 死活」那条退化路径用） */
+function writeLockFile() {
+  if (!lockPath) return;
+  const now = Date.now();
+  if (!lockStartedAt) lockStartedAt = now;
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: process.pid, startedAt: lockStartedAt, touchedAt: now, app: 'test-tool' })
+  );
+}
+
+/** 心跳：让 mtime 保持新鲜，避免别的进程把活锁判成陈旧锁 */
+function touchLock() {
+  if (!lockHeld || !lockPath) return;
+  try {
+    writeLockFile();
+  } catch (e) {
+    /* 心跳失败不该影响主流程 */
+  }
+}
+
+/**
+ * 拿数据目录锁。
+ *
+ * 判定顺序：
+ *   1. 锁文件不存在 → 直接写自己的；
+ *   2. 锁里 pid 就是自己（同进程重入 / 测试里连续 init 多个目录）→ 接管；
+ *   3. pid 已死 → 陈旧锁，接管并记日志；
+ *   4. pid 活着 → 抛 DB_LOCKED（带占用者 pid / 启动时间，界面能说清是谁占着）；
+ *   5. 判断不了死活（EPERM / 沙箱）→ 退化成「锁文件 mtime 在 LOCK_STALE_MS 内视为活锁」。
+ *
+ * @throws {Error} code='DB_LOCKED'
+ */
+function acquireLock(dataDir) {
+  releaseLock(); // 换目录时先把上一把放掉（同一进程只会持一把）
+  lockPath = path.join(dataDir, LOCK_FILE_NAME);
+  lockStartedAt = 0;
+
+  const existing = readLockFile();
+  if (existing && existing.pid) {
+    const holder = Number(existing.pid);
+    const alive = holder === process.pid ? true : pidAlive(holder);
+    const isSelf = holder === process.pid;
+    if (!isSelf && alive === true) {
+      throw errWithCode(
+        'DB_LOCKED',
+        '这个数据目录正被另一个进程占用（pid ' +
+          holder +
+          '，启动于 ' +
+          (existing.startedAt ? new Date(Number(existing.startedAt)).toLocaleString() : '未知') +
+          '）。同一个数据目录只能有一个程序在写，否则会互相覆盖。' +
+          '如果确定那个进程已经没了，删掉 ' +
+          lockPath +
+          ' 再启动。'
+      );
+    }
+    if (!isSelf && alive === null) {
+      // 判断不了死活：用 mtime 兜底（沙箱/容器里 kill(pid,0) 会 EPERM）
+      let age = LOCK_STALE_MS + 1;
+      try {
+        age = Date.now() - fs.statSync(lockPath).mtimeMs;
+      } catch (e) {
+        age = LOCK_STALE_MS + 1;
+      }
+      if (age < LOCK_STALE_MS) {
+        throw errWithCode(
+          'DB_LOCKED',
+          '这个数据目录的锁刚被更新过（' +
+            Math.round(age / 1000) +
+            ' 秒前，pid ' +
+            holder +
+            '），判断不了那个进程还在不在，按占用处理。' +
+            '确认没有别的实例时删掉 ' +
+            lockPath +
+            ' 再启动。'
+        );
+      }
+      console.error('[store] 陈旧锁（pid ' + holder + ' 判断不了死活但已很久没心跳），接管');
+    } else if (!isSelf && alive === false) {
+      console.error('[store] 发现陈旧锁（pid ' + holder + ' 已退出），接管');
+    }
+  }
+
+  try {
+    writeLockFile();
+    lockHeld = true;
+  } catch (e) {
+    // 写不了锁文件（只读目录）也不能让程序起不来：退化成「无并发保护」并记日志
+    console.error('[store] 写 pid 锁失败，本次不做并发保护', e);
+    lockHeld = false;
+  }
+  return lockHeld;
+}
+
+/** 放锁：只删自己写的那把（别把别人的锁删了） */
+function releaseLock() {
+  if (!lockHeld || !lockPath) {
+    lockHeld = false;
+    return;
+  }
+  try {
+    const cur = readLockFile();
+    if (cur && Number(cur.pid) === process.pid) fs.unlinkSync(lockPath);
+  } catch (e) {
+    /* 删不掉就留着，下次启动会按陈旧锁接管 */
+  }
+  lockHeld = false;
+}
+
+/** 当前是否持锁（启动信息 / 测试用） */
+function hasLock() {
+  return lockHeld;
+}
+
+/* ------------------------------------------------------------------ *
+ * 每日备份（D4 / D5 / D6 / T9）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 今天该不该备份：该就备份一份，成功**才**写 lastBackup。
+ *
+ * 为什么「成功才写」是硬规则（T9 盯的就是这条）：
+ * 备份失败（磁盘满 / backups 目录只读 / 文件被占用）时 backup() 返回 ''。
+ * 这时如果记了今天，下次启动就不会再试，用户从此没有备份，
+ * 而界面上还写着「今天已备份」—— 同一件事在两处有相反说法。
+ *
+ * @returns {{ok: boolean, file: string, skipped?: string, error?: string}}
+ */
+function dailyBackupTick() {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    if (getMeta('lastBackup') === today) return { ok: true, file: '', skipped: 'already-today' };
+    const file = backup();
+    if (!file) {
+      console.error('[store] daily backup failed, will retry on next tick/start');
+      return { ok: false, file: '', error: '备份失败（磁盘或目录不可写）' };
+    }
+    setMeta('lastBackup', today);
+    try {
+      persist();
+    } catch (e) {
+      schedulePersistRetry();
+    }
+    return { ok: true, file };
+  } catch (e) {
+    console.error('[store] daily backup tick failed', e);
+    return { ok: false, file: '', error: String((e && e.message) || e) };
+  }
+}
+
+/**
+ * 每小时巡检一次（D4）。
+ *
+ * 为什么需要：closeAction 默认是 'tray'，托盘常驻数周的现象很常见 ——
+ * 只靠 init 那一次，用户几周不重启就几周没有新备份。
+ * 定时器 unref：它不该把进程吊在事件循环里。
+ */
+function startBackupTimer() {
+  stopBackupTimer();
+  backupTimer = setInterval(() => {
+    dailyBackupTick();
+    // 顺手给锁续心跳：长期运行的实例不该被别人判成陈旧锁
+    touchLock();
+  }, BACKUP_TICK_MS);
+  if (backupTimer.unref) backupTimer.unref();
+}
+
+function stopBackupTimer() {
+  if (backupTimer) {
+    clearInterval(backupTimer);
+    backupTimer = null;
+  }
 }
 
 function backupWithName(prefix) {
@@ -310,18 +1092,80 @@ function pruneBackups() {
   }
 }
 
+/**
+ * 安全副本的保留策略（D6）。
+ *
+ * 管的是两类**不该被无界堆下去**的文件：
+ *   data-before-*  —— 迁移前 / 恢复前的安全副本（每次 restore 尝试都会多一份）
+ *   data-corrupt-* —— 被隔离的坏库（主库一坏就多一份）
+ *
+ * 只按「最旧优先」删，各留 safetyBackupKeep 份（默认 10）。
+ * 为什么要留而不是全删：这两类是事故现场证据，出事了靠它们救回来；
+ * 但留着无界增长，最后会把磁盘和自己压死。
+ */
+function pruneSafetyBackups() {
+  for (const prefix of ['data-before-', 'data-corrupt-']) {
+    try {
+      const items = fs
+        .readdirSync(backupDir)
+        .filter((f) => f.indexOf(prefix) === 0 && f.endsWith('.db'))
+        .map((f) => {
+          const p = path.join(backupDir, f);
+          let mtime = 0;
+          try {
+            mtime = fs.statSync(p).mtimeMs;
+          } catch (e) {
+            mtime = 0;
+          }
+          return { name: f, mtime };
+        })
+        .sort((a, b) => a.mtime - b.mtime);
+      while (items.length > safetyBackupKeep) {
+        const old = items.shift();
+        try {
+          fs.unlinkSync(path.join(backupDir, old.name));
+        } catch (e) {
+          console.error('[store] prune safety backup failed', old.name, e);
+        }
+      }
+    } catch (e) {
+      console.error('[store] prune safety backups failed', prefix, e);
+    }
+  }
+}
+
+/** 安全副本保留份数（设置页/测试可改，1..100） */
+function setSafetyBackupKeep(value) {
+  const n = Math.floor(Number(value));
+  safetyBackupKeep = !isFinite(n) || n <= 0 ? DEFAULT_SAFETY_BACKUP_KEEP : Math.max(1, Math.min(100, n));
+  return safetyBackupKeep;
+}
+
+function getSafetyBackupKeep() {
+  return safetyBackupKeep;
+}
+
 function backup() {
   const file = backupWithName('data');
   pruneBackups();
+  // 每日备份也顺手收一次安全副本：这是备份目录唯一「一定会被调用」的地方
+  pruneSafetyBackups();
   return file;
 }
 
 /**
- * 清除备份：只删 backups/ 下的 .db（含 .db.tmp），不碰 data.db 本身。
- * 返回删掉几个、释放多少字节，界面拿去回报。
+ * 清除备份：删掉 backups/ 下的 .db（含 .db.tmp），不碰 data.db / data.db.prev 本身。
+ *
+ * **语义要说清（D6）**：这里是「清空备份目录」的按钮，所以
+ *   data-YYYY-MM-DD-*（每日备份）
+ *   data-before-*（迁移前 / 恢复前安全副本）
+ *   data-corrupt-*（隔离的坏库）
+ * **一起删**，和界面文案「清除所有备份」一致；保留策略（各留 10 份）只在
+ * 「自动轮转」时生效，用户主动清空时不跟他讲轮转。
+ * 返回按类别分开的计数，界面才能说清「删了 3 份每日备份和 2 份迁移前备份」。
  */
 function clearBackups() {
-  const out = { removed: 0, bytes: 0, kept: 0 };
+  const out = { removed: 0, bytes: 0, kept: 0, daily: 0, safety: 0 };
   let files = [];
   try {
     files = fs.readdirSync(backupDir);
@@ -338,6 +1182,8 @@ function clearBackups() {
       out.bytes += fs.statSync(p).size;
       fs.unlinkSync(p);
       out.removed++;
+      if (f.indexOf('data-before-') === 0 || f.indexOf('data-corrupt-') === 0) out.safety++;
+      else out.daily++;
     } catch (e) {
       console.error('[store] clear backups failed', f, e);
     }
@@ -350,6 +1196,8 @@ function clearBackups() {
  *
  * 先停掉 400ms 防抖计时器 —— 否则操作后内存里的旧数据会被又写回磁盘，
  * 界面上就是「清空了又自己回来」，这是这块最容易出的事故。
+ * **同时要停掉写盘失败的重试定时器（D2 新增）**：它也是「迟到的写盘」，
+ * 不清掉的话清库之后会被它把旧库写回来，同一个事故的第二条路径。
  * 备份目录不动（它是另一个选项的目标）。
  */
 function clearLocalData() {
@@ -357,8 +1205,16 @@ function clearLocalData() {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  persistState.pending = false;
+  persistState.failures = 0;
+  persistState.lastError = '';
   const removed = [];
-  for (const p of [dbPath, dbPath + '.tmp']) {
+  // data.db.prev 也要删：它是旧数据的一份完整拷贝，留着等于「清库没清干净」
+  for (const p of [dbPath, dbPath + '.tmp', dbPath + PREV_SUFFIX]) {
     try {
       if (p && fs.existsSync(p)) {
         fs.unlinkSync(p);
@@ -371,8 +1227,11 @@ function clearLocalData() {
   db = new SQL.Database();
   db.run(SCHEMA);
   db.run(migrations.LINK_DDL);
+  // 清库后重建的空库同样要带 run_cases（否则归档会往一张不存在的表里写）
+  db.run(migrations.RUN_CASES_DDL);
   setMeta('schemaVersion', migrations.SCHEMA_VERSION);
   ensureTrashSchema();
+  syncUserVersion();
   persist();
   lastMigration = null;
   return { removed, dbPath, backupDir };
@@ -776,20 +1635,25 @@ function searchableDataExpr(collection) {
   for (const k of topLevel) sets.push(`'$.${k}', ''`);
   for (const k of nestedArrays) sets.push(`'$.${k}', ''`);
   if (sets.length) {
-    expr = `json_set(data, ${sets.join(', ')})`;
+    /**
+     * M3：先 json_valid 再 json_set。
+     *
+     * 为什么必须这样：json_set 遇到不合法的 JSON 会**抛** `malformed JSON`，
+     * 一条坏 data 就足以让整个关键字搜索挂掉（用户只看到「搜索失败」，
+     * 却不知道是哪一条烂了，也没法自救）。
+     * CASE 是惰性求值，坏行根本不会进 json_set，退化成「拿原文去匹配」——
+     * 坏行匹配不到密码以外的内容，但**不会让整表搜索失败**。
+     */
+    expr = `(CASE WHEN json_valid(data) THEN json_set(data, ${sets.join(', ')}) ELSE data END)`;
   }
   return expr;
 }
 
 /**
- * 列表。
- *
- * **默认只返回未删除的**（deleted_at = 0）—— 这条不能反过来，
- * 否则所有现有页面（列表 / 统计 / 导出 / 详情）都会被回收站里的记录污染。
- * 需要连回收站一起看的场景显式传 `{ includeDeleted: true }`。
+ * 把过滤条件拼成 WHERE 片段（list / listPage 共用，避免两处条件写歪）。
  */
-function list(collection, opts = {}) {
-  const { keyword = '', tag = '', favorite = false, includeDeleted = false } = opts;
+function buildWhere(collection, opts) {
+  const { keyword = '', tag = '', favorite = false, includeDeleted = false } = opts || {};
   const where = ['collection = ?'];
   const params = [collection];
   if (!includeDeleted) where.push('deleted_at = 0');
@@ -810,11 +1674,75 @@ function list(collection, opts = {}) {
     params.push(`%${tag}%`);
   }
   if (favorite) where.push('favorite = 1');
+  return { where, params };
+}
+
+/** LIMIT 子句：limit 为 Infinity / 0 / 非法值时不下 LIMIT（整表都要） */
+function limitClause(limit) {
+  const n = Number(limit);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return ' LIMIT ' + Math.floor(n);
+}
+
+/**
+ * 列表（**推荐入口，D3**）：返回 `{items, total, truncated}`。
+ *
+ * 为什么要 total：原来只有 `LIMIT 5000` 的裸数组，下游一律把它当全集用，
+ * 于是「120/5000 覆盖率」和「去重永远报 1」这类**自信的错误百分比**就出来了。
+ * total 用同一条 WHERE 单独 COUNT(*)，所以截断不截断它都是真数。
+ *
+ * truncated = 「这次返回的比总量少」，界面据此显示「显示 5000 / 共 6300 条」。
+ *
+ * @param {string} collection
+ * @param {{keyword?:string, tag?:string, favorite?:boolean, includeDeleted?:boolean, limit?:number}} [opts]
+ *   limit 默认 LIST_LIMIT（5000）；传 Infinity / 0 = 不截断（覆盖率这类全量口径用）。
+ * @returns {{items: object[], total: number, truncated: boolean}}
+ */
+function listPage(collection, opts = {}) {
+  const { where, params } = buildWhere(collection, opts);
+  const limit = opts && opts.limit !== undefined ? opts.limit : LIST_LIMIT;
+  const countRows = all(`SELECT COUNT(*) AS n FROM records WHERE ${where.join(' AND ')}`, params);
+  const total = countRows.length ? Number(countRows[0].n) || 0 : 0;
   const rows = all(
-    `SELECT * FROM records WHERE ${where.join(' AND ')} ORDER BY favorite DESC, updated_at DESC LIMIT 5000`,
+    `SELECT * FROM records WHERE ${where.join(' AND ')} ORDER BY favorite DESC, updated_at DESC` + limitClause(limit),
     params
   );
-  return rows.map(hydrate);
+  const items = rows.map(hydrate);
+  return { items, total, truncated: items.length < total };
+}
+
+/**
+ * 列表（**兼容入口**）：返回真数组，另外挂了三样**非枚举**元信息：
+ *   .items     指向数组自身（新调用方写 `list(...).items` 也能跑）
+ *   .total     同过滤条件的真实条数
+ *   .truncated 是否被 LIMIT 截断
+ *
+ * 为什么不是直接改成 `{items,total,truncated}`：
+ * 这个函数的调用方遍布 electron/demo.js 和 scripts/test-*.cjs（约 40 处），
+ * 全是 `.length / .some / .find / [0]` 的数组用法，一次性改形状会把
+ * 这一批之外的代码全部弄红。所以：
+ *   · **跨进程 / 新代码一律用 listPage()（或 IPC 的 records:list）**；
+ *   · list() 保留数组形状，元信息用非枚举属性挂上去（JSON.stringify / 结构化克隆都不受影响）。
+ * 非枚举是刻意的：`JSON.stringify(list(...))` 必须和以前一模一样。
+ *
+ * **默认只返回未删除的**（deleted_at = 0）—— 这条不能反过来，
+ * 否则所有现有页面（列表 / 统计 / 导出 / 详情）都会被回收站里的记录污染。
+ * 需要连回收站一起看的场景显式传 `{ includeDeleted: true }`。
+ */
+function list(collection, opts = {}) {
+  const page = listPage(collection, opts);
+  const arr = page.items;
+  const attach = (key, value) => {
+    try {
+      Object.defineProperty(arr, key, { value, enumerable: false, configurable: true });
+    } catch (e) {
+      /* 挂不上就算了，数组本身仍然可用 */
+    }
+  };
+  attach('items', arr);
+  attach('total', page.total);
+  attach('truncated', page.truncated);
+  return arr;
 }
 
 /** 单条读取。默认看不到回收站里的，includeDeleted 才给。 */
@@ -842,12 +1770,33 @@ function keepUnknownFields(collection, incoming, existingData) {
   return out;
 }
 
+/**
+ * 保存一条记录（新增 / 更新）。
+ *
+ * 入参：
+ *   id              有就走更新，没有就新建
+ *   collection      集合 key（必填）
+ *   data / tags / favorite
+ *   baseUpdatedAt   （可选，D10 乐观锁）客户端读到的 updated_at；
+ *                   和库里不一致 → 不写，返回 { conflict:true, current }
+ *   allowCreate     （可选，M8）显式允许「传了 id 但库里没有 → 用这个 id 新建」
+ *
+ * M8 的两条硬规则（以前是静默的错误行为）：
+ *   1. 传了 id 但库里没有这条 → 抛 RECORD_NOT_FOUND。
+ *      原来会**丢掉调用方的 id** 新建一条，调用方以为自己改的是 A，
+ *      实际库里多了一条 B，A 一个字节都没动。
+ *   2. id 存在但 collection 不一致 → 抛 COLLECTION_MISMATCH。
+ *      跨集合撞 id 时原来直接改掉别人那条记录的 data（真正的改错数据）。
+ *
+ * @returns {object} 正常返回记录本体；撞乐观锁时返回 {conflict:true, current, collection}
+ * @throws code='RECORD_NOT_FOUND' | 'COLLECTION_MISMATCH' | 'UNKNOWN_COLLECTION'
+ */
 function save(input) {
-  const { id, collection, tags = [], favorite = false } = input || {};
+  const { id, collection, tags = [], favorite = false, baseUpdatedAt, allowCreate } = input || {};
   // 内部标记（__secretUnreadable 等）只在内存里用，绝不落库
   const data = stripInternalKeys(input && input.data);
   const conf = COLLECTION_MAP[collection];
-  if (!conf) throw new Error('未知集合: ' + collection);
+  if (!conf) throw errWithCode('UNKNOWN_COLLECTION', '未知集合: ' + collection);
   const now = Date.now();
 
   let recordId = id;
@@ -857,6 +1806,34 @@ function save(input) {
    * 顺手把 deleted_at 归零：能保存 = 它又活了。
    */
   const existing = recordId ? get(recordId, { includeDeleted: true }) : null;
+
+  // M8-1：传了 id 却没有这条记录 —— 不再静默新建
+  if (recordId && !existing && !allowCreate) {
+    throw errWithCode(
+      'RECORD_NOT_FOUND',
+      '记录不存在（id=' + recordId + '），可能已被彻底删除。若要按这个 id 新建，请显式传 allowCreate:true。'
+    );
+  }
+  // M8-2：id 跨集合冲突 —— 不许改别人的记录
+  if (existing && existing.collection !== collection) {
+    throw errWithCode(
+      'COLLECTION_MISMATCH',
+      '记录 id=' + recordId + ' 属于「' + existing.collection + '」集合，不能用「' + collection + '」的字段改它'
+    );
+  }
+  /**
+   * D10 乐观锁：客户端带上「我读到的 updated_at」。
+   * 库里已经变了（后台同步 / 另一个窗口 / 另一个标签页改过）→ 不写，把当前的给回去，
+   * 由界面决定「覆盖 / 放弃 / 看差异」。
+   * 不传这个参数 = 保持旧行为（向后兼容，老调用方一个字节都不用改）。
+   */
+  if (existing && baseUpdatedAt !== undefined && baseUpdatedAt !== null && String(baseUpdatedAt) !== '') {
+    const base = Number(baseUpdatedAt);
+    if (Number.isFinite(base) && base !== Number(existing.updated_at)) {
+      return { conflict: true, id: recordId, collection: existing.collection, current: existing };
+    }
+  }
+
   const finalData = existing ? keepUnknownFields(collection, data, existing.data) : data;
 
   const title = String(finalData[conf.titleField] || '').trim() || '(未命名)';
@@ -880,7 +1857,13 @@ function save(input) {
       recordId
     ]);
   } else {
-    recordId = 'r_' + now.toString(36) + Math.random().toString(36).slice(2, 8);
+    /**
+     * 新建。两种情况：
+     *   · 调用方没给 id（常态）→ 生成一个；
+     *   · 调用方给了 id + allowCreate:true（M8 的显式许可，importAll 保 id 用）→ 用他的。
+     * 没给 allowCreate 又给了库里不存在的 id 的，上面已经抛 RECORD_NOT_FOUND 了。
+     */
+    if (!recordId) recordId = 'r_' + now.toString(36) + Math.random().toString(36).slice(2, 8);
     run(
       'INSERT INTO records (id, collection, title, data, tags, favorite, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       [recordId, collection, title, payload, tagStr, favorite ? 1 : 0, now, now]
@@ -975,6 +1958,134 @@ function counts(opts = {}) {
   const out = {};
   for (const r of rows) out[r.collection] = r.n;
   return out;
+}
+
+/* ------------------------------------------------------------------ *
+ * 用例级执行结果（run_cases，表结构见 migrations.RUN_CASES_DDL）
+ *
+ * 为什么单独放一段：
+ *   这两件事（读明细 / 覆盖写明细）都不属于「记录 CRUD」—— run_cases 不是 records 里的
+ *   集合，它挂靠 records.id（collection='runs' 的那条），语义是「一次执行的用例快照」。
+ *
+ * 为什么明细要落库而不是每次现解析报告：
+ *   ① 报告目录会被删/被移动/被下一次跑批覆盖，现解析等于「历史成绩单没了」；
+ *   ② 「这条用例上次通过吗」要跨多次执行比对，只有库里有历史才比得出来。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 明细里文本字段的字符上限。
+ *
+ * 为什么要有上限：Allure 的 trace 是外部产物，一条挂了 20 层包装的异常能写到几 MB，
+ * 一次归档几十条就能把库撑到几十 MB —— 而「整库导出写盘」的成本是按库体积算的（D11）。
+ * 20k 字符足够放下任何一份真需要的堆栈；超了截断并留标记，不静默丢。
+ */
+const RUN_CASE_TEXT_LIMIT = 20000;
+
+/** 文本归一化：非字符串一律 null（空串也算「没有」） */
+function runCaseText(v, limit) {
+  if (v === undefined || v === null) return null;
+  const s = String(v);
+  if (!s) return null;
+  const max = limit || RUN_CASE_TEXT_LIMIT;
+  return s.length > max ? s.slice(0, max) + '…（内容过长，已截断）' : s;
+}
+
+/** 按契约（src/platform/api.ts 的 RunCase）归一化一条明细 */
+function normalizeRunCase(item) {
+  if (!item || typeof item !== 'object') return null;
+  const name = runCaseText(item.case_name, 2000);
+  if (!name) return null; // case_name 是 NOT NULL，没有名字的行直接丢（不写脏数据）
+  const d = Number(item.duration_ms);
+  return {
+    case_id: runCaseText(item.case_id, 200),
+    case_name: name,
+    // 状态统一小写：Allure 的写法是 passed/failed/broken/skipped，未知一律 unknown
+    status: String(item.status === undefined || item.status === null || item.status === '' ? 'unknown' : item.status).toLowerCase(),
+    // 报告里没有 start/stop（或 stop 不大于 start）→ NULL，而不是 0：
+    // 「跑了 0 毫秒」和「报告没给耗时」在界面上是两句话
+    duration_ms: Number.isFinite(d) && d > 0 ? Math.round(d) : null,
+    message: runCaseText(item.message),
+    stack: runCaseText(item.stack),
+    source: runCaseText(item.source, 2000)
+  };
+}
+
+/**
+ * 读一次执行的全部用例明细。
+ *
+ * @param {string} runId records.id（collection='runs'）
+ * @returns {Array<{case_id: string|null, case_name: string, status: string,
+ *   duration_ms: number|null, message: string|null, stack: string|null, source: string|null}>}
+ *   空 runId / 未知 runId / 没有明细 → 空数组（**不抛**：详情页拿到空列表就是「没有明细」，
+ *   不该变成一个报错弹窗）。
+ */
+function runCases(runId) {
+  const id = String(runId === undefined || runId === null ? '' : runId).trim();
+  if (!id || !db) return [];
+  // 按 id 升序 = 写入顺序 = 报告解析后的顺序（allure.parseAllureDir 按 start 排过）
+  const rows = all(
+    'SELECT case_id, case_name, status, duration_ms, message, stack, source FROM run_cases WHERE run_id = ? ORDER BY id',
+    [id]
+  );
+  return rows.map((r) => ({
+    case_id: r.case_id === undefined || r.case_id === null ? null : String(r.case_id),
+    case_name: String(r.case_name === undefined || r.case_name === null ? '' : r.case_name),
+    status: String(r.status === undefined || r.status === null || r.status === '' ? 'unknown' : r.status),
+    duration_ms: r.duration_ms === undefined || r.duration_ms === null ? null : Number(r.duration_ms),
+    message: r.message === undefined || r.message === null ? null : String(r.message),
+    stack: r.stack === undefined || r.stack === null ? null : String(r.stack),
+    source: r.source === undefined || r.source === null ? null : String(r.source)
+  }));
+}
+
+/**
+ * 覆盖写一次执行的用例明细（**先删后插**，同一 run 反复写不翻倍）。
+ *
+ * 为什么是「先删后插」而不是 INSERT OR REPLACE：
+ *   UNIQUE(run_id, case_id, case_name) 在 case_id 为 NULL 时**不生效**
+ *   （SQLite 里 NULL 互不相等，两行 (run, NULL, '甲') 会被当成两条不同的行）。
+ *   报告里认不出 case_id 的用例恰恰是最常见的一种，靠 OR REPLACE 挡不住重复，
+ *   所以幂等靠 DELETE：整份明细是一个整体，重写就该是「换成新的一份」。
+ *   批内还留了 OR REPLACE 兜住「同一份报告里同名同 id 出现两次」的极端情况。
+ *
+ * 事务：默认自己开一个（调用方已经在事务里时，自动跟随外层）。
+ * 归档那边把「写记录 + 写明细」包在同一个事务里，于是不会出现
+ * 「记录建好了、用例明细只写了一半」。
+ *
+ * @param {string} runId
+ * @param {object[]} cases 每条按 RunCase 契约（多余字段忽略，缺的补 null）
+ * @returns {{runId: string, written: number, skipped: number}} skipped = 没有名字被丢掉的行数
+ */
+function saveRunCases(runId, cases) {
+  const id = String(runId === undefined || runId === null ? '' : runId).trim();
+  const list = Array.isArray(cases) ? cases : [];
+  if (!id) return { runId: '', written: 0, skipped: list.length };
+  if (!db) throw errWithCode('STORE_NOT_READY', '数据库还没打开，不能写用例明细');
+
+  const rows = [];
+  let skipped = 0;
+  for (const item of list) {
+    const row = normalizeRunCase(item);
+    if (!row) {
+      skipped++;
+      continue;
+    }
+    rows.push(row);
+  }
+
+  withTransaction(() => {
+    run('DELETE FROM run_cases WHERE run_id = ?', [id]);
+    for (const r of rows) {
+      run(
+        'INSERT OR REPLACE INTO run_cases (run_id, case_id, case_name, status, duration_ms, message, stack, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [id, r.case_id, r.case_name, r.status, r.duration_ms, r.message, r.stack, r.source]
+      );
+    }
+  });
+  // 跟 save() 保持一致：走 400ms 防抖，让「归档一条 = 一次写盘」，
+  // 而不是「写记录一次、写明细再一次」的两次整库导出（D11 的成本）。
+  schedulePersist();
+  return { runId: id, written: rows.length, skipped };
 }
 
 /* ------------------------------------------------------------------ *
@@ -1088,7 +2199,8 @@ function syncApis(input) {
   const seen = new Set();
   const changedList = [];
 
-  run('BEGIN');
+  // 事务边界走 txBegin/txCommit/txRollback：D11 的「在不在事务里」全靠这本账
+  txBegin();
   try {
     for (const item of items) {
       if (!item || typeof item !== 'object') {
@@ -1180,9 +2292,9 @@ function syncApis(input) {
         changedList.push({ apiId: hit.id, name: next.name || '', method: next.method || '', url: next.url || '', changes });
       }
     }
-    run('COMMIT');
+    txCommit();
   } catch (e) {
-    run('ROLLBACK');
+    txRollback();
     throw e;
   }
 
@@ -1299,7 +2411,8 @@ const links = {
 
     const before = new Set(links.forApi(apiId).map((r) => r.file_path + '\u0001' + r.case_title));
     const now = Date.now();
-    run('BEGIN');
+    // 同 syncApis：事务记账走 txBegin/txCommit/txRollback
+    txBegin();
     try {
       run('DELETE FROM case_api_links WHERE api_id = ?', [String(apiId)]);
       for (const c of clean) {
@@ -1308,13 +2421,12 @@ const links = {
           [c.filePath, c.caseTitle, c.caseIndex, String(apiId), 'manual', now]
         );
       }
-      run('COMMIT');
+      txCommit();
     } catch (e) {
-      run('ROLLBACK');
+      txRollback();
       throw e;
     }
     schedulePersist();
-
     let added = 0;
     for (const k of wanted) if (!before.has(k)) added++;
     let removed = 0;
@@ -1625,13 +2737,17 @@ function inspectDbFile(filePath) {
   }
 }
 
-/** 把当前库复制到任意位置（导出整库） */
+/**
+ * 把当前库复制到任意位置（导出整库）。
+ *
+ * D5 同样的道理：导出前必须先把未决写入落盘，否则导出去的 .db 是 400ms 前的快照。
+ * 落盘失败就**不导出**（宁可报错，也不给用户一份缺数据的备份）。
+ */
 function exportDbTo(target) {
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
+  const flushed = flushPersist();
+  if (!flushed.ok) {
+    throw errWithCode('PERSIST_FLUSH_FAILED', '导出前把未决修改落盘失败，已取消导出：' + flushed.error);
   }
-  persist();
   fs.copyFileSync(dbPath, target);
   return { file: target, bytes: fs.statSync(target).size };
 }
@@ -1688,6 +2804,8 @@ function restoreFrom(filePath) {
     try {
       next.run(SCHEMA);
       next.run(migrations.LINK_DDL);
+      // 外来的老库也要有 run_cases（和 init 同一个理由：换库路径不走 migrate 时兜住）
+      next.run(migrations.RUN_CASES_DDL);
       migrated = migrate({ backup: false });
       ensureTrashSchema();
       // 迁移之后再校验一次：迁移把结构改坏也要在这里拦住
@@ -1708,7 +2826,41 @@ function restoreFrom(filePath) {
     throw errWithCode('RESTORE_FAILED', '恢复失败（当前数据库没有被改动）：' + ((e && e.message) || e), e);
   }
 
-  // 到这里候选库已经完全可用，才真正切库
+  /**
+   * 到这里候选库已经完全可用，才真正落盘 + 切库。
+   *
+   * **D7：先把候选库写盘，写盘成功才切内存库**（顺序和以前是反的）。
+   * 以前是「db = next 再 persist」，persist 一失败就变成「内存是新库、磁盘是旧库」，
+   * 而返回的文案还是「已装上」—— 同一件事两处说法，下次启动数据就回去了。
+   * 现在：写盘失败 → 磁盘和内存都还是旧库，抛 RESTORE_PERSIST_FAILED（带 code）。
+   * 写盘本身走 writeDbAtomically（临时文件 + 尺寸 + 魔数校验），失败不会污染 data.db。
+   */
+  try {
+    writeDbAtomically(dbPath, Buffer.from(next.export()));
+  } catch (e) {
+    try {
+      next.close();
+    } catch (e2) {
+      /* 关不掉不影响「原库没动」 */
+    }
+    db = prevDb;
+    notePersistFailure(e);
+    throw errWithCode(
+      'RESTORE_PERSIST_FAILED',
+      '恢复失败：新库写盘没成功（' +
+        ((e && e.message) || e) +
+        '）。当前数据库和磁盘都还是恢复前的样子，恢复前的安全副本在 ' +
+        safety,
+      e
+    );
+  }
+  persistState.ok = true;
+  persistState.lastOkAt = Date.now();
+  persistState.failures = 0;
+  persistState.lastError = '';
+  persistState.pending = false;
+
+  // 落盘成功后才切内存库（这一步只是指针替换，不会失败）
   try {
     prevDb.close();
   } catch (e) {
@@ -1716,16 +2868,6 @@ function restoreFrom(filePath) {
   }
   db = next;
   lastMigration = migrated;
-
-  try {
-    persist();
-  } catch (e) {
-    throw errWithCode(
-      'RESTORE_PERSIST_FAILED',
-      '备份已经装上但写盘失败：' + ((e && e.message) || e) + '；恢复前的数据在 ' + safety,
-      e
-    );
-  }
 
   return {
     backupFile: safety,
@@ -1771,77 +2913,176 @@ function exportAll(includeSecrets, collection) {
   return payload;
 }
 
+/* ------------------------------------------------------------------ *
+ * 导入（D12）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 内容的稳定指纹（用于「无 id 的行」去重）。
+ *
+ * 为什么不能用磁盘上的 data 原文哈希：data 里的密码字段是本机 DPAPI 加密的，
+ * 同一段明文每次加密结果都不同，哈希永远对不上 → 去重永远失效。
+ * 所以哈希的是**解密后的明文**，并且把 key 排序，保证同内容不同键序也判成同一条。
+ */
+function contentHash(data) {
+  const stable = (v) => {
+    if (Array.isArray(v)) return v.map(stable);
+    if (v && typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v).sort()) out[k] = stable(v[k]);
+      return out;
+    }
+    return v;
+  };
+  try {
+    return crypto.createHash('sha1').update(JSON.stringify(stable(data || {}))).digest('hex');
+  } catch (e) {
+    return '';
+  }
+}
+
+/** 去重键：集合 + 标题 + 内容指纹 */
+function dupKey(collection, title, hash) {
+  return String(collection) + '\u0001' + String(title || '') + '\u0001' + String(hash || '');
+}
+
+/**
+ * 整份导入（JSON 备份 / 按集合导入）。
+ *
+ * D12 的两件事：
+ *   1. **事务**：整份导入包在 BEGIN/COMMIT 里，中途抛错 ROLLBACK。
+ *      以前没有事务，第 300 条炸了，前 299 条已经进库 —— 用户看到「导入失败」，
+ *      库里却多了半份数据，再导入一次又是半份，永远说不清库里有几份。
+ *   2. **无 id 的行去重**：按 (collection, 标题, 内容指纹) 判重，
+ *      重复导入同一份文件不会再翻倍（以前每导一次就多一整套）。
+ *
+ * 计数口径（和以前一致，别改坏界面文案）：
+ *   imported  处理成功的行数（含原地更新、含被判重跳过的新增）
+ *   skipped   因为集合不认识 / only 过滤掉的行数
+ *   updated / keptIds / links 见名知义
+ *   duplicated（新增字段）本批次真正因「库里已有同内容」而没新建的行数
+ */
 function importAll(payload, only) {
   const list = Array.isArray(payload) ? payload : payload && payload.records;
-  if (!Array.isArray(list)) throw new Error('文件格式不对：缺少 records 数组');
+  if (!Array.isArray(list)) throw errWithCode('IMPORT_BAD_PAYLOAD', '文件格式不对：缺少 records 数组');
   let ok = 0;
   let skip = 0;
   let keptIds = 0;
   let updated = 0;
-
-  for (const item of list) {
-    if (!item || !COLLECTION_MAP[item.collection]) {
-      skip++;
-      continue;
-    }
-    if (only && item.collection !== only) {
-      skip++;
-      continue;
-    }
-
-    // 带 id 且本地没有这条 → 保留原 id。
-    // 用例↔接口关联是按 api 记录 id 挂的，换机器后 id 变了关联就全断了。
-    // 查重连回收站一起查：回收站里同 id 的走「更新」分支，顺带复活，
-    // 否则会走 INSERT 撞主键。
-    const existing = item.id ? get(String(item.id), { includeDeleted: true }) : null;
-    if (existing && existing.collection === item.collection) {
-      // 同一个 id 已存在 → 原地更新，重复导入同一份文件不会翻倍
-      save({ id: String(item.id), collection: item.collection, data: item.data || {}, tags: item.tags || [], favorite: !!item.favorite });
-      updated++;
-    } else if (item.id && !existing) {
-      const conf = COLLECTION_MAP[item.collection];
-      const data = item.data || {};
-      const title = String(data[conf.titleField] || item.title || '').trim() || '(未命名)';
-      const tags = Array.isArray(item.tags) ? item.tags.join(',') : String(item.tags || '');
-      run(
-        'INSERT INTO records (id, collection, title, data, tags, favorite, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [
-          String(item.id),
-          item.collection,
-          title,
-          JSON.stringify(serialize(item.collection, data)),
-          tags,
-          item.favorite ? 1 : 0,
-          Number(item.created_at) || Date.now(),
-          Number(item.updated_at) || Date.now()
-        ]
-      );
-      keptIds++;
-    } else {
-      save({ collection: item.collection, data: item.data || {}, tags: item.tags || [], favorite: !!item.favorite });
-    }
-    ok++;
-  }
-
-  // 关联：id 保住了就能直接挂回去；重复的忽略
+  let duplicated = 0;
   let linksOk = 0;
-  if (!only && payload && Array.isArray(payload.links)) {
-    for (const l of payload.links) {
-      if (!l || !l.api_id || !l.file_path || !l.case_title) continue;
-      if (!get(String(l.api_id))) continue; // 接口记录没导进来，挂上去也是悬空
-      run(
-        'INSERT OR IGNORE INTO case_api_links (file_path, case_title, case_index, api_id, source, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [
-          String(l.file_path),
-          String(l.case_title),
-          linkIndexOf(l.case_index),
-          String(l.api_id),
-          String(l.source || 'manual'),
-          Number(l.created_at) || Date.now()
-        ]
-      );
-      if (Number(db.getRowsModified()) > 0) linksOk++;
+
+  /**
+   * 去重索引（惰性建：只有真的出现「无 id 的行」时才去扫库）。
+   * value 是该集合已存在记录的 dupKey 集合。
+   */
+  const dupIndex = new Map();
+  const ensureIndex = (collection) => {
+    if (dupIndex.has(collection)) return dupIndex.get(collection);
+    const set = new Set();
+    try {
+      for (const row of all('SELECT * FROM records WHERE collection = ?', [collection])) {
+        const rec = hydrate(row);
+        set.add(dupKey(collection, rec.title, contentHash(rec.data)));
+      }
+    } catch (e) {
+      console.error('[store] 导入去重索引构建失败', collection, e);
     }
+    dupIndex.set(collection, set);
+    return set;
+  };
+
+  /**
+   * D12 的原子性 + D11 的记账：事务边界统一走 txBegin/txCommit/txRollback。
+   * 副作用：事务里误调 persist() 会拿到 PERSIST_IN_TRANSACTION（而不是 sql.js 那句
+   * 没有 code 的 busy），排查时一眼能看出「谁在不该写盘的地方写盘」。
+   */
+  txBegin();
+  try {
+    for (const item of list) {
+      if (!item || !COLLECTION_MAP[item.collection]) {
+        skip++;
+        continue;
+      }
+      if (only && item.collection !== only) {
+        skip++;
+        continue;
+      }
+
+      // 带 id 且本地没有这条 → 保留原 id。
+      // 用例↔接口关联是按 api 记录 id 挂的，换机器后 id 变了关联就全断了。
+      // 查重连回收站一起查：回收站里同 id 的走「更新」分支，顺带复活，
+      // 否则会走 INSERT 撞主键。
+      const existing = item.id ? get(String(item.id), { includeDeleted: true }) : null;
+      if (existing && existing.collection === item.collection) {
+        // 同一个 id 已存在 → 原地更新，重复导入同一份文件不会翻倍
+        save({ id: String(item.id), collection: item.collection, data: item.data || {}, tags: item.tags || [], favorite: !!item.favorite });
+        updated++;
+      } else if (item.id && !existing) {
+        const conf = COLLECTION_MAP[item.collection];
+        const data = item.data || {};
+        const title = String(data[conf.titleField] || item.title || '').trim() || '(未命名)';
+        const tags = Array.isArray(item.tags) ? item.tags.join(',') : String(item.tags || '');
+        run(
+          'INSERT INTO records (id, collection, title, data, tags, favorite, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          [
+            String(item.id),
+            item.collection,
+            title,
+            JSON.stringify(serialize(item.collection, data)),
+            tags,
+            item.favorite ? 1 : 0,
+            Number(item.created_at) || Date.now(),
+            Number(item.updated_at) || Date.now()
+          ]
+        );
+        keptIds++;
+      } else {
+        /**
+         * 无 id 的行：按内容判重后再决定建不建。
+         * 判重键里的标题必须和 save() 算出来的一致（save 用 titleField / '(未命名)'），
+         * 否则同一个文件导两次会算成两条不同的键。
+         */
+        const conf = COLLECTION_MAP[item.collection];
+        const data = item.data || {};
+        const title = String(data[conf.titleField] || item.title || '').trim() || '(未命名)';
+        const key = dupKey(item.collection, title, contentHash(data));
+        const index = ensureIndex(item.collection);
+        if (index.has(key)) {
+          // 库里已经有同集合、同标题、同内容的一条 → 不再新建（这就是「重复导入翻倍」的根）
+          duplicated++;
+        } else {
+          save({ collection: item.collection, data, tags: item.tags || [], favorite: !!item.favorite });
+          index.add(key);
+        }
+      }
+      ok++;
+    }
+
+    // 关联：id 保住了就能直接挂回去；重复的忽略
+    if (!only && payload && Array.isArray(payload.links)) {
+      for (const l of payload.links) {
+        if (!l || !l.api_id || !l.file_path || !l.case_title) continue;
+        if (!get(String(l.api_id))) continue; // 接口记录没导进来，挂上去也是悬空
+        run(
+          'INSERT OR IGNORE INTO case_api_links (file_path, case_title, case_index, api_id, source, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          [
+            String(l.file_path),
+            String(l.case_title),
+            linkIndexOf(l.case_index),
+            String(l.api_id),
+            String(l.source || 'manual'),
+            Number(l.created_at) || Date.now()
+          ]
+        );
+        if (Number(db.getRowsModified()) > 0) linksOk++;
+      }
+    }
+    txCommit();
+  } catch (e) {
+    txRollback();
+    if (e && e.code) throw e;
+    throw errWithCode('IMPORT_FAILED', '导入失败，已回滚（库里没有留下半份数据）：' + ((e && e.message) || e), e);
   }
 
   // 选项配置：并集合并，不覆盖你本机已经调过的显示名
@@ -1868,7 +3109,7 @@ function importAll(payload, only) {
   }
 
   if (ok) schedulePersist();
-  return { imported: ok, skipped: skip, keptIds, updated, links: linksOk };
+  return { imported: ok, skipped: skip, keptIds, updated, duplicated, links: linksOk };
 }
 
 function close() {
@@ -1876,18 +3117,47 @@ function close() {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  stopBackupTimer();
   try {
     persist();
   } catch (e) {
     console.error('[store] final persist failed', e);
   }
+  // 进程退出前放锁：不放的话下次启动会看到一把 pid 已死的陈旧锁（虽然能接管，但会留日志噪音）
+  releaseLock();
 }
 
 module.exports = {
   init,
   list,
+  /**
+   * listPage —— **跨进程 / 新代码的唯一推荐入口（D3）**。
+   *
+   * 为什么不再让 IPC 直接回 store.list() 的裸数组：
+   *   1. 裸数组只有 `LIMIT 5000` 之后的条数，下游一律当全集用，
+   *      覆盖率分母、归档去重计数全错（120/5000 而库里 6300）；
+   *   2. 「被截断」这件事必须能被上层看见，否则界面没法说「显示 5000 / 共 6300」。
+   * 所以 records:list 的 IPC 返回形状是 `{items,total,truncated}`（**本批次对外契约变更**），
+   * 进程内继续用 list() 的数组形状只是为了不弄红这一批之外的老调用方。
+   */
+  listPage,
   get,
   save,
+  /**
+   * 用例级执行结果（run_cases，v8，评审报告 §3.2）：
+   *   runCases(runId)            读一次执行的全部用例明细（空/未知 runId → []，不抛）
+   *   saveRunCases(runId, cases) 覆盖写（先删后插，同一 run 反复写不翻倍）
+   * 要「写记录 + 写明细」原子，调用方在外面套 withTransaction（ipc-allure 就是这么做的）。
+   */
+  runCases,
+  saveRunCases,
+  /* ---- 事务边界（D11：persist 在事务里会抛 PERSIST_IN_TRANSACTION） ---- */
+  withTransaction,
+  inTransaction,
   remove,
   purge,
   restore,
@@ -1902,6 +3172,18 @@ module.exports = {
   setBackupKeep,
   getBackupKeep,
   clampBackupKeep,
+  /* ---- D1 / D2 / D4 / D6：写盘可信度与备份巡检 ---- */
+  LIST_LIMIT,
+  DEFAULT_SAFETY_BACKUP_KEEP,
+  setSafetyBackupKeep,
+  getSafetyBackupKeep,
+  getPersistState,
+  flushPersist,
+  dailyBackupTick,
+  startBackupTimer,
+  stopBackupTimer,
+  hasLock,
+  pruneSafetyBackups,
   counts,
   links,
   syncApis,
@@ -1927,5 +3209,9 @@ module.exports = {
   },
   get backupDir() {
     return backupDir;
+  },
+  /** pid 锁文件路径（界面上「被占用」提示 / 测试断言用） */
+  get lockPath() {
+    return lockPath;
   }
 };

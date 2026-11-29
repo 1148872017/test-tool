@@ -56,7 +56,7 @@ export default function ScenePicker({ value, onChange, placeholder, readOnly }: 
         value: f.name,
         label: (
           <div className="scene-option">
-            <FileTextOutlined style={{ color: '#6c5ce7', marginRight: 6 }} />
+            <FileTextOutlined style={{ color: 'var(--primary)', marginRight: 6 }} />
             <span className="mono">{f.name}</span>
             <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
               {f.samplers} 个采样器

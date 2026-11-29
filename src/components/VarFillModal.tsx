@@ -5,6 +5,7 @@ import api from '../api';
 import { toast } from '../msg';
 import { extractVars, fillVars } from '../utils';
 import { parseVars } from './VarsEditor';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   open: boolean;
@@ -117,7 +118,7 @@ export default function VarFillModal({ open, text, title, varsRaw, onClose }: Pr
       open={open}
       title={title || '填充变量'}
       onCancel={onClose}
-      width={720}
+      width={DIALOG_W.lg}
       footer={[
         <Button
           key="raw"

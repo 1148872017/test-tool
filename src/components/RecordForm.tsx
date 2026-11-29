@@ -22,6 +22,7 @@ import {
   OptionsMap
 } from '../options';
 import { convertSelectionToVar, VAR_NAME_PATTERN } from '../utils';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   open: boolean;
@@ -269,7 +270,11 @@ export default function RecordForm({ open, conf, record, prefill, warnings, onCl
     const linkFields = conf.fields.filter((f: any) => f.type === 'link');
     linkFields.forEach(async (f: any) => {
       try {
-        const rows = await api.records(f.linkTo);
+        const res: any = await api.records(f.linkTo);
+        // records:list 的回包已经从裸数组改成 { items, total, truncated }，
+        // 但全仓还在逐个文件收口（预览的 mock / 没升级的主进程仍可能回数组），
+        // 两种形状都认，过渡期少炸一次比多写两行值。buildLinkOptions 只要数组。
+        const rows: any[] = Array.isArray(res) ? res : res && Array.isArray(res.items) ? res.items : [];
         const built = buildLinkOptions(f, rows, opts);
         setLinkOptions((prev) => ({ ...prev, [f.key]: built.options }));
         setLinkEnv((prev) => ({ ...prev, [f.key]: built.envById }));
@@ -561,7 +566,7 @@ export default function RecordForm({ open, conf, record, prefill, warnings, onCl
         open={open}
         title={(record && record.id ? '编辑' : '新增') + conf.name}
         onCancel={onClose}
-        width={660}
+        width={DIALOG_W.md}
         okText="保存"
         cancelText="取消"
         onOk={save}

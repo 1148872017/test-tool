@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const esbuild = require('esbuild');
 
 const results = [];
 const check = (name, cond, extra) => results.push({ name, ok: !!cond, extra: cond ? '' : JSON.stringify(extra) });
@@ -201,15 +202,82 @@ CREATE TABLE \`t_order\` (
 
 /* ============================================================
  * 6. 页面元素可视化编辑
+ *
+ * 2026-11-29（评审 §4.6 S6）：elements 的纯函数从 PageElementsEditor.tsx
+ * 搬到了 src/features/elements/logic.ts，组件只 re-export（对外路径不变）。
+ *
+ * 这一步为什么要改断言：原来这 5 条是 grep 组件源码 ——
+ *   /export function parseElements/、/JSON\.parse\(s\)/、/indexOf\('='\)/ …
+ * 它们守的约定是对的（「解析器同时支持 JSON 与旧文本两种格式」「保存前丢空行」），
+ * 但落点已经搬走，正则只会假红。
+ * 现在改成**直接 require logic.ts 做行为断言**：它是纯函数（不碰 React / DOM），
+ * 在 node 里随 require 随用（这正是 S6 外迁的理由之一），验行为比验写法结实。
+ * 另外留一条结构性断言，守住「组件仍然从 logic.ts 转出这些函数」——
+ * 那是 CodegenPage / RecordDetail / RecordForm 的既有 import 路径。
  * ============================================================ */
 {
-  const ed = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'PageElementsEditor.tsx'), 'utf8');
+  const ROOT2 = path.join(__dirname, '..');
+  const editorPath = path.join(ROOT2, 'src', 'components', 'PageElementsEditor.tsx');
+  const logicPath = path.join(ROOT2, 'src', 'features', 'elements', 'logic.ts');
+
+  /** 把 src 下的纯 TS 模块转成 CJS 直接跑（相对依赖按文件位置解析，.js 直接 require） */
+  const TS_CACHE = new Map();
+  function loadTs(file) {
+    const abs = path.resolve(file);
+    if (TS_CACHE.has(abs)) return TS_CACHE.get(abs);
+    const { code } = esbuild.transformSync(fs.readFileSync(abs, 'utf8'), {
+      loader: abs.endsWith('.tsx') ? 'tsx' : 'ts',
+      format: 'cjs',
+      jsx: 'automatic',
+      target: 'node18',
+      charset: 'utf8'
+    });
+    const mod = { exports: {} };
+    TS_CACHE.set(abs, mod.exports); // 先占位，循环依赖时拿到的是半成品（和 node 一致）
+    const req = (id) => {
+      if (id.charAt(0) !== '.') return require(id);
+      const base = path.resolve(path.dirname(abs), id);
+      for (const cand of [base, base + '.ts', base + '.tsx', base + '.js']) {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return /\.tsx?$/.test(cand) ? loadTs(cand) : require(cand);
+        }
+      }
+      throw new Error('纯 TS 加载器解析不到依赖 "' + id + '"（来自 ' + path.relative(ROOT2, abs) + '）');
+    };
+    new Function('require', 'module', 'exports', code)(req, mod, mod.exports);
+    TS_CACHE.set(abs, mod.exports);
+    return mod.exports;
+  }
+
+  const ed = fs.readFileSync(editorPath, 'utf8');
   check('有 PageElementsEditor 组件', /export default function PageElementsEditor/.test(ed), 'no comp');
-  check('有 parseElements', /export function parseElements/.test(ed), 'no parse');
-  check('有 serializeElements', /export function serializeElements/.test(ed), 'no serialize');
-  check('有 dropEmptyElements', /export function dropEmptyElements/.test(ed), 'no drop');
-  check('支持 JSON 格式解析', /JSON\.parse\(s\)/.test(ed), 'no json parse');
-  check('兼容旧文本格式', /indexOf\('='\)/.test(ed), 'no text fallback');
+  check(
+    '组件从 features/elements/logic 转出纯函数（对外路径不变）',
+    /export\s*\{[\s\S]*?\bparseElements\b[\s\S]*?\}\s*from\s*'\.\.\/features\/elements\/logic'/.test(ed),
+    're-export missing'
+  );
+
+  const logic = loadTs(logicPath);
+  check('logic.ts 导出 parseElements', typeof logic.parseElements === 'function', Object.keys(logic));
+  check('logic.ts 导出 serializeElements', typeof logic.serializeElements === 'function', Object.keys(logic));
+  check('logic.ts 导出 dropEmptyElements', typeof logic.dropEmptyElements === 'function', Object.keys(logic));
+
+  // 「支持 JSON 格式解析」——旧断言 /JSON\.parse\(s\)/ 守的就是这条
+  const parsedJson = logic.parseElements('[{"name":"usernameInput","selector":"#username","desc":"用户名"}]');
+  check(
+    '支持 JSON 格式解析',
+    parsedJson.length === 1 && parsedJson[0].name === 'usernameInput' && parsedJson[0].selector === '#username',
+    parsedJson
+  );
+  // 「兼容旧文本格式」——旧断言 /indexOf\('='\)/ 守的就是这条（每行 name = selector）
+  const parsedText = logic.parseElements('usernameInput = #username\nsubmitBtn = button[type=submit]');
+  check('兼容旧文本格式（name = selector）', parsedText.length === 2 && parsedText[1].selector === 'button[type=submit]', parsedText);
+  // 「保存前丢掉空行」——dropEmptyElements 就是 RecordForm 保存时调的那个
+  check(
+    'dropEmptyElements 丢掉空行并序列化',
+    logic.dropEmptyElements('[{"name":"a","selector":"#a"},{"name":"","selector":""}]') === '[{"name":"a","selector":"#a","desc":""}]',
+    logic.dropEmptyElements('[{"name":"a","selector":"#a"},{"name":"","selector":""}]')
+  );
 
   // collections 里 type 是 elements
   const c = require('../shared/collections.js');

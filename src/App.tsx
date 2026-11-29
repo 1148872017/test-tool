@@ -7,6 +7,7 @@ import Sidebar from './components/Sidebar';
 import LockScreen from './components/LockScreen';
 import ErrorBoundary from './components/feedback/ErrorBoundary';
 import CollectionPage from './components/CollectionPage';
+import StateEmpty from './components/states/StateEmpty';
 import JsonTool from './pages/JsonTool';
 import DataTool from './pages/DataTool';
 import Toolbox from './pages/Toolbox';
@@ -23,7 +24,154 @@ import JmxPage from './pages/JmxPage';
 import KnowledgePage from './pages/KnowledgePage';
 import NotesPage from './pages/NotesPage';
 import TrashPage from './pages/TrashPage';
-import { COLLECTIONS } from '../shared/collections';
+import { COLLECTIONS, TOOLS } from '../shared/collections';
+
+/* ============================================================================
+ * 路由模型（评审报告 §3.6 A7 / §4.6 S4 / S1）
+ *
+ * 改造前：route 是 any，渲染是一串 `{route.type === 'x' ? <Page/> : null}`，
+ * 于是有三个后遗症：
+ *   1) 键名写错（type 拼错、tool key 拼错）→ 所有分支都不命中 → 主内容区纯空白，
+ *      用户看着一个空壳，控制台里也什么都没有；
+ *   2) 互跳参数直接挂在 route 上（openId / openCase / logFor），每个字段还得自带一个
+ *      onOpenedRecord / onOpenedCase / onLoggedRun 回调去手工清理 —— 三段重复逻辑；
+ *   3) 新增页面只能靠人记得「侧栏加了，App 分支别忘」，忘了就是 (1) 的空白。
+ *
+ * 现在：Route 是判别联合（type 是字面量）+ 一处 switch + 兜底 <PageMissing>；
+ * 互跳参数收进 route.focus，清空只在 consumeFocus 一处发生。
+ *
+ * ─────────────────────────────────────────────────────────────────────────
+ * 加东西的时候该往哪加（照着三步走，别再长出第四份实现）：
+ *
+ *   1) 加一个页面
+ *      a. 往 Route 联合里加一个 type 成员；
+ *      b. 在 renderPage 的 switch 里加 case —— 漏了会编译报错（default 分支的
+ *         `const unreachable: never = route` 就是干这个的）；
+ *      c. 如果它是「工具页」：还要往 TOOL_KEYS 和 toolPages 各加一条
+ *         （Record<ToolKey, ...> 少一条 tsc 直接报错），并在
+ *         shared/collections.js 的 TOOLS 里加一项（侧栏才会出现）；
+ *         两者不同步会被下面的 ROUTE_GAPS 抓到，界面上直接告诉你。
+ *      d. 如果它是「集合页」：只改 shared/collections.js，CollectionPage 是通用的，
+ *         这里不用动（collection 分支按 key 查 conf，查不到会走 PageMissing）。
+ *
+ *   2) 加一个「页面互跳，且目标页要打开某条数据」
+ *      a. 往下面的 Focus 联合里加一个 kind（带唯一定位信息）；
+ *      b. 在 AppBody 里把它映射成目标页**现有的** props（目标页签名不动）；
+ *      c. 消费成功的回调统一调 consumeFocus(kind) —— 别自己 setRoute 去删字段。
+ *
+ *   3) 加一个「一次性交接」，但不需要出现在路由历史里（比如带一组表单预填值）
+ *      用 src/features/handoff/createSlot.ts 造槽位：跳转前 set，目标页挂载时 take。
+ *      别再手写一份「模块级变量 + 自己判断过期」。
+ * ========================================================================== */
+
+/**
+ * 一次性交接载荷：跟着 route 走，被消费后立刻清空。
+ *
+ * 为什么带上 collection：CollectionPage 是**通用**的（哪个集合都渲染同一个组件），
+ * 光有 record id 的话，用户从「接口记录」跳到「网站管理」时，
+ * 那份 focus 会被另一个集合的页面拿去用（找不到就当没有，但白跑一次 effect）。
+ * 带上目标集合，App 只在 route.key 对得上时才把它交给页面。
+ */
+export type Focus =
+  | { kind: 'record'; collection: string; id: string }
+  | { kind: 'case'; filePath: string; caseTitle: string }
+  | { kind: 'logRun'; collection: string; payload: any };
+
+type FocusHolder = { focus?: Focus | null };
+
+/**
+ * 路由：判别联合。`type` 是字面量，switch 里能真的收窄，
+ * 写错键名（哪怕在 JS 里拼错一个字母）也不会静默空白 —— 会落到 default 的 PageMissing。
+ */
+export type Route =
+  | (FocusHolder & { type: 'collection'; key: string })
+  | (FocusHolder & { type: 'cases' })
+  | (FocusHolder & { type: 'jmx' })
+  | (FocusHolder & { type: 'kb' })
+  | (FocusHolder & { type: 'notes' })
+  | (FocusHolder & { type: 'trash' })
+  | (FocusHolder & { type: 'tool'; key: string })
+  | (FocusHolder & { type: 'settings' });
+
+/** 首页 = 侧栏第一个集合（不写死 'sites'：集合顺序是 COLLECTIONS 说了算） */
+const HOME_KEY = (COLLECTIONS[0] && COLLECTIONS[0].key) || 'sites';
+
+/**
+ * 工具页 key 的封闭清单 —— 必须与 shared/collections.js 的 TOOLS 一一对应。
+ *
+ * 为什么不直接从 TOOLS 推导：那份是 .js，导出的 key 类型是 string，
+ * 类型系统推不出「有哪些工具」，也就挡不住「加了一个工具页却忘了写分支」。
+ * 所以这里手写一份字面量联合，再用下面的 ROUTE_GAPS 在运行期和 TOOLS 双向对账：
+ *   漏写 TOOL_KEYS  → ROUTE_GAPS 报「侧栏有、App 没有落点」；
+ *   漏写 toolPages  → Record<ToolKey, ...> 编译报错。
+ */
+const TOOL_KEYS = [
+  'codegen',
+  'runner',
+  'codescan',
+  'scriptgen',
+  'report',
+  'data',
+  'json',
+  'toolbox'
+] as const;
+
+type ToolKey = (typeof TOOL_KEYS)[number];
+
+/**
+ * 路由落点对账（S4 要求的「能真的挡住」那条断言）。
+ *
+ * 跑在模块加载时，只做数组比对（十几个 key），成本可以忽略，所以不设 DEV 开关：
+ * 打包脚本把 NODE_ENV 固定成 production，用 DEV 判断等于让这条断言永远不执行。
+ * 结果同时做两件事：console.error 留痕 + 顶部红条给用户/开发者看见（见 AppBody）。
+ */
+const ROUTE_GAPS: string[] = (() => {
+  const gaps: string[] = [];
+  const declaredTools: string[] = ((TOOLS as any[]) || []).map((t: any) => String((t && t.key) || ''));
+  const appTools: string[] = TOOL_KEYS.slice();
+
+  for (const k of declaredTools) {
+    if (!k) gaps.push('shared/collections.js 的 TOOLS 里有一条没有 key（侧栏会渲染出一个点不动的项）');
+    else if (appTools.indexOf(k) < 0) gaps.push('工具「' + k + '」在侧栏里有，但 App.tsx 的 toolPages 没有落点');
+  }
+  for (const k of appTools) {
+    if (declaredTools.indexOf(k) < 0) gaps.push('App.tsx 的 TOOL_KEYS 里的「' + k + '」在 shared/collections.js 的 TOOLS 里不存在');
+  }
+
+  const seen: Record<string, boolean> = {};
+  for (const c of (COLLECTIONS as any[]) || []) {
+    const k = String((c && c.key) || '');
+    if (!k) {
+      gaps.push('shared/collections.js 的 COLLECTIONS 里有一条没有 key（侧栏点了会空白）');
+      continue;
+    }
+    if (seen[k]) gaps.push('集合 key 重复：' + k);
+    seen[k] = true;
+  }
+  return gaps;
+})();
+
+if (ROUTE_GAPS.length && typeof console !== 'undefined' && console.error) {
+  console.error('[route] 路由落点缺失，请补 App.tsx 的分支：\n  ' + ROUTE_GAPS.join('\n  '));
+}
+
+/**
+ * 未知页面兜底（A7：键名写错 = 主内容区空白）。
+ *
+ * 用 StateEmpty 的 failed 形态而不是自己画一个空盒子：
+ * 目的是让用户**看得懂发生了什么、并且有下一步**，跟前几轮修「空态必须给出口」是同一套语言。
+ */
+function PageMissing({ what, onHome }: { what: string; onHome: () => void }) {
+  return (
+    <StateEmpty
+      size="page"
+      kind="failed"
+      title={'未知页面：' + what}
+      desc="这个入口可能已经改名或删掉了。从侧栏重新进一次就好；如果侧栏里点了也还是这一页，说明路由表少了一条分支（见 src/App.tsx 顶部的三步说明）。"
+      action={{ label: '回到首页', onClick: onHome }}
+    />
+  );
+}
 
 /**
  * 应用皮肤：注入主题色 CSS 变量，并返回当前主题色给 antd token 用。
@@ -106,7 +254,7 @@ export default function App() {
 /** 页面主体：加载中 / 启动失败 / 锁屏 / 正常四态 + 路由、计数、闲置锁定 */
 function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
   const [locked, setLocked] = useState(true);
-  const [route, setRoute] = useState<any>({ type: 'collection', key: 'sites' });
+  const [route, setRoute] = useState<Route>({ type: 'collection', key: HOME_KEY });
   const [counts, setCounts] = useState<Record<string, number>>({});
   /** 回收站角标：单独取，不进 counts（counts 的 key 就是集合 key） */
   const [trashCount, setTrashCount] = useState(0);
@@ -199,16 +347,26 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
     setLocked(true);
   };
 
-  /** 用例抽屉里点接口 → 跳到「接口记录」并把那条记录打开 */
+  const goHome = () => setRoute({ type: 'collection', key: HOME_KEY });
+
+  /* ---------------- 互跳：写入 focus ---------------- */
+
+  /**
+   * 用例抽屉里点接口 → 跳到「接口记录」并把那条记录打开。
+   *
+   * 为什么目标集合写死 'apis' / 'runs'：跳转的语义就是「去看接口」「去记一次执行」，
+   * 目标集合是这两个动作的一部分，不是可配置项。集合页本身是通用的，
+   * 这里写死只是说明「这次跳转去哪」，不会绑死 CollectionPage 的行为。
+   */
   const openApiRecord = (apiId: string) => {
     if (!apiId) return;
-    setRoute({ type: 'collection', key: 'apis', openId: apiId });
+    setRoute({ type: 'collection', key: 'apis', focus: { kind: 'record', collection: 'apis', id: apiId } });
   };
 
   /** 变更影响面里点用例 → 跳到「测试用例」并把那条用例打开（软键：文件 + 标题） */
   const openCaseRecord = (filePath: string, caseTitle: string) => {
     if (!filePath || !caseTitle) return;
-    setRoute({ type: 'cases', openCase: { filePath, caseTitle } });
+    setRoute({ type: 'cases', focus: { kind: 'case', filePath, caseTitle } });
   };
 
   /** 接口详情里点「记一笔」→ 跳到「测试执行」并预填好接口和环境 */
@@ -217,13 +375,33 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
     setRoute({
       type: 'collection',
       key: 'runs',
-      logFor: {
-        apiRef: record.id,
-        name: record.title ? record.title + ' · ' : '',
-        env: (record.data && record.data.env) || 'test',
-        ranAt: Date.now()
+      focus: {
+        kind: 'logRun',
+        collection: 'runs',
+        payload: {
+          apiRef: record.id,
+          name: record.title ? record.title + ' · ' : '',
+          env: (record.data && record.data.env) || 'test',
+          ranAt: Date.now()
+        }
       }
     });
+  };
+
+  /**
+   * 消费 route.focus —— **全仓唯一的清空点**（S1 要求：别再让每个字段自带清理回调）。
+   *
+   * CollectionPage / CasePage 的 props 名保持不变（它们是别人的文件、调用方也多），
+   * 这里做适配层：把 focus 拆成它们现在吃的 openRecordId / openCase / logFor，
+   * 它们消费成功后回调到这一个函数 —— focus 被摘掉，effect 依赖变化，不会二次触发。
+   *
+   * 为什么只清 kind 对得上的：万一两次跳转的 focus 叠在一起（A 页写下、目标页还没挂载
+   * 用户又点了一次），清的必须是「刚被消费的那一种」，不能把另一种顺手删掉。
+   */
+  const consumeFocus = (kind: Focus['kind']) => {
+    setRoute((r) =>
+      r.focus && r.focus.kind === kind ? ({ ...r, focus: undefined } as Route) : r
+    );
   };
 
   if (!boot) {
@@ -242,7 +420,7 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
     return <LockScreen hasPin={!!boot.settings.hasPin} onUnlock={onUnlock} />;
   }
 
-  const conf = route.type === 'collection' ? COLLECTIONS.find((c: any) => c.key === route.key) : null;
+  const conf = route.type === 'collection' ? COLLECTIONS.find((c: any) => c.key === route.key) || null : null;
 
   /**
    * 路由标识，给 ErrorBoundary 当 key 用。
@@ -250,65 +428,119 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
    * key 没变化，兜底状态不会重置，用户会以为整个工具都坏了。
    */
   const routeKey =
-    route.type === 'collection'
-      ? 'collection:' + route.key
-      : route.type === 'tool'
-        ? 'tool:' + route.key
-        : String(route.type);
+    route.type === 'collection' || route.type === 'tool' ? route.type + ':' + route.key : route.type;
 
-  return (
-    <div className="app">
-      <Sidebar route={route} onNavigate={setRoute} counts={counts} onLock={doLock} trashCount={trashCount} />
-      {/*
-        shell 接线：只有集合页走 PageShell（.main 不再滚动，.pg-body 是唯一滚动区）。
-        其他页面继续用 .main 自身滚动，CSS 里按 .main--collection 作用域区分。
-      */}
-      <main className={'main' + (conf ? ' main--collection' : '')}>
-        {/*
-          路由级兜底：只包主内容区，侧栏留在外面 —— 一个页面 render 抛错只换掉这一块，
-          导航还能用。key 用 routeKey，切换路由时边界整体重建、兜底状态清空，
-          用户切走再切回来自动恢复，不必重启。
-        */}
-        <ErrorBoundary key={routeKey} scope={routeKey}>
-        {conf ? (
+  /* ---------------- focus → 目标页现有 props 的适配层 ---------------- */
+
+  const focus = route.focus || null;
+  /**
+   * 只有「目标集合 == 当前渲染的集合」时才把 id / logFor 交给 CollectionPage。
+   * 否则用户切到别的集合页时，上一个集合留下的 focus 会让它白跑一次 effect。
+   */
+  const focusRecordId =
+    conf && focus && focus.kind === 'record' && focus.collection === conf.key ? focus.id : undefined;
+  const focusCase = route.type === 'cases' && focus && focus.kind === 'case' ? focus : null;
+  const focusLogRun =
+    conf && focus && focus.kind === 'logRun' && focus.collection === conf.key ? focus.payload : undefined;
+
+  /**
+   * 工具页落点表：Record<ToolKey, ...> 是**编译期**护栏 ——
+   * TOOL_KEYS 里加了 key 却忘了在这里加页面，tsc 直接报「缺少属性」。
+   * 运行期再兜一层：TOOLS 里出现表外的 key（比如别人只改了 collections.js），
+   * 会走到 PageMissing，而不是一片空白。
+   */
+  const toolPages: Record<ToolKey, () => React.ReactNode> = {
+    // F7：这些页面要么本来就有 onNavigate，要么本轮由页面自己声明 onNavigate?: (route:any)=>void，
+    // App 只负责把 setRoute 递进去 —— 页面之间不再需要「自己拼一份跳转逻辑」。
+    codegen: () => <CodegenPage onNavigate={setRoute} />,
+    runner: () => <CodeRunnerPage />,
+    codescan: () => <CodeScanPage onNavigate={setRoute} />,
+    scriptgen: () => <ScriptGenPage onNavigate={setRoute} />,
+    report: () => <ReportPage onNavigate={setRoute} />,
+    data: () => <DataTool />,
+    json: () => <JsonTool />,
+    toolbox: () => <Toolbox />
+  };
+
+  /**
+   * 主内容区的唯一渲染入口：一处 switch + 全覆盖分支 + default 兜底。
+   *
+   * ⚠ F11 已知现状（本轮**未做**）：
+   *   这里一次只渲染一个页面，切页 = 卸载旧页面，回来时它的 useEffect 会重跑、
+   *   数据全部重取（JmxPage 会重扫整个目录，CollectionPage 会重拉列表）。
+   *   想根治得做 keep-alive，至少两条路：
+   *     a. 渲染进程缓存：把 records:list / jmx:scan 的结果按 key 存进一个模块级
+   *        cache（带 at 时间戳 + 失效入口），页面挂载时先用缓存渲染再后台刷新；
+   *     b. 真 keep-alive：把访问过的页面都保留在树上，用 display:none 隐藏，
+   *        路由只切可见性。
+   *   两条路都要动 CollectionPage / JmxPage 的加载逻辑（判断「这次是刷新还是首屏」），
+   *   而这两份文件这一轮属于别人，所以只把现状和做法记在这里，不在这轮改。
+   */
+  const renderPage = (): React.ReactNode => {
+    switch (route.type) {
+      case 'collection': {
+        if (!conf) return <PageMissing what={'集合「' + route.key + '」'} onHome={goHome} />;
+        return (
           <CollectionPage
             key={conf.key}
             conf={conf}
             onCounts={refreshCounts}
-            openRecordId={route.openId}
-            onOpenedRecord={() => setRoute((r: any) => ({ ...r, openId: undefined }))}
+            /* 适配层：目标页签名不动，focus 在这里拆成它原有的 props */
+            openRecordId={focusRecordId}
+            onOpenedRecord={() => consumeFocus('record')}
             onOpenCase={openCaseRecord}
             onLogRun={logRunForApi}
-            logFor={route.logFor}
-            onLoggedRun={() => setRoute((r: any) => ({ ...r, logFor: undefined }))}
+            logFor={focusLogRun}
+            onLoggedRun={() => consumeFocus('logRun')}
             /* 互跳：测试执行列表的「关联报告」→ 报告分析（目录走 features/allure/handoff） */
             onNavigate={setRoute}
+            /*
+             * ⚠ 这里有两个**必须由 CollectionPage 继续往下透传到 RecordDetail** 的 props
+             *   （S2 / S3，评审 §2 C2、§4.6）：
+             *     onOpenCase={onOpenCase}   接口详情里「关联用例」的那几行要能点开（→ CasePage）
+             *     onNavigate={onNavigate}   接口详情里的「用这条接口生成代码」要能切页（→ codegen）
+             *   这两个入口的**行为**全在 RecordDetail 里（它自己写 features/codegen/handoff
+             *   的交接槽），App 这边只提供「往哪跳」。
+             *   两个 prop 都是可选的：CollectionPage 不传，RecordDetail 就退化成
+             *   「不可点的纯文本 / 不渲染按钮」——不会出现点了没反应的死入口。
+             */
           />
-        ) : null}
-        {route.type === 'cases' ? (
+        );
+      }
+
+      case 'cases':
+        return (
           <CasePage
             onOpenApi={openApiRecord}
-            openCase={route.openCase}
-            onOpenedCase={() => setRoute((r: any) => ({ ...r, openCase: undefined }))}
+            /* 适配层：CasePage 只认 {filePath, caseTitle}，多余的 kind 字段它不看 */
+            openCase={focusCase}
+            onOpenedCase={() => consumeFocus('case')}
           />
-        ) : null}
-        {/* 互跳：压测脚本页「基于这个重新生成」→ 脚本生成页（交接参数走 features/jmx/handoff） */}
-        {route.type === 'jmx' ? <JmxPage onNavigate={setRoute} /> : null}
-        {route.type === 'kb' ? <KnowledgePage /> : null}
-        {route.type === 'notes' ? <NotesPage /> : null}
-        {/* 回收站：常规列表看不到的已删除记录在这里恢复 / 彻底删除 */}
-        {route.type === 'trash' ? <TrashPage onChanged={refreshCounts} /> : null}
-        {route.type === 'tool' && route.key === 'json' ? <JsonTool /> : null}
-        {route.type === 'tool' && route.key === 'data' ? <DataTool /> : null}
-        {route.type === 'tool' && route.key === 'toolbox' ? <Toolbox /> : null}
-        {route.type === 'tool' && route.key === 'runner' ? <CodeRunnerPage /> : null}
-        {route.type === 'tool' && route.key === 'codegen' ? <CodegenPage /> : null}
-        {/* 报告分析：归档成功后「去『测试执行』页查看」用的是这个 onNavigate */}
-        {route.type === 'tool' && route.key === 'report' ? <ReportPage onNavigate={setRoute} /> : null}
-        {route.type === 'tool' && route.key === 'codescan' ? <CodeScanPage /> : null}
-        {/* 互跳：保存 jmx 后「去压测脚本页查看」 */}
-        {route.type === 'tool' && route.key === 'scriptgen' ? <ScriptGenPage onNavigate={setRoute} /> : null}
-        {route.type === 'settings' ? (
+        );
+
+      /* 互跳：压测脚本页「基于这个重新生成」→ 脚本生成页（交接参数走 features/jmx/handoff） */
+      case 'jmx':
+        return <JmxPage onNavigate={setRoute} />;
+
+      case 'kb':
+        return <KnowledgePage />;
+
+      case 'notes':
+        return <NotesPage />;
+
+      /* 回收站：常规列表看不到的已删除记录在这里恢复 / 彻底删除 */
+      case 'trash':
+        return <TrashPage onChanged={refreshCounts} />;
+
+      case 'tool': {
+        const page = toolPages[route.key as ToolKey];
+        // 侧栏新加了工具但这里没落点：给明确的提示，而不是空白
+        if (!page) return <PageMissing what={'工具「' + route.key + '」'} onHome={goHome} />;
+        return page();
+      }
+
+      case 'settings':
+        return (
           <SettingsPage
             boot={boot}
             onChanged={() =>
@@ -319,8 +551,60 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
               })
             }
           />
+        );
+
+      default: {
+        /**
+         * 编译期断言（S4）：Route 联合被上面全部 case 覆盖时，这里的 route 是 never。
+         * 以后往 Route 里加了成员却忘了加 case，这行赋值会先报错 ——
+         * 而不是等到用户点进去看见一片空白。
+         */
+        const unreachable: never = route;
+        void unreachable;
+        return <PageMissing what={String((route as any) && (route as any).type)} onHome={goHome} />;
+      }
+    }
+  };
+
+  return (
+    <div className="app">
+      <Sidebar route={route} onNavigate={setRoute} counts={counts} onLock={doLock} trashCount={trashCount} />
+      {/*
+        shell 接线：只有集合页走 PageShell（.main 不再滚动，.pg-body 是唯一滚动区）。
+        其他页面继续用 .main 自身滚动，CSS 里按 .main--collection 作用域区分。
+      */}
+      <main className={'main' + (conf ? ' main--collection' : '')}>
+        {/*
+          路由表对账失败时给一条可见的提示：console.error 只有开发者看得到，
+          而「加了个工具页没加分支」恰恰是使用者会先撞上的（点开一片空白）。
+        */}
+        {ROUTE_GAPS.length ? (
+          <div
+            style={{
+              /* 必须压掉 min-height：styles.css 有 `.main > div { min-height: 100% }`
+                 （为了列表页的表格 sticky 表头），照默认写这条横幅会撑满整屏 */
+              minHeight: 0,
+              margin: '8px 12px',
+              padding: '8px 12px',
+              border: '1px solid #e5534b',
+              borderRadius: 8,
+              background: '#fdeceb',
+              color: '#a52820',
+              fontSize: 12,
+              lineHeight: 1.7
+            }}
+            role="alert"
+          >
+            <b>路由表对不上（{ROUTE_GAPS.length} 处）</b>
+            <div>{ROUTE_GAPS.join('；')}</div>
+          </div>
         ) : null}
-        </ErrorBoundary>
+        {/*
+          路由级兜底：只包主内容区，侧栏留在外面 —— 一个页面 render 抛错只换掉这一块，
+          导航还能用。key 用 routeKey，切换路由时边界整体重建、兜底状态清空，
+          用户切走再切回来自动恢复，不必重启。
+        */}
+        <ErrorBoundary key={routeKey} scope={routeKey}>{renderPage()}</ErrorBoundary>
       </main>
     </div>
   );

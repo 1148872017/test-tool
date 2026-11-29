@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Table, Input, Button, Tag, Drawer, Segmented, Tooltip, Dropdown } from 'antd';
+import { Table, Input, Button, Tag, Drawer, Segmented, Tooltip } from 'antd';
 import {
   ReloadOutlined,
   SearchOutlined,
@@ -18,6 +18,21 @@ import api from '../api';
 import { toast } from '../msg';
 import StateEmpty from '../components/states/StateEmpty';
 
+/**
+ * 可点击容器的键盘通道（Enter / Space 等同点击），和 Sidebar / CasePage / NotesPage 同一套配方。
+ *
+ * 不换 `<button>` 的原因：`.tag-item` / `.kb-toc-item` / `.kb-toc-sub` 只按 div 写过样式
+ * （没有按钮复位，styles.css 也不归本文件改）。换 button 会多出浏览器默认灰底 + 边框，
+ * 行内复位又会盖掉 `:hover` / `.active` 的背景 —— 行内永远赢过类。先补键盘通道最稳。
+ */
+function activateOnEnterSpace(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    // Space 不 preventDefault 会顺手滚一格侧栏，像是「点了但没选中」
+    e.preventDefault();
+    run();
+  }
+}
+
 const fmtTime = (ms: number) => {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, '0');
@@ -34,6 +49,8 @@ export default function KnowledgePage() {
   const [sortKey, setSortKey] = useState('updated_desc');
   const [detail, setDetail] = useState<any>(null);
   const [activeSection, setActiveSection] = useState('');
+  /** 抽屉里那块内联目录开不开（原来是 hover 浮层，见 extra 里的注释） */
+  const [tocOpen, setTocOpen] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -87,6 +104,7 @@ export default function KnowledgePage() {
     setDetail(d);
     // 默认显示第一章，不展开全文
     setActiveSection(d.sections && d.sections.length ? 's0' : '');
+    setTocOpen(false); // 换一份文档，目录回到收起状态
   };
 
   const copyDoc = async (d: any) => {
@@ -102,7 +120,7 @@ export default function KnowledgePage() {
       render: (_: any, d: any) => (
         <div className="kb-title-cell">
           <div className="kb-title-line">
-            <BookOutlined style={{ color: '#6c5ce7', fontSize: 13 }} />
+            <BookOutlined style={{ color: 'var(--primary)', fontSize: 13 }} />
             <span className="kb-title">{d.title}</span>
           </div>
           <div className="kb-title-meta">
@@ -191,7 +209,15 @@ export default function KnowledgePage() {
             </span>
             <span className="tag-panel-count">{dirs.length}</span>
           </div>
-          <div className={'tag-item' + (dirFilter === '' ? ' active' : '')} onClick={() => setDirFilter('')}>
+          <div
+            className={'tag-item' + (dirFilter === '' ? ' active' : '')}
+            role="button"
+            tabIndex={0}
+            aria-pressed={dirFilter === ''}
+            aria-label={`全部目录，共 ${docs.length} 篇`}
+            onClick={() => setDirFilter('')}
+            onKeyDown={(e) => activateOnEnterSpace(e, () => setDirFilter(''))}
+          >
             <span className="tag-dot" />
             <span className="tag-name">全部</span>
             <span className="tag-count">{docs.length}</span>
@@ -202,7 +228,12 @@ export default function KnowledgePage() {
               key={name}
               className={'tag-item' + (dirFilter === name ? ' active' : '')}
               title={name}
+              role="button"
+              tabIndex={0}
+              aria-pressed={dirFilter === name}
+              aria-label={`${name}，共 ${count} 篇`}
               onClick={() => setDirFilter(dirFilter === name ? '' : name)}
+              onKeyDown={(e) => activateOnEnterSpace(e, () => setDirFilter(dirFilter === name ? '' : name))}
             >
               <span className="tag-dot" />
               <span className="tag-name">{name}</span>
@@ -303,46 +334,23 @@ export default function KnowledgePage() {
           detail ? (
             <div className="drawer-extra">
               {detail.sections.length ? (
-                <Dropdown
-                  trigger={['hover']}
-                  placement="bottomRight"
-                  dropdownRender={() => (
-                    <div className="kb-toc-dropdown">
-                      <div className="kb-toc-dropdown-head">
-                        目录 · {detail.sections.length} 章
-                      </div>
-                      <div className="kb-toc-dropdown-body">
-                        {detail.sections.map((s: any, i: number) => (
-                          <div key={i} className="kb-toc-group">
-                            <div
-                              className={'kb-toc-item' + (activeSection === `s${i}` ? ' active' : '')}
-                              onClick={() => setActiveSection(`s${i}`)}
-                            >
-                              {s.title}
-                            </div>
-                            {s.children.length ? (
-                              <div className="kb-toc-children">
-                                {s.children.map((c: any, j: number) => (
-                                  <div
-                                    key={j}
-                                    className={'kb-toc-sub' + (activeSection === `s${i}-${j}` ? ' active' : '')}
-                                    onClick={() => setActiveSection(`s${i}-${j}`)}
-                                  >
-                                    {c.title}
-                                  </div>
-                                ))}
-                              </div>
-                            ) : null}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                /**
+                 * 目录按钮只开关抽屉里那块内联目录。
+                 *
+                 * 原来是 hover 触发的 Dropdown 浮层，纯键盘用户走不通：浮层默认挂 document.body，
+                 * Drawer 的焦点陷阱会把 Tab 拦在抽屉里（实测只在「目录 / 复制正文 / 打开源文件 /
+                 * 阅读全文 / 关闭」之间打转）；塞进抽屉内部也不行，陷阱不认这些节点（Tab 卡在原地）。
+                 * 改成内联目录，复用 styles.css 里现成的 `.kb-toc`，和正文在同一个 Tab 顺序里。
+                 */
+                <Button
+                  size="small"
+                  icon={<UnorderedListOutlined />}
+                  aria-expanded={tocOpen}
+                  aria-controls="kb-toc-panel"
+                  onClick={() => setTocOpen((v) => !v)}
                 >
-                  <Button size="small" icon={<UnorderedListOutlined />}>
-                    目录
-                  </Button>
-                </Dropdown>
+                  {tocOpen ? '收起目录' : '目录'}
+                </Button>
               ) : null}
               <Button size="small" icon={<CopyOutlined />} onClick={() => copyDoc(detail)}>
                 复制正文
@@ -356,6 +364,44 @@ export default function KnowledgePage() {
       >
         {detail ? (
           <div className="kb-detail">
+            {tocOpen && detail.sections.length ? (
+              <nav className="kb-toc" id="kb-toc-panel" aria-label="章节目录">
+                <div className="kb-toc-head">目录 · {detail.sections.length} 章</div>
+                {detail.sections.map((s: any, i: number) => (
+                  <div key={i} className="kb-toc-group">
+                    <div
+                      className={'kb-toc-item' + (activeSection === `s${i}` ? ' active' : '')}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={activeSection === `s${i}`}
+                      aria-label={`跳到章节：${s.title}`}
+                      onClick={() => setActiveSection(`s${i}`)}
+                      onKeyDown={(e) => activateOnEnterSpace(e, () => setActiveSection(`s${i}`))}
+                    >
+                      {s.title}
+                    </div>
+                    {s.children.length ? (
+                      <div className="kb-toc-children">
+                        {s.children.map((c: any, j: number) => (
+                          <div
+                            key={j}
+                            className={'kb-toc-sub' + (activeSection === `s${i}-${j}` ? ' active' : '')}
+                            role="button"
+                            tabIndex={0}
+                            aria-pressed={activeSection === `s${i}-${j}`}
+                            aria-label={`跳到小节：${c.title}`}
+                            onClick={() => setActiveSection(`s${i}-${j}`)}
+                            onKeyDown={(e) => activateOnEnterSpace(e, () => setActiveSection(`s${i}-${j}`))}
+                          >
+                            {c.title}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </nav>
+            ) : null}
             <div className="kb-detail-meta">
               <div>
                 <span className="muted">文件</span>

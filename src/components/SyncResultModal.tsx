@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Modal, Button, Tag, Collapse } from 'antd';
 import { WarningOutlined } from '@ant-design/icons';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = { result: any; onClose: () => void; onShowImpact?: () => void };
 
@@ -92,7 +93,7 @@ export default function SyncResultModal({ result, onClose, onShowImpact }: Props
     <Modal
       open
       onCancel={onClose}
-      width={540}
+      width={DIALOG_W.sm}
       title="同步完成"
       footer={[
         <Button key="ok" type="primary" onClick={onClose}>

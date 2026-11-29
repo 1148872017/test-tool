@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Button, Input, InputNumber, Select, Alert, Space, Segmented, Checkbox, Tag } from 'antd';
+import { Button, Input, InputNumber, Select, Alert, Space, Segmented, Checkbox, Tag, Modal } from 'antd';
 import {
   PlayCircleOutlined,
   SaveOutlined,
@@ -13,12 +13,114 @@ import {
   ArrowRightOutlined
 } from '@ant-design/icons';
 import api from '../api';
+import type { JmxSaveResult } from '../api';
 import { toast } from '../msg';
+import PageHeader from '../components/PageHeader';
 import StateEmpty from '../components/states/StateEmpty';
 import ScriptTemplatesDrawer from '../components/ScriptTemplatesDrawer';
 import CodeBlock from '../components/CodeBlock';
 import { takeJmxHandoff } from '../features/jmx/handoff';
 import type { JmxHandoff } from '../features/jmx/handoff';
+import { TOOLS } from '../../shared/collections';
+
+/**
+ * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
+ * 页头和侧栏从此是同一份文案，不是两份。
+ * 找不到时退回写死的兜底文案：宁可文案旧半句，也不要页面顶上出现一个空白标题。
+ */
+const TOOL = TOOLS.find((t: any) => t.key === 'scriptgen') || {
+  name: '脚本生成',
+  desc: 'JMeter .jmx + MySQL/SQLite 快照清理 SQL'
+};
+
+/**
+ * `jmxgen:save` 的回包 + 同名确认字段（M1）。
+ *
+ * 为什么不在 platform/api.ts 的 JmxSaveResult 里直接加 `needConfirm`：
+ * 那份类型是**已冻结**的契约（注释里写明「只新增可选项，老调用照旧」），
+ * 一次界面改动去动公共契约，会让另外 3 个副本（preload / mockApi / ipc）一起对不上。
+ * 这里用局部类型把主进程真正会回的字段说出来，够了。
+ */
+type JmxSaveReply = JmxSaveResult & { needConfirm?: boolean };
+
+/** 同名文件三选的结果 */
+type OverwriteChoice = 'overwrite' | 'saveas' | 'cancel';
+
+/**
+ * 同名 .jmx 已存在时的三选确认（覆盖 / 另存到别的目录 / 取消）。
+ *
+ * 为什么必须问（M1）：
+ *   这个文件用户会用 JMeter GUI 手改（改线程数、加断言），而「保存到文件」很可能被再点一次。
+ *   以前主进程 writeFileSync 会无声地把他改的抹掉 —— 界面上还报成功。
+ *
+ * 为什么用 Modal.confirm 而不是再写一个受控 <Modal>：
+ *   仓库里「写文件前确认」的既有写法就是 Modal.confirm（JmxPage:785、SettingsPage:326），
+ *   多点一次少一套状态机。antd 的 confirm 默认只给两个按钮，第三个「另存为」放进 footer
+ *   （ConfirmDialog 源码里 footer 传 ReactNode 会整块替换默认按钮组）。
+ *
+ * 为什么自己攒 Promise 而不是用它的 onOk：
+ *   onOk 只有「确定」一条路；这里三个按钮地位相同，靠 onOk/onCancel 分不出来。
+ */
+function askOverwriteChoice(file: string, filename: string): Promise<OverwriteChoice> {
+  return new Promise<OverwriteChoice>((resolve) => {
+    /** 只认第一次裁决：destroy 与 onCancel 可能先后都到（都到也只是同一个答案） */
+    let settled = false;
+    const pick = (choice: OverwriteChoice) => {
+      if (settled) return;
+      settled = true;
+      resolve(choice);
+    };
+    let dlg: { destroy: () => void } | null = null;
+    const choose = (choice: OverwriteChoice) => {
+      pick(choice);
+      if (dlg) dlg.destroy();
+    };
+
+    dlg = Modal.confirm({
+      title: '这个目录里已经有同名脚本了',
+      icon: <WarningOutlined />,
+      width: 520,
+      content: (
+        <div style={{ fontSize: 13, lineHeight: 1.8 }}>
+          <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all', marginBottom: 8 }}>
+            {file || filename}
+          </div>
+          <div>
+            <b>覆盖</b>：先把它备份成 <span className="mono">{filename}.bak</span> 再写新内容。
+            哪天想找回「用 JMeter GUI 手改过的那一版」，只能从 .bak 里拿。
+          </div>
+          <div style={{ marginTop: 4 }}>
+            <b>另存到别的目录</b>：换一个目录写，原文件一个字节都不动。
+          </div>
+          <div style={{ marginTop: 4 }}>
+            <b>取消</b>：什么都不写，你填的表单原样留着。
+          </div>
+        </div>
+      ),
+      // 三个按钮地位相同，所以整块换掉默认的「确定 / 取消」组
+      footer: (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <Button key="cancel" onClick={() => choose('cancel')}>
+            取消
+          </Button>
+          {/*
+            主按钮给「另存到别的目录」，不是「覆盖」：
+            主进程那个原生框的默认项也是它（resolveOverwrite 里 defaultId: 1、cancelId: 2）。
+            两边默认项一致，才不会「界面里回车一下抹掉手改的稿子，原生框里回车只是换个目录」。
+          */}
+          <Button key="overwrite" danger onClick={() => choose('overwrite')}>
+            覆盖（先留 .bak）
+          </Button>
+          <Button key="saveas" type="primary" onClick={() => choose('saveas')}>
+            另存到别的目录
+          </Button>
+        </div>
+      ),
+      // 右上角关闭 / ESC / 点遮罩 = 取消：不写文件、不提示成功
+      onCancel: () => pick('cancel')
+    });
+  });
+}
 
 type Tab = 'jmx' | 'sql';
 
@@ -67,6 +169,19 @@ type ScriptGenPageProps = {
    */
   onNavigate?: (route: any) => void;
 };
+
+/**
+ * records:list 的返回形状。
+ *
+ * 主进程那边已经冻结成 `{ items, total, truncated }`（不再是裸数组），
+ * 但主进程 / 渲染层不是同一次改动落地的；两种形状都认，
+ * 不然这段读数据会静默变成「一条接口都没有」，压测脚本就生成不出来了。
+ */
+function rowsOf(res: any): any[] {
+  if (Array.isArray(res)) return res;
+  if (res && Array.isArray(res.items)) return res.items;
+  return [];
+}
 
 export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
   const [tab, setTab] = useState<Tab>('jmx');
@@ -128,7 +243,7 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
     (async () => {
       try {
         const rows = await api.records('apis');
-        setApis(rows || []);
+        setApis(rowsOf(rows));
       } catch (e) {
         /* ignore */
       }
@@ -251,6 +366,20 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
   };
 
   /* ---------- 保存 jmx ---------- */
+  /**
+   * 保存 jmx，同名文件走「覆盖 / 另存为 / 取消」三选（M1）。
+   *
+   * 主进程契约（electron/ipc/ipc-jmx.js 的 resolveOverwrite）：
+   *   同名且调用方没带 confirmOverwrite → { ok:false, code:'EXISTS', needConfirm:true, file, filename }
+   *      这一支**不是失败**：原文件逐字节没变，它只是在问「要不要覆盖」。
+   *      以前这里只判了 canceled，EXISTS 会被当成失败 toast 出来 —— 用户看到「保存失败」但文件其实还在。
+   *   带 confirmOverwrite:true 重发 → 主进程先备份成 xxx.jmx.bak 再写。
+   *   另存为 = 不带 dir 重发 → 主进程弹目录选择（入参里表示目录的字段是 dir）。
+   *   取消 → 什么都不发：不写文件、不提示成功、表单原样留着。
+   *
+   * 为什么用循环而不是一层 if：另存为之后新目录里**可能还有**同名文件，
+   * 那就还得再问一次。每一次循环都由用户点一下才推进，不会自己转起来。
+   */
   const doSaveJmx = async () => {
     if (!jmxCode) {
       toast('先生成', 'warning');
@@ -258,7 +387,8 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
     }
     setBusy(true);
     try {
-      const res = await api.jmxgenSave({
+      // 用户填的参数只读一次：循环里原样重发，保证「问一句」不会顺手改掉他的输入
+      const base = {
         apiIds,
         name: planName,
         threads,
@@ -271,14 +401,41 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
         onError,
         csv: buildCsv(),
         extraElements: buildExtras()
-      });
-      if (res.canceled) return;
-      if (!res.ok) {
-        toast(res.message || '保存失败', 'error');
+      };
+      let payload: Record<string, any> = base;
+      for (;;) {
+        const res = (await api.jmxgenSave(payload)) as JmxSaveReply;
+        // 先判 canceled：用户在「选目录」里点了取消，不是错误，界面不该弹红条
+        if (res.canceled) return;
+
+        if (res.code === 'EXISTS' && res.needConfirm) {
+          const choice = await askOverwriteChoice(String(res.file || ''), String(res.filename || ''));
+          if (choice === 'cancel') return; // 一个字节都不写，也不提示成功
+          if (choice === 'overwrite') {
+            payload = Object.assign({}, base, { confirmOverwrite: true });
+            continue;
+          }
+          /*
+           * 另存为：把 dir 去掉再发 —— dir 就是 jmxgen:save 入参里表示目录的那个字段，
+           * 不带它主进程会重新弹「选择保存目录」。
+           * 为什么显式 delete 而不是直接重发 base：base 现在确实没有 dir，
+           * 但哪天上面加了「记住上次目录」，这行不写就会把同一份文件又写回同一个地方，
+           * 变成「点了另存为，框又弹一次，选完还是同名」的死循环。
+           */
+          const saveAsPayload: Record<string, any> = Object.assign({}, base);
+          delete saveAsPayload.dir;
+          payload = saveAsPayload;
+          continue;
+        }
+
+        if (!res.ok) {
+          toast(res.message || '保存失败', 'error');
+          return;
+        }
+        setSavedJmx(res.file);
+        toast('已保存：' + res.file + '，可去「压测脚本」页查看');
         return;
       }
-      setSavedJmx(res.file);
-      toast('已保存：' + res.file + '，可去「压测脚本」页查看');
     } catch (e: any) {
       toast('保存失败：' + (e && e.message ? e.message : e), 'error');
     } finally {
@@ -355,6 +512,9 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
 
   return (
     <div className="scriptgen-page">
+      {/* 页头（U1）：改造前这 5 个页面的根节点直接是工具条，没有任何标题 */}
+      <PageHeader title={TOOL.name} desc={TOOL.desc} />
+
       <div className="scriptgen-bar">
         <Segmented
           value={tab}
@@ -546,7 +706,7 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
                         border: '1px solid var(--line-soft)',
                         borderRadius: 6,
                         padding: 6,
-                        background: '#fff'
+                        background: 'var(--surface)'
                       }}
                     >
                       <Space size={6} style={{ width: '100%', justifyContent: 'space-between' }}>

@@ -181,7 +181,15 @@ const call = (channel, payload) => handlers[channel]({}, payload);
   check('数据库里没有明文密码', raw.indexOf(Buffer.from('SuperSecret123')) === -1);
   check('数据库里有密文前缀', raw.indexOf(Buffer.from('enc:')) >= 0);
 
-  const list = await call('records:list', { collection: 'sites' });
+  /* D3（2026-11-29 评审）：records:list 现在回 {items,total,truncated}，不再回裸数组。
+   * 这里顺手把契约本身也断言掉 —— 形状再变要在这个套件炸，而不是等界面显示空白。 */
+  const listPage = await call('records:list', { collection: 'sites' });
+  check(
+    '列表契约 = {items,total,truncated}',
+    Array.isArray(listPage.items) && listPage.total === 1 && listPage.truncated === false,
+    listPage && { total: listPage.total, truncated: listPage.truncated, items: (listPage.items || []).length }
+  );
+  const list = listPage.items;
   check(
     '列表返回 1 条且解密正确',
     list.length === 1 && list[0].data.accounts[0].password === 'SuperSecret123',
@@ -190,9 +198,9 @@ const call = (channel, payload) => handlers[channel]({}, payload);
   check('标题取 name 字段', list[0].title === '测试站A');
   check('标签保存正确', Array.isArray(list[0].tags) && list[0].tags[0] === 'tagA');
 
-  const kw = await call('records:list', { collection: 'sites', keyword: 'note-abc' });
+  const kw = (await call('records:list', { collection: 'sites', keyword: 'note-abc' })).items;
   check('按明文内容搜索命中', kw.length === 1, kw.length);
-  const kw2 = await call('records:list', { collection: 'sites', keyword: 'SuperSecret123' });
+  const kw2 = (await call('records:list', { collection: 'sites', keyword: 'SuperSecret123' })).items;
   check('密文不参与搜索', kw2.length === 0, kw2.length);
 
   const updated = await call('records:save', {
@@ -203,7 +211,7 @@ const call = (channel, payload) => handlers[channel]({}, payload);
     favorite: false
   });
   check('更新生效', updated && updated.title === '测试站A-改' && updated.tags.length === 2);
-  const listAfter = await call('records:list', { collection: 'sites' });
+  const listAfter = (await call('records:list', { collection: 'sites' })).items;
   check('更新后仍只有 1 条', listAfter.length === 1);
 
   const counts = await call('records:counts');
@@ -284,7 +292,7 @@ const call = (channel, payload) => handlers[channel]({}, payload);
 
   const removed = await call('records:remove', { id: saved.id });
   check('删除成功', removed === true);
-  const afterDel = await call('records:list', { collection: 'sites' });
+  const afterDel = (await call('records:list', { collection: 'sites' })).items;
   check('删除后列表为空', afterDel.length === 0);
 
   // 按集合导入：只吃匹配的集合（列表页的「导入」按钮）
@@ -635,6 +643,28 @@ const call = (channel, payload) => handlers[channel]({}, payload);
     env: optAfterReset.env.length,
     role: optAfterReset.role.length
   });
+
+  /* ---- 主进程生命周期收尾（2026-11-29 评审 M2 / P2）----
+   *
+   * 这几条只能做源码级断言：before-quit / 单实例锁 / uncaughtException
+   * 都要真 Electron 环境才会触发，stub 里 app.on() 是个空函数。
+   * 行为本身在别处验：cancelAll 真杀进程见 scripts/test-runner.cjs 第 21 节。
+   */
+  {
+    const mainSrc2 = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
+    const quitBlock = (() => {
+      const at = mainSrc2.indexOf("app.on('before-quit'");
+      return at < 0 ? '' : mainSrc2.slice(at);
+    })();
+    check('before-quit 存在', quitBlock.length > 0, 'no before-quit');
+    check('before-quit 里先 persist 再杀子进程', quitBlock.indexOf('store.persist()') >= 0 && quitBlock.indexOf('shutdownChildProcesses()') >= 0, 'order lost');
+    check('退出时会调 runner.cancelAll()（M2：以前全仓零调用）', /cancelAll\(\)/.test(mainSrc2), 'no cancelAll');
+    check('有子进程在跑时先 preventDefault、杀完再 app.exit（不卡死也不假退）', /event\.preventDefault\(\)/.test(quitBlock) && /app\.exit\(/.test(quitBlock), 'no preventDefault/exit');
+    check('单实例锁失败后立刻 return（不再注册初始化链）', /requestSingleInstanceLock\(\)\)\s*\{[\s\S]{0,800}?\breturn;/.test(mainSrc2), 'still continues');
+    check('uncaughtException 写 debug.log（不再只 console.error）', /uncaughtException'[\s\S]{0,400}debug\.log/.test(mainSrc2), 'not logged');
+    check('uncaughtException 会弹一次「请重启」提示', /uncaughtException'[\s\S]{0,2000}showErrorBox\(/.test(mainSrc2) && /请重启/.test(mainSrc2), 'no dialog');
+    check('IPC 注入的是异步版启动（M6：spawn 的 error 是异步的）', /launchJmeter:\s*\(jmxFile\)\s*=>\s*sharedHelpers\.launchJmeterAsync/.test(mainSrc2), 'sync launch still wired');
+  }
 
   const failed = results.filter((r) => !r.ok);
   console.log('\n===== 主进程测试 =====');

@@ -53,6 +53,7 @@ const fmtEta = (sec: number) => {
 import OptionEditor from '../components/OptionEditor';
 import EnvCard from '../components/EnvCard';
 import SkinCard from '../components/SkinCard';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   boot: any;
@@ -817,7 +818,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </div>
           {/* 推导结果（边输边存是静默的，这里让人看得见「到底推了几个、建了几个」） */}
           {dirSyncTip ? (
-            <div className="dir-row-hint" style={{ color: '#389e0d' }}>
+            <div className="dir-row-hint" style={{ color: 'var(--success-text)' }}>
               <CheckCircleOutlined /> {dirSyncTip}
             </div>
           ) : null}
@@ -992,7 +993,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </Space>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">
             闲置自动锁定
           </div>
@@ -1013,7 +1014,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">
             复制密码后清空
           </div>
@@ -1034,7 +1035,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">
             打开网站时带密码
           </div>
@@ -1047,7 +1048,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">
             点关闭按钮时
           </div>
@@ -1131,7 +1132,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </Button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">
             备份
           </div>
@@ -1168,7 +1169,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
             {backups.map((b) => (
               <div
                 key={b.name}
-                style={{ display: 'flex', gap: 10, padding: '5px 0', fontSize: 12, borderTop: '1px dashed #f0f2f8' }}
+                style={{ display: 'flex', gap: 10, padding: '5px 0', fontSize: 12, borderTop: '1px dashed var(--line-soft)' }}
               >
                 <span className="mono" style={{ flex: 1 }}>
                   {b.name}
@@ -1193,7 +1194,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           </div>
         ) : null}
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">
             导入 / 导出
           </div>
@@ -1286,7 +1287,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
             gap: 14,
             padding: '10px 0 4px',
             marginTop: 4,
-            borderTop: '1px solid #f0f2f8'
+            borderTop: '1px solid var(--line-soft)'
           }}
         >
           <div style={{ width: 120 }} className="muted">
@@ -1329,7 +1330,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           <span className="muted">热键 Ctrl+Alt+T 唤起窗口</span>
         </div>
 
-        <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid #f0f2f8' }}>
+        <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <Button
               size="small"
@@ -1355,7 +1356,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
               </span>
             ) : null}
             {updateState === 'found' && updateInfo ? (
-              <span style={{ fontSize: 12, color: '#6c5ce7' }}>
+              <span style={{ fontSize: 12, color: 'var(--primary)' }}>
                 发现新版本 <b>v{updateInfo.latest}</b>（当前 v{updateInfo.current}）
               </span>
             ) : null}
@@ -1367,7 +1368,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
               </span>
             ) : null}
             {updateState === 'ready' ? (
-              <span style={{ fontSize: 12, color: '#2e9e5b' }}>
+              <span style={{ fontSize: 12, color: 'var(--success-text)' }}>
                 下载完成，可以安装了
               </span>
             ) : null}
@@ -1465,7 +1466,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
       {/* 移除密码：必须在这里输入当前密码，后端再验一次（不再借用「修改密码」的输入框） */}
       <Modal
         open={clearPinOpen}
-        title={<span style={{ color: '#cf1322' }}>移除密码</span>}
+        title={<span style={{ color: 'var(--danger)' }}>移除密码</span>}
         onCancel={() => {
           setClearPinOpen(false);
           setClearPinValue('');
@@ -1495,7 +1496,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
 
       <Modal
         open={clearOpen}
-        title={<span style={{ color: '#cf1322' }}>确认清除</span>}
+        title={<span style={{ color: 'var(--danger)' }}>确认清除</span>}
         onCancel={() => setClearOpen(false)}
         onOk={doClearData}
         okText={clearCountdown > 0 ? `确认清除（${clearCountdown}s）` : '确认清除'}
@@ -1503,7 +1504,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
         cancelText="取消"
         confirmLoading={clearBusy}
         maskClosable={false}
-        width={480}
+        width={DIALOG_W.sm}
       >
         {clearTarget === 'local' ? (
           <Alert
@@ -1534,7 +1535,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
 
       <Modal
         open={!!dbConfirm}
-        title={<span style={{ color: '#cf1322' }}>整库覆盖确认</span>}
+        title={<span style={{ color: 'var(--danger)' }}>整库覆盖确认</span>}
         onCancel={() => setDbConfirm(null)}
         onOk={() => dbConfirm && doRestore(dbConfirm.file)}
         okText="覆盖并恢复"
@@ -1542,7 +1543,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
         cancelText="取消"
         confirmLoading={!!restoring}
         maskClosable={false}
-        width={500}
+        width={DIALOG_W.sm}
       >
         <Alert
           type="error"

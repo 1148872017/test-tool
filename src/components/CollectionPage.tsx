@@ -42,11 +42,99 @@ import { capabilitiesOf, hasHeaderAction, HeaderAction } from '../features/colle
 import { setAllureHandoff } from '../features/allure/handoff';
 import { setFlowHandoff } from '../features/flows/handoff';
 import StateEmpty from './states/StateEmpty';
+import StateError from './states/StateError';
 import LoadingRows from './states/LoadingRows';
 import { buildHayIndex, matchHay, normalizeKeyword, readHay, recordHay } from '../utils/searchIndex';
+import { DIALOG_W } from '../dialogWidth';
 
 /** 每页条数（分页受控 + 页码收敛共用，别再写裸数字 50） */
 const PAGE_SIZE = 50;
+
+/**
+ * 三态槽位（抄 CasePage / CodeScanPage 那套 `{data, error, detail, at}`）。
+ *
+ *   data  = **上一次成功**读到的记录；读取失败时坚决不清（见 loadAll 的 catch）
+ *   error = 这一次没读成功的原因
+ *   total / truncated = 主进程 `records:list` 新回包里带的「同过滤条件下的全量条数」
+ *                       和「这次是不是只给了前 N 条」
+ *
+ * 为什么 total / truncated 也塞进槽位，而不是各自一个 state：
+ *   它们和 items 是**同一次请求**的产物。拆开就会出现「行数已经是新集合的、
+ *   总数还是上一次的」这种半新半旧画面 —— 那正是本次要消灭的「界面自相矛盾」。
+ */
+type CollSlot = {
+  data: any[];
+  error: string;
+  detail: string;
+  at: number;
+  total: number;
+  truncated: boolean;
+};
+
+/** 空槽位（换集合时用它重置；别在渲染路径里造新对象，免得依赖数组每次都变） */
+const EMPTY_SLOT: CollSlot = { data: [], error: '', detail: '', at: 0, total: 0, truncated: false };
+
+/**
+ * `records:list` 的回包归一化。
+ *
+ * 契约已经改成 `{ items, total, truncated }`（total 是同过滤条件的全量条数，
+ * truncated = 展示数 < total）。这里再兜一层裸数组：
+ * 预览模式的 mock / 尚未升级的主进程还会回数组，过渡期少炸一次比多写三行值。
+ */
+function listPayload(res: any): { items: any[]; total: number; truncated: boolean } {
+  if (Array.isArray(res)) return { items: res, total: res.length, truncated: false };
+  const items = res && Array.isArray(res.items) ? res.items : [];
+  const total = res && typeof res.total === 'number' ? res.total : items.length;
+  // truncated 以主进程为准；拿不到就按「总数比列表多」自己判，别静默当全集
+  return { items, total, truncated: !!(res && res.truncated) || total > items.length };
+}
+
+/**
+ * F11（评审报告 §3.4）：切页即卸载重取 —— 渲染进程侧的 records 快照缓存。
+ *
+ * 为什么需要：App 是按 route 条件渲染，没有 keep-alive，切走再切回来组件整个重建，
+ * 每次都要等一次 IPC + 一次整表渲染，看着像「页面在重新加载」。
+ *
+ * 为什么做成「先画缓存 + 无条件重新验证」而不是「N 秒内直接用缓存」：
+ *   后者会让界面显示和库里不一致，正是本轮在修的那类 bug。
+ *   这里缓存只负责「第一帧别空着」，真结果永远以本次请求为准。
+ *
+ * 缓存只活在渲染进程内存里：不过 IPC、不落盘，退出即失效。
+ */
+const RECORDS_CACHE = new Map<string, { at: number; items: any[]; total: number; truncated: boolean }>();
+/** 超过这个年龄的快照连「先画一帧」都不值当（避免画出去年的一张表） */
+const RECORDS_CACHE_MAX_AGE = 10 * 60 * 1000;
+
+function readRecordsCache(key: string) {
+  const hit = RECORDS_CACHE.get(key);
+  if (!hit) return null;
+  if (!(Date.now() - hit.at <= RECORDS_CACHE_MAX_AGE)) {
+    RECORDS_CACHE.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function writeRecordsCache(key: string, page: { items: any[]; total: number; truncated: boolean }) {
+  RECORDS_CACHE.set(key, { at: Date.now(), items: page.items, total: page.total, truncated: page.truncated });
+}
+
+/**
+ * 可点击容器的键盘通道（Enter / Space 等同点击，和 Sidebar 的 nav-item 同一个最小配方）。
+ *
+ * 为什么用 `role="button" + tabIndex` 而不是 `<button>`：
+ *   `.tag-item` / `.account-picker-item` 这些类只给 div 写过样式（没有 `border:none;
+ *   background:transparent` 这类按钮复位），而 styles.css 不归本文件改。
+ *   直接换成 `<button>` 会立刻多出浏览器默认的灰底 + 2px 边框；
+ *   而用行内样式复位又会把 `.tag-item:hover` 的背景色一起盖掉（行内永远赢过类）。
+ *   所以先补「能聚焦 + 能用键盘激活」，语义与视觉都不动，样式侧后续可无痛换成 <button>。
+ */
+function activateOnEnterSpace(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    e.preventDefault();
+    run();
+  }
+}
 
 type Props = {
   conf: any;
@@ -157,7 +245,17 @@ export default function CollectionPage({
   onLogRun,
   onNavigate
 }: Props) {
-  const [all, setAll] = useState<any[]>([]);
+  /**
+   * 列表数据的唯一事实源（三态槽位）。
+   *
+   * 原来这里是 `const [all, setAll] = useState<any[]>([])`，全文件没有一个 error 状态：
+   * 读库失败 → catch 里只弹一条 toast → 列表还是空的 → 界面走「还没有记录 + 新增」，
+   * 用户以为数据没了，开始重复录入（报告 C1：唯一会诱发数据事故的一条）。
+   * 现在 failure 有独立位置，渲染优先级 loading → error → no-match → no-data。
+   */
+  const [slot, setSlot] = useState<CollSlot>(EMPTY_SLOT);
+  // 下面几十处 memo / 筛选都读 all，这里解构出来保持字面不变（data 引用变了才算新数据）
+  const all = slot.data;
   const [loading, setLoading] = useState(false);
   const [keyword, setKeyword] = useState('');
   const [favOnly, setFavOnly] = useState(false);
@@ -251,15 +349,47 @@ export default function CollectionPage({
     onNavigate({ type: 'tool', key: 'report' });
   };
 
+  /**
+   * 请求序号（F4 / 和 ReportPage:202-222 同一套写法）。
+   *
+   * 本页的 loadAll 会被 7 个地方调：进页、刷新、导入、OpenAPI 同步、删除、
+   * 详情里删完、表单保存完。连点两下「刷新」或「同步完刚好又点了刷新」时，
+   * 先发的请求可能后回来 —— 旧回包直接盖掉新结果，用户看到的是上一次的库。
+   * 只认最后发出去那一次，过期的整包丢掉。
+   */
+  const loadSeq = useRef(0);
+
   const loadAll = async () => {
+    const seq = loadSeq.current + 1;
+    loadSeq.current = seq;
     setLoading(true);
     try {
-      const rows = await api.records(conf.key);
-      setAll(rows);
+      const res = await api.records(conf.key);
+      // 期间又发了一次：这份结果作废，别去覆盖新的一次
+      if (seq !== loadSeq.current) return;
+      const page = listPayload(res);
+      setSlot({ data: page.items, error: '', detail: '', at: Date.now(), total: page.total, truncated: page.truncated });
+      // 只缓存成功的结果：失败时缓存里留着的是上一次的完整数据，比空表诚实
+      writeRecordsCache(conf.key, page);
     } catch (e: any) {
-      toast('加载失败：' + (e && e.message ? e.message : e), 'error');
+      if (seq !== loadSeq.current) return;
+      const msg = e && e.message ? e.message : e;
+      /**
+       * **只记错误，不清 data**（P5 / v0.41.2 的病历）。
+       *
+       * 一次读库失败不等于库里没有东西：目录只读、库文件被杀软占用、数据目录
+       * 被挪走都会让这次查询抛错，而数据一条都没少。旧实现在这条路径上清屏，
+       * 于是「读不到」被渲染成「还没有记录」，用户转头就开始重复录入。
+       */
+      setSlot((prev) => ({
+        ...prev,
+        error: '读取「' + conf.name + '」失败：' + msg,
+        detail: e && e.stack ? String(e.stack) : String(msg),
+        at: Date.now()
+      }));
+      toast('加载失败：' + msg, 'error');
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 
@@ -287,7 +417,33 @@ export default function CollectionPage({
     setTagFilter('');
     setSortKey('updated_desc');
     setDetail(null);
-    setAll([]);
+    /**
+     * 换集合 = 换语境：上一套记录不能挂在新页头下面
+     * （行、标签栏、筛选项全都对不上，那同样是「界面在撒谎」）。
+     * 所以这里重置一次槽位。
+     *
+     * 注意它**不等于**「读失败就清屏」：重置发生在发起请求之前，
+     * loadAll 的 catch 只写 error、绝不动 data —— 失败不清屏是另一条路径。
+     */
+    setSlot(EMPTY_SLOT);
+    /**
+     * F11（评审报告 §3.4）：切页即卸载重取。
+     *
+     * 没有 keep-alive，App 里是按 route 条件渲染，切走再切回来组件整个重建、
+     * 槽位回到 EMPTY_SLOT，于是每次切页都要等一次 IPC + 一次整表渲染。
+     *
+     * 这里的做法是「先画缓存、同时无条件重新验证」（stale-while-revalidate）：
+     *   · 有缓存就**立即**把上一份结果画出来，切页不再白一下；
+     *   · 但仍然照常发一次请求，回来就地替换 —— 所以不存在「缓存放着过期数据
+     *     不更新、界面上显示的和库里不一样」。这一点很重要：本轮要修的正是
+     *     「界面在骗人」，加缓存绝不能变成新的谎言来源。
+     *   · 缓存是进程内的、按集合 key 分开，TTL 只用来决定「久到没参考价值的快照
+     *     还要不要先画一帧」，不参与正确性判断。
+     */
+    const cached = readRecordsCache(conf.key);
+    if (cached) {
+      setSlot({ data: cached.items, error: '', detail: '', at: cached.at, total: cached.total, truncated: cached.truncated });
+    }
     loadAll();
     api
       .settings()
@@ -298,7 +454,8 @@ export default function CollectionPage({
       // 环境已经是账号自己的字段了，这里只解析成名称，别重复显示
       Promise.all(
         linkFields.map(async (f: any) => {
-          const rows = await api.records(f.linkTo).catch(() => []);
+          // records:list 回的是 { items, total, truncated }，这里只要行
+          const rows = listPayload(await api.records(f.linkTo).catch(() => [])).items;
           return rows.map((r: any) => [r.id, r.title] as [string, string]);
         })
       )
@@ -683,11 +840,12 @@ export default function CollectionPage({
       return (
         <>
           <div>
-            把「{conf.name}」的 <b>{all.length} 条</b>记录导出成 JSON 文件
+            把「{conf.name}」的 <b>{slot.total} 条</b>记录导出成 JSON 文件
           </div>
           <div className="pg-menu-desc">
             · 含数据、标签、收藏状态
             <br />· <b>不含密码明文</b>（要带密码请去设置页「导出含密码」）
+            <br />· 导出走主进程全量，和「界面只载入了一部分」无关
             <br />· 存到桌面，文件名带集合名和日期
           </div>
         </>
@@ -1069,12 +1227,18 @@ export default function CollectionPage({
     }
   ];
 
+  /*
+    页头计数用 `total`（同过滤条件下的全量条数），不是 `all.length`（本次载入的行数）：
+    库里 6300 条而接口只给了 200 条时，写 200 就是在静默截断（U5 / 报告 C4）。
+    读取失败且一条旧数据都没有时给 undefined（不渲染角标）——否则页头「0 条」
+    会和侧栏角标「N 条」同屏打架，那是另一种撒谎。
+  */
   return (
     <>
       <PageShell
       title={conf.name}
       desc={conf.desc}
-      count={all.length}
+      count={!slot.data.length && slot.error ? undefined : slot.total}
       fill
       actions={
         <>
@@ -1184,6 +1348,37 @@ export default function CollectionPage({
       }
       status={
         <>
+          {/*
+            截断必须如实说（U5）。主进程 `records:list` 有 LIMIT，超出部分根本不会发过来，
+            而下面前端筛选只作用在这批已载入的行上 —— 不说清，用户会以为
+            「库里就 200 条」或者「搜不到就是没有」。
+            常态（未截断）不占位；截断时给「显示 X / 共 N 条」+ hover 说明。
+          */}
+          {slot.truncated ? (
+            <>
+              <span
+                className="pg-status-warn"
+                /*
+                  颜色走语义令牌 `--warning`（styles.css :root 里有），不走新类名：
+                  截断这件事今天就得看得见，不能等样式侧补规则。
+                  className 留着，样式侧以后想加背景/边框还能接上。
+                */
+                style={{ color: 'var(--warning)', fontWeight: 600 }}
+                title={
+                  '库里共有 ' +
+                  slot.total +
+                  ' 条，为免界面卡死只载入前 ' +
+                  slot.data.length +
+                  ' 条。关键词 / 标签 / 收藏 / 环境只在这 ' +
+                  slot.data.length +
+                  ' 条里筛，没搜到不代表库里没有。'
+                }
+              >
+                显示 {slot.data.length} / 共 {slot.total} 条
+              </span>
+              <span className="pg-status-sep">·</span>
+            </>
+          ) : null}
           {/* 总数只在页头（PageShell 的 count）出现一次；这里只在筛选生效时报「当前 N 条」，
               分隔符跟着一起条件渲染，否则没筛选时状态栏会以「·」开头 */}
           {filtered.length !== all.length ? (
@@ -1211,25 +1406,56 @@ export default function CollectionPage({
               <span className="tag-panel-count">{tagList.length}</span>
             </div>
             {/* 「全部 / 收藏」已经在工具条上了，这里只列标签本身 */}
-            {tagList.map((t) => (
-              <div
-                key={t.name}
-                className={'tag-item' + (tagFilter === t.name ? ' active' : '')}
-                title={t.name}
-                onClick={() => {
-                  setTagFilter(tagFilter === t.name ? '' : t.name);
-                  setFavOnly(false);
-                }}
-              >
-                <span className="tag-dot" />
-                <span className="tag-name">{t.name}</span>
-                <span className="tag-count">{t.count}</span>
-              </div>
-            ))}
+            {tagList.map((t) => {
+              const pick = () => {
+                setTagFilter(tagFilter === t.name ? '' : t.name);
+                setFavOnly(false);
+              };
+              return (
+                /*
+                  标签筛选原来是 `<div onClick>`：纯键盘用户 Tab 一圈根本停不到它上面，
+                  只能用鼠标（报告 U2）。这里补最小键盘通道：
+                  role="button" + tabIndex + Enter/Space 激活（焦点环由 styles.css 的全局 :focus-visible 给，不用额外类名）。
+                  为什么不用 `<button>`：见 activateOnEnterSpace 的注释。
+                */
+                <div
+                  key={t.name}
+                  className={'tag-item' + (tagFilter === t.name ? ' active' : '')}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={tagFilter === t.name}
+                  title={t.name}
+                  onClick={pick}
+                  onKeyDown={(e) => activateOnEnterSpace(e, pick)}
+                >
+                  <span className="tag-dot" />
+                  <span className="tag-name">{t.name}</span>
+                  <span className="tag-count">{t.count}</span>
+                </div>
+              );
+            })}
           </aside>
         ) : null}
 
         <div className="collection-main">
+          {/*
+            失败不清屏（F1）：这次没读成功、但手上有上一次的结果时，压一条错误条，
+            明确写「下面还是上次读到的」，用户可以就地重试，列表和上下文都不丢。
+            这条和下面 emptyText 里的 failed 空状态是互斥的两条路：
+              有旧结果 → 错误条 + 旧结果（这条）
+              一条都没有 → failed 空状态（emptyText 的第二个分支）
+          */}
+          {slot.error && all.length ? (
+            <div className="panel-slot-error">
+              <StateError
+                message={slot.error}
+                detail={slot.detail || undefined}
+                staleLabel={slot.at ? '下面还是上次读到的结果' : ''}
+                onRetry={() => loadAll()}
+                retryLabel="重试"
+              />
+            </div>
+          ) : null}
           {/*
             固定表头的实测结论：
               `.pg-body` 是唯一滚动容器，antd 的 `sticky={{ offsetHeader: 0 }}`
@@ -1259,9 +1485,28 @@ export default function CollectionPage({
               size: 'small'
             }}
             locale={{
-              // 三态收口：加载 → 骨架行；有筛选 → 无匹配；否则 → 没数据。每种都自带下一步按钮
+              /*
+                三态收口的**顺序**就是判据：loading → error → no-match → no-data。
+                error 必须排在 no-match / no-data 前面 —— 读失败时既不能说
+                「筛不出东西」（筛选根本没跑在数据上），更不能说「还没有记录」
+                （那是 C1：用户会开始重复录入）。
+              */
               emptyText: loading ? (
                 <LoadingRows rows={6} bordered={false} label={'正在加载' + conf.name} />
+              ) : slot.error ? (
+                <StateEmpty
+                  size="page"
+                  kind="failed"
+                  // object 只传 conf.name：它自己就带「记录」二字（接口记录 / 页面元素），
+                  // 再拼一个 '记录' 会渲染成「没读到接口记录记录」
+                  object={conf.name}
+                  desc={
+                    '数据可能一条都没少，只是这次没读到：库文件被杀软占用、数据目录只读或被挪走都会这样。' +
+                    '先点「重试」；还不行就去「设置 → 数据与备份」看一眼数据目录还在不在。'
+                  }
+                  detail={slot.detail || slot.error}
+                  action={{ label: '重试', onClick: () => loadAll() }}
+                />
               ) : hasAnyFilter ? (
                 <StateEmpty
                   size="page"
@@ -1274,7 +1519,7 @@ export default function CollectionPage({
                 <StateEmpty
                   size="page"
                   kind="no-data"
-                  object={conf.name + '记录'}
+                  object={conf.name}
                   desc="录入第一条之后，就能在这里一键复制 / 打开 / 关联报告"
                   action={{ label: '新增', onClick: openCreate }}
                 />
@@ -1305,6 +1550,15 @@ export default function CollectionPage({
           onCounts();
         }}
         onLogRun={(rec: any) => onLogRun && onLogRun(rec)}
+        /*
+          v0.73（评审报告 §4.6 S2/S3）：详情页里「关联用例」与「用这条接口生成代码」
+          这两个动作，数据层 / IPC / 消费端早就齐了，缺的只是把 CollectionPage 手里的
+          两个回调往下递一层 —— 之前这里没传，RecordDetail 只能退化成不可点的纯文本，
+          等于「只差一次点击」卡在了透传上。
+          不传也没事：RecordDetail 两个 prop 都是可选的，会退化成只读文本。
+        */
+        onOpenCase={onOpenCase}
+        onNavigate={onNavigate}
         /*
           v0.63：流程模板的「去生成代码」（带灰字说明）。
           流程的步骤只能在「代码生成」那边改（保存为流程 → 载入 → 调步骤），
@@ -1394,7 +1648,7 @@ export default function CollectionPage({
         open={!!manageKind}
         title={manageKind === 'module' ? '管理接口模块' : '管理页面项目'}
         footer={null}
-        width={560}
+        width={DIALOG_W.md}
         destroyOnClose
         onCancel={closeManage}
       >
@@ -1415,38 +1669,49 @@ export default function CollectionPage({
           if (accountPicker) accountPicker.resolve(null);
           setAccountPicker(null);
         }}
-        width={480}
+        width={DIALOG_W.sm}
       >
         <div className="account-picker">
-          {(accountPicker ? accountPicker.accounts : []).map((a, i) => (
-            <div
-              key={i}
-              className="account-picker-item"
-              onClick={() => {
-                if (accountPicker) accountPicker.resolve(a);
-                setAccountPicker(null);
-              }}
-            >
-              <div className="account-picker-main">
-                <span className="account-picker-label">{a.label || a.account || '未命名'}</span>
-                {a.role && a.role.length ? (
-                  <span className="role-tags" style={{ marginLeft: 8 }}>
-                    {a.role.map((v) => {
-                      const opt = ROLE_OPTIONS.find((o: any) => o.value === v);
-                      return (
-                        <Tag key={v} color={opt && opt.color ? opt.color : 'default'} style={{ margin: '0 4px 0 0' }}>
-                          {opt ? opt.label : v}
-                        </Tag>
-                      );
-                    })}
-                  </span>
-                ) : null}
+          {(accountPicker ? accountPicker.accounts : []).map((a, i) => {
+            const pick = () => {
+              if (accountPicker) accountPicker.resolve(a);
+              setAccountPicker(null);
+            };
+            return (
+              /*
+                选账号项同样只有 onClick（报告 U2 点名的第 2 处）：键盘用户进得来弹窗、选不了号。
+                补 role + tabIndex + Enter/Space；不加 `<button>` 是因为里面是块级子元素
+                （button 的内容模型只允许短语内容），而且样式没做按钮复位。
+              */
+              <div
+                key={i}
+                className="account-picker-item"
+                role="button"
+                tabIndex={0}
+                onClick={pick}
+                onKeyDown={(e) => activateOnEnterSpace(e, pick)}
+              >
+                <div className="account-picker-main">
+                  <span className="account-picker-label">{a.label || a.account || '未命名'}</span>
+                  {a.role && a.role.length ? (
+                    <span className="role-tags" style={{ marginLeft: 8 }}>
+                      {a.role.map((v) => {
+                        const opt = ROLE_OPTIONS.find((o: any) => o.value === v);
+                        return (
+                          <Tag key={v} color={opt && opt.color ? opt.color : 'default'} style={{ margin: '0 4px 0 0' }}>
+                            {opt ? opt.label : v}
+                          </Tag>
+                        );
+                      })}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="muted mono" style={{ fontSize: 12 }}>
+                  {a.account || '—'}
+                </div>
               </div>
-              <div className="muted mono" style={{ fontSize: 12 }}>
-                {a.account || '—'}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Modal>
     </>

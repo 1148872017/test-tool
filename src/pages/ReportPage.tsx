@@ -16,11 +16,26 @@ import {
 } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
+import PageHeader from '../components/PageHeader';
 import StateEmpty from '../components/states/StateEmpty';
+import StateError from '../components/states/StateError';
+import LoadingRows from '../components/states/LoadingRows';
 import StepsList, { AllureStep, StepSummary } from '../components/StepsList';
 import AllureArchive from '../components/AllureArchive';
 import CodeBlock from '../components/CodeBlock';
 import { useAllureHandoff } from '../features/allure/handoff';
+import { TOOLS } from '../../shared/collections';
+import { DIALOG_W } from '../dialogWidth';
+
+/**
+ * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
+ * 页头和侧栏从此是同一份文案，不是两份。
+ * 找不到时退回写死的兜底文案：宁可文案旧半句，也不要页面顶上出现一个空白标题。
+ */
+const TOOL = TOOLS.find((t: any) => t.key === 'report') || {
+  name: '报告分析',
+  desc: 'Allure 失败聚类 + Flaky 追踪'
+};
 
 type Test = {
   id: string;
@@ -158,6 +173,69 @@ type LocateMatch = {
   line?: number;
 };
 
+/* ============================================================
+ * 解析结果槽位：失败不清屏 + 旧结果不许冒充本次结果
+ *
+ * 改造前是三个独立 state（tests / summary / clusters）：
+ *   `if (!res.ok) { toast(...); return; }` —— 只弹一句就返回，
+ *   上一次成功的结果原样留在屏幕上，而目录下拉已经换成了新目录。
+ *   用户看到的是「新目录解析出来的报告」，实际上每个数字都属于旧目录。
+ *   这是「界面上写的是不是真的」那类 bug：界面不报错，只是骗人。
+ *
+ * 所以改成一个槽：
+ *   · 成功 → data / dir / at 一起写，顺手清 error
+ *   · 失败 → 只写 error / detail，data 一格不动
+ *     （失败不清屏：一次失败不该把用户已经看到的报告全丢掉 —— 见 CodeScanPage 同款注释）
+ *   · 渲染 → 只有 data.dir === 当前选中的目录时，data 才被当成「本次结果」展示；
+ *           同目录重试失败 → 压一条 StateError 说明「下面还是 12:03 的结果」；
+ *           换了目录又失败 → 走失败态，旧结果不冒充新目录的结果。
+ * ============================================================ */
+type ParseData = { tests: Test[]; summary: any; clusters: Cluster[] };
+
+type ParseSlot = {
+  /** 最近一次成功解析的结果；失败时**原样保留**（不清屏） */
+  data: ParseData | null;
+  /** 这份结果是从哪个目录解析出来的（'' = 还没成功过） */
+  dir: string;
+  /** 最近一次成功的时间戳（0 = 从没成功过） */
+  at: number;
+  /** 最近一次失败的一句话原因；成功后清空 */
+  error: string;
+  /** 最近一次失败的详情（后端 message / 异常栈），给「详情」折叠用 */
+  detail: string;
+};
+
+const emptyParseSlot = (): ParseSlot => ({ data: null, dir: '', at: 0, error: '', detail: '' });
+
+/**
+ * 这份 summary 能不能拿来做汇总卡片。
+ *
+ * 后端正常会给 {total, passed, failed, broken, skipped, duration}，
+ * 但 summary.json 缺失 / 被改坏 / 旧版本字段名不同时可能是 null 或半截对象 ——
+ * 那样下面直接读 summary.total 会整块炸掉（页面只剩兜底错误），
+ * 而且用户完全不知道原因。这种时候必须走「解析失败」态，不能装作算出来了。
+ */
+function summaryOk(s: any): boolean {
+  if (!s || typeof s !== 'object') return false;
+  return ['total', 'passed', 'failed', 'broken', 'duration'].every(
+    (k) => typeof s[k] === 'number' && isFinite(s[k])
+  );
+}
+
+/** 时间戳 → HH:mm（错误条上的「上次 12:03」） */
+const fmtClock = (ts: number) => {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+};
+
+/** 目录路径只显示末尾两段（错误条 / 空态文案里别塞整条长路径） */
+function shortDir(p: string): string {
+  const parts = String(p || '').split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return '';
+  return parts.length <= 2 ? parts.join('/') : '…/' + parts.slice(-2).join('/');
+}
+
 export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) => void } = {}) {
   const [dirs, setDirs] = useState<string[]>([]);
   const [dir, setDir] = useState('');
@@ -174,9 +252,15 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
   const scanSeq = useRef(0);
   const parseSeq = useRef(0);
 
-  const [tests, setTests] = useState<Test[]>([]);
-  const [summary, setSummary] = useState<any>(null);
-  const [clusters, setClusters] = useState<Cluster[]>([]);
+  /**
+   * 解析结果（三态 + 失败不清屏）：见文件上方 ParseSlot 的注释。
+   * tests / summary / clusters 都从这一个槽派生，避免出现「tests 换了、summary 没换」的半更新。
+   */
+  const [slot, setSlot] = useState<ParseSlot>(emptyParseSlot);
+  const data = slot.data;
+  const tests: Test[] = data ? data.tests : [];
+  const summary = data ? data.summary : null;
+  const clusters: Cluster[] = data ? data.clusters : [];
 
   // Flaky
   const [flakyDirs, setFlakyDirs] = useState<string[]>([]);
@@ -252,12 +336,37 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
        */
       if (seq !== parseSeq.current) return;
       if (!res.ok) {
-        toast(res.message || '解析失败', 'error');
+        const msg = res.message || '解析失败';
+        toast(msg, 'error');
+        // 只写 error：上一次的结果和时间戳都留着（失败不清屏），渲染层负责别把它当本次结果
+        setSlot((prev) => ({ ...prev, error: msg, detail: res.message || '' }));
         return;
       }
-      setTests(res.tests || []);
-      setSummary(res.summary);
-      setClusters(res.clusters || []);
+      /**
+       * 后端说 ok 但 summary 不完整（缺 summary.json / 字段被改坏）：
+       * 这时候 tests 可能是有的，但汇总卡片和「通过率」全算不出来。
+       * 与其把 0 当真结果摆上去，不如按解析失败处理 —— 用户至少知道该重试或换目录。
+       */
+      if (!summaryOk(res.summary)) {
+        const msg = '报告里没有可用的汇总（summary.json 缺失或被改坏）';
+        toast(msg, 'error');
+        setSlot((prev) => ({
+          ...prev,
+          error: msg,
+          detail:
+            'analyze 返回的 summary 字段不完整：' +
+            JSON.stringify(res.summary === undefined ? null : res.summary)
+        }));
+        return;
+      }
+      setSlot({
+        data: { tests: res.tests || [], summary: res.summary, clusters: res.clusters || [] },
+        // 记住这份结果属于哪个目录：渲染层用它判断「能不能当成本次结果展示」
+        dir: target,
+        at: Date.now(),
+        error: '',
+        detail: ''
+      });
       // 换目录后旧的展开项已经不在了，顺手收掉
       setOpenId('');
       setView('clusters');
@@ -266,7 +375,9 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
       toast(`解析完成：${res.summary ? res.summary.total : 0} 个用例`);
     } catch (e: any) {
       if (seq !== parseSeq.current) return;
-      toast('解析失败：' + (e && e.message ? e.message : e), 'error');
+      const msg = '解析失败：' + (e && e.message ? e.message : e);
+      toast(msg, 'error');
+      setSlot((prev) => ({ ...prev, error: msg, detail: String((e && (e.stack || e.message)) || e) }));
     } finally {
       if (seq === parseSeq.current) setParsing(false);
     }
@@ -368,14 +479,21 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
   };
 
   /* ---------- Flaky 追踪 ---------- */
-  const doFlaky = async () => {
-    if (flakyDirs.length < 2) {
+  /**
+   * 比对多次执行里同一用例的通过/失败。
+   *
+   * useDirs：空状态里的「自动挑两次结果比对」用它 —— 那种情况下 flakyDirs 还没选，
+   * 不能只靠 state（setState 之后本函数读到的是旧值）。
+   */
+  const doFlaky = async (useDirs?: string[]) => {
+    const picked = useDirs && useDirs.length ? useDirs : flakyDirs;
+    if (picked.length < 2) {
       toast('至少选 2 次执行记录才能比对', 'warning');
       return;
     }
     setFlakyBusy(true);
     try {
-      const res = await api.allureFlaky(flakyDirs);
+      const res = await api.allureFlaky(picked);
       if (!res.ok) {
         toast(res.message || '比对失败', 'error');
         return;
@@ -388,6 +506,17 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
     } finally {
       setFlakyBusy(false);
     }
+  };
+
+  /** 空态里的下一步：拿扫描到的前两个目录直接比对（不用先去下拉里一个个点） */
+  const doFlakyAuto = () => {
+    if (dirs.length < 2) {
+      toast('只找到 ' + dirs.length + ' 个 allure-results：先「扫描」项目或手动选目录', 'warning');
+      return;
+    }
+    const picked = dirs.slice(0, 2);
+    setFlakyDirs(picked);
+    void doFlaky(picked);
   };
 
   /* ---------- 过滤后的用例 ---------- */
@@ -408,6 +537,17 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
     if (page > pageCount) setPage(pageCount);
   }, [page, pageCount]);
 
+  /**
+   * 屏幕上的结果属于当前选中的目录吗。
+   *
+   * 只有 true 才允许把它当「本次结果」渲染（汇总卡片 + 用例列表 + 聚类）。
+   * 换目录解析失败时 slot.dir 还是旧目录 → false → 走失败态，
+   * 而不是让旧目录的报告顶着新目录的标题继续显示（老 bug 就是这一条）。
+   */
+  const resultIsCurrent = !!data && (!slot.dir || !dir || slot.dir === dir);
+  /** 解析中：还没有可展示的本次结果时给骨架行，别让人对着旧界面等 */
+  const showSkeleton = parsing && !resultIsCurrent;
+
   /* ---------- 首次自动扫描 ---------- */
   useEffect(() => {
     doScan();
@@ -415,6 +555,9 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
 
   return (
     <div className="report-page">
+      {/* 页头（U1）：改造前这 5 个页面的根节点直接是工具条，没有任何标题 */}
+      <PageHeader title={TOOL.name} desc={TOOL.desc} />
+
       {/* 顶部：目录选择 */}
       <div className="report-bar">
         <Space size={8} wrap>
@@ -451,19 +594,66 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
         </Space>
       </div>
 
-      {!tests.length ? (
+      {/*
+        三态顺序：解析中（骨架） → 失败态（带重试 + 详情） → 空态（带下一步） → 结果。
+        判据是「有没有属于当前目录的本次结果」，不是「tests 数组空不空」——
+        空数组 + 一次失败以前会被渲染成「还没有解析结果」，那是在替后端撒谎（其实是没读到）。
+      */}
+      {showSkeleton ? (
+        <div className="report-empty">
+          <LoadingRows rows={8} bordered={false} label="正在解析 allure-results" />
+        </div>
+      ) : !resultIsCurrent ? (
+        <div className="report-empty">
+          <StateEmpty
+            size="page"
+            kind={slot.error ? 'failed' : 'no-data'}
+            object="解析结果"
+            desc={
+              slot.error
+                ? slot.data && slot.dir && slot.dir !== dir
+                  ? // 换目录又失败：旧的还在 state 里，但要明说它是别的目录的，别说成「这次的」
+                    '这次没解析出来（' +
+                    slot.error +
+                    '）。上次成功的还是「' +
+                    shortDir(slot.dir) +
+                    '」的结果 —— 换回那个目录再解析就能看到，数据没丢'
+                  : slot.error + '：目录选错、不是 allure-results、或 summary 文件损坏都可能，换个目录或再试一次'
+                : '点「扫描」找项目里的 allure-results，或「选目录」手动指定'
+            }
+            detail={slot.error ? slot.detail || undefined : undefined}
+            action={{ label: slot.error ? '重试' : '扫描项目', onClick: slot.error ? () => doParse() : doScan }}
+            secondary={{ label: '选目录', onClick: doPick }}
+          />
+        </div>
+      ) : tests.length === 0 ? (
+        /* 解析成功但这个目录里 0 个用例：这是真的「空」，和读失败要分开 */
         <div className="report-empty">
           <StateEmpty
             size="page"
             kind="no-data"
-            object="解析结果"
-            desc="点「扫描」找项目里的 allure-results，或「选目录」手动指定"
-            action={{ label: '扫描项目', onClick: doScan }}
+            object="用例"
+            desc="目录解析成功了，但里面一个用例都没有：确认这个目录是本次执行产出的 allure-results（不是空目录、也没被清空）"
+            action={{ label: '重读这个目录', onClick: () => doParse() }}
             secondary={{ label: '选目录', onClick: doPick }}
           />
         </div>
       ) : (
         <>
+          {/*
+            失败时：本次结果还在（同一目录），只压一条错误条并写清「下面是上次的」。
+            失败不清屏 —— 一次解析失败不该把用户正在看的报告全丢掉，但也绝不能
+            让旧数据冒充本次结果，所以 staleLabel 必须给。
+          */}
+          {slot.error ? (
+            <StateError
+              message={slot.error}
+              detail={slot.detail || undefined}
+              staleLabel={slot.at ? '下面还是 ' + fmtClock(slot.at) + ' 的结果' : ''}
+              onRetry={() => doParse()}
+              style={{ marginBottom: 8 }}
+            />
+          ) : null}
           {/* 汇总 */}
           <div className="report-summary">
             <div className="report-stat">
@@ -668,7 +858,7 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
                         style={{
                           padding: '4px 14px 12px 34px',
                           background: '#fbfbfd',
-                          borderBottom: '1px solid #f4f5fa'
+                          borderBottom: '1px solid var(--line-faint)'
                         }}
                       >
                         <div className="report-detail-head" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -839,7 +1029,8 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
                         size="small"
                         type="primary"
                         icon={<BugOutlined />}
-                        onClick={doFlaky}
+                        /* 包一层：doFlaky 的第一个参数是「用哪些目录」，直接传会被 antd 塞进一个 MouseEvent */
+                        onClick={() => doFlaky()}
                         loading={flakyBusy}
                         disabled={flakyDirs.length < 2}
                       >
@@ -868,9 +1059,14 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
                   </div>
                 ))
               ) : (
-                <div className="muted" style={{ padding: 12 }}>
-                  还没有比对结果。选 2 个以上目录后点「比对」。
-                </div>
+                /* 空态必须给出路：自动拿扫描到的前两个目录比一次，别让人自己去下拉里翻 */
+                <StateEmpty
+                  kind="no-data"
+                  object="比对结果"
+                  desc="还没比对过：要 2 次以上不同时间的执行记录，才能看出同一条用例是不是时好时坏"
+                  action={{ label: '用前两次结果比对', onClick: doFlakyAuto }}
+                  secondary={{ label: '选目录', onClick: doPick }}
+                />
               )}
             </div>
           ) : null}
@@ -888,7 +1084,7 @@ export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) =
         footer={
           <Button onClick={() => setPicker(null)}>取消</Button>
         }
-        width={640}
+        width={DIALOG_W.md}
       >
         {picker ? (
           <div>

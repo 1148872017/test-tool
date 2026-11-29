@@ -172,7 +172,73 @@ function textOf(node) {
   return '';
 }
 
+/* ============================================================
+ * 1.5 桩表基础设施（2026-11-29）
+ *
+ * 评审 §4.6 S3 / S6 动了两个依赖落点：
+ *   · S6：PageElementsEditor 的纯函数搬进 src/features/elements/logic.ts（组件只 re-export）；
+ *   · S3：RecordDetail 多了「用这条接口生成代码」，交接走 src/features/codegen/handoff.ts。
+ * 桩表没登记它们，整个套件在 module load 阶段就崩，一条断言都跑不到
+ * （看着像「代码坏了」，其实只是「套件没跟上 src」）。所以：
+ *   · 依赖的 specifier 按**发起加载的文件所在目录**解析成绝对路径；
+ *   · 纯逻辑模块用 realModule() 登记**真实现**，绝不返回 {}
+ *     （空壳会让下面几十条解析 / 复制文案断言假绿）；
+ *   · 真缺桩时的报错文案直说要补什么，并在调用处打一行 SKIP 退出（退出码 2）。
+ * ============================================================ */
+
+/** Windows 路径不区分大小写：登记和查找用同一把 key */
+const pathKey = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+/** 绝对路径 → 加载器（懒加载 + 缓存，同一依赖只加载一次） */
+const REAL_MODULES = {};
+
+/** 把某个源文件登记成「真模块」（.ts/.tsx 走同一个加载器，.js 直接 require） */
+function realModule(absFile) {
+  const abs = path.resolve(absFile);
+  const k = pathKey(abs);
+  if (!REAL_MODULES[k]) {
+    let cached = null;
+    REAL_MODULES[k] = () => {
+      if (cached) return cached;
+      cached = /\.(ts|tsx)$/.test(abs) ? loadTsxModule(abs) : require(abs);
+      return cached;
+    };
+  }
+  return REAL_MODULES[k];
+}
+
+/** 相对 specifier → 绝对路径（补 .ts/.tsx/.js 和 /index.*），找不到返回 '' */
+function resolveSpecifier(fromFile, id) {
+  const base = path.resolve(path.dirname(fromFile), id);
+  const cands = [base, base + '.ts', base + '.tsx', base + '.js', path.join(base, 'index.ts'), path.join(base, 'index.tsx')];
+  for (const c of cands) {
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch (e) {
+      /* 下一个候选 */
+    }
+  }
+  return '';
+}
+
+/** 缺桩的报错文案：一眼能分清「套件没跟上 src」和「代码坏了」 */
+function missingStubError(file, id, abs) {
+  return new Error(
+    '测试桩表没跟上 src/ 的重构：' +
+      path.relative(ROOT, file) +
+      ' 依赖 "' +
+      id +
+      '"' +
+      (abs ? '（解析为 ' + path.relative(ROOT, abs) + '）' : '（文件不存在）') +
+      '，但桩表里没登记。\n' +
+      '  —— 这不是代码坏了，是这个套件没跟上 src 的改动。\n' +
+      '  补法：在对应的 loadTsxModule 桩表里加一条；纯逻辑模块请用 realModule() 登记真实现，' +
+      '不要返回 {}（空壳会让行为断言假绿）。'
+  );
+}
+
 function loadTsxModule(file, stubs) {
+  // 按绝对路径加载「真模块」时不带桩表（依赖靠 REAL_MODULES / .js 真 require / 裸包 prefer 真 require）
+  stubs = stubs || {};
   const src = fs.readFileSync(file, 'utf8');
   const { code } = esbuild.transformSync(src, {
     loader: 'tsx',
@@ -183,49 +249,80 @@ function loadTsxModule(file, stubs) {
   });
   const mod = { exports: {} };
   const requireStub = (id) => {
-    if (!stubs[id]) throw new Error('测试没有为这个依赖准备桩：' + id);
-    return stubs[id]();
+    // 1) 精确登记的桩优先  2) 按绝对路径登记的真模块  3) shared/* 之类 .js 真 require
+    if (Object.prototype.hasOwnProperty.call(stubs, id)) return stubs[id]();
+    const abs = id.charAt(0) === '.' ? resolveSpecifier(file, id) : '';
+    if (abs && REAL_MODULES[pathKey(abs)]) return REAL_MODULES[pathKey(abs)]();
+    if (abs && /\.js$/.test(abs)) return require(abs);
+    if (id.charAt(0) !== '.') {
+      try {
+        return require(id);
+      } catch (e) {
+        /* 落到下面 */
+      }
+    }
+    throw missingStubError(file, id, abs);
   };
   new Function('require', 'module', 'exports', code)(requireStub, mod, mod.exports);
   return mod.exports;
 }
 
+/**
+ * S6：纯函数现在住在 features/elements/logic.ts（编辑器只 re-export），
+ * 编辑器里的 elementsToText 也靠它解析 —— 登记成**真模块**（空壳会让解析断言假绿）。
+ * S3：RecordDetail 的「生成代码」交接槽；它依赖 createSlot（唯一的交接原语）。
+ */
+realModule(path.join(ROOT, 'src', 'features', 'elements', 'logic.ts'));
+const loadHandoff = realModule(path.join(ROOT, 'src', 'features', 'codegen', 'handoff.ts'));
+// createSlot 必须先登记再实例化 handoff —— handoff.ts 自己会 require 它
+realModule(path.join(ROOT, 'src', 'features', 'handoff', 'createSlot.ts'));
+const codegenHandoff = loadHandoff();
+
 /** PageElementsEditor：要它真的 parseElements / normalizeMode，不自己再写一份解析 */
-const editor = loadTsxModule(path.join(ROOT, 'src', 'components', 'PageElementsEditor.tsx'), {
-  react: () => hooks,
-  'react/jsx-runtime': () => jsxRuntime,
-  antd: () => antdProxy,
-  '@ant-design/icons': () => iconsProxy,
-  '../../shared/locatorModes': () => require('../shared/locatorModes.js'),
-  /**
-   * v0.54：编辑器多了「实时校验」入口（走 api.sniff* + SniffPanel）。
-   * 本套件只验解析与占位符，用不到真校验，给最小桩即可；
-   * 不补这两行会直接抛「测试没有为这个依赖准备桩」。
-   */
-  '../api': () => ({
-    __esModule: true,
-    default: {
-      sniffStatus: async () => ({ ok: true, running: false }),
-      sniffStart: async () => ({ ok: false }),
-      sniffHighlight: async () => ({ ok: false }),
-      sniffReopen: async () => ({ ok: false }),
-      sniffStop: async () => ({ ok: true })
-    }
-  }),
-  './SniffPanel': () => ({
-    __esModule: true,
-    default: () => null,
-    describeResult: () => ({ lines: [], tone: 'muted' }),
-    phaseLabel: () => '',
-    browserLabel: () => ''
-  }),
-  // v0.54.1：编辑器多了「codegen 录制」入口，用不到解析器，给最小桩即可
-  '../utils/playwrightSnippet': () => ({
-    __esModule: true,
-    parsePlaywrightSnippet: () => ({ rows: [], skipped: 0, duplicates: 0 }),
-    toIdentifier: () => 'el1'
-  })
-});
+let editor;
+try {
+  editor = loadTsxModule(path.join(ROOT, 'src', 'components', 'PageElementsEditor.tsx'), {
+    react: () => hooks,
+    'react/jsx-runtime': () => jsxRuntime,
+    antd: () => antdProxy,
+    '@ant-design/icons': () => iconsProxy,
+    '../../shared/locatorModes': () => require('../shared/locatorModes.js'),
+    /**
+     * v0.54：编辑器多了「实时校验」入口（走 api.sniff* + SniffPanel）。
+     * 本套件只验解析与占位符，用不到真校验，给最小桩即可；
+     * 不补这两行会直接抛「测试没有为这个依赖准备桩」。
+     */
+    '../api': () => ({
+      __esModule: true,
+      default: {
+        sniffStatus: async () => ({ ok: true, running: false }),
+        sniffStart: async () => ({ ok: false }),
+        sniffHighlight: async () => ({ ok: false }),
+        sniffReopen: async () => ({ ok: false }),
+        sniffStop: async () => ({ ok: true })
+      }
+    }),
+    './SniffPanel': () => ({
+      __esModule: true,
+      default: () => null,
+      describeResult: () => ({ lines: [], tone: 'muted' }),
+      phaseLabel: () => '',
+      browserLabel: () => ''
+    }),
+    // v0.54.1：编辑器多了「codegen 录制」入口，用不到解析器，给最小桩即可
+    '../utils/playwrightSnippet': () => ({
+      __esModule: true,
+      parsePlaywrightSnippet: () => ({ rows: [], skipped: 0, duplicates: 0 }),
+      toIdentifier: () => 'el1'
+    })
+  });
+} catch (e) {
+  /* 桩表没跟上 src 时别红成一段看不懂的栈：SKIP 行 + 汇总，退出码 2（1 = 断言失败） */
+  console.log('===== 记录详情元素表格 + 代码生成 placeholder 测试 =====');
+  console.log('  SKIP  整套未执行：' + String((e && e.message) || e).split('\n').join('\n         '));
+  console.log('\n0 passed, 0 failed, 1 skipped');
+  process.exit(2);
+}
 
 const noopComp = () => null;
 
@@ -328,7 +425,13 @@ const detail = loadTsxModule(DETAIL, {
     describeResult: () => ({ lines: [], tone: 'muted' }),
     phaseLabel: () => '',
     browserLabel: () => ''
-  })
+  }),
+  /*
+   * 评审 §4.6 S3：详情页「用这条接口生成代码」→ 代码生成页，交接走这个槽。
+   * 登记**真模块**而不是 {}：槽是真状态（写入 → 目标页 take 一次就清空），
+   * 桩成空对象的话，「点了按钮到底有没有写交接」就再也验不出来。
+   */
+  '../features/codegen/handoff': () => codegenHandoff
 });
 
 /* ============================================================
@@ -779,6 +882,75 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
   check('bugC：详情页的浏览器选择从 localStorage 初始化', /useState<SniffBrowser>\(\(\) => readSniffBrowser\(\)\)/.test(detailSrc2), 'no browser state');
   check('bugC：详情页重新打开页面带上浏览器', /reopenWithBrowser\(request, url, browserRef\.current\)/.test(detailSrc2), 'reopen without browser');
   check('bugC/D：详情页也传 browser / onBrowserChange 给面板', /browser=\{sniffBrowser\}/.test(detailSrc2) && /onBrowserChange=\{changeSniffBrowser\}/.test(detailSrc2), 'panel props missing');
+
+  /* ============================================================
+   * 8.8 S3：接口记录 →「代码生成」的交接（评审 §4.6 S3）
+   *
+   * RecordDetail 这一轮多了两个**可选** prop：onNavigate / onOpenCase。
+   * 这里只验 onNavigate 那条链路，因为它有可观测的行为：
+   *   点「用这条接口生成代码」→ 先往 features/codegen/handoff 写一条交接 → 再切页。
+   * 顺序不能反（目标页是「挂载时 take」，反了就是「跳过去但什么都没选中」）。
+   * 交接槽本身登记的是**真模块**，所以下面这几条断言验的是真状态，
+   * 不是「函数被调用过」这种被桩糊出来的假绿。
+   * ============================================================ */
+  {
+    const APIS_CONF = {
+      key: 'apis',
+      name: '接口记录',
+      titleField: 'title',
+      fields: [
+        { key: 'name', label: '接口名', type: 'text' },
+        { key: 'url', label: '地址', type: 'text' }
+      ]
+    };
+    const apiRecord = { id: 7, title: '创建订单', favorite: 0, tags: [], updated_at: 1700000000000, data: { name: '创建订单', url: 'http://x/order' } };
+    const mountApis = (extra) => {
+      hookSlots.length = 0;
+      hookIndex = 0;
+      pendingEffects = [];
+      dirty = false;
+      componentFn = detail.default;
+      const props = Object.assign(
+        { record: apiRecord, conf: APIS_CONF, linkMap: {}, onClose: () => {}, onEdit: () => {}, onDeleted: () => {} },
+        extra || {}
+      );
+      return { props, tree: runRenderLoop(props) };
+    };
+    const findGenBtn = (tree) =>
+      collect(tree, []).find((n) => compName(n) === 'Button' && textOf(n).indexOf('用这条接口生成代码') >= 0) || null;
+
+    check('S3：没有 onNavigate 时不渲染「生成代码」按钮（不留点了没反应的死入口）', !findGenBtn(mountApis({}).tree), 'button rendered without onNavigate');
+
+    const nav = [];
+    let slotWhenNavigating = null;
+    const mounted2 = mountApis({
+      onNavigate: (r) => {
+        nav.push(r);
+        // 切页那一刻目标页会做什么，这里就做什么 —— 用来验「先写槽、再切页」的顺序
+        slotWhenNavigating = codegenHandoff.takeCodegenHandoff();
+      }
+    });
+    const genBtn = findGenBtn(mounted2.tree);
+    check('S3：给了 onNavigate 才出现「用这条接口生成代码」', !!genBtn, collect(mounted2.tree, []).filter((n) => compName(n) === 'Button').map(textOf));
+    if (genBtn) genBtn.props.onClick();
+    check(
+      'S3：切页之前交接槽里已经有这条接口（顺序不能反；apiId 统一成字符串）',
+      !!(slotWhenNavigating && slotWhenNavigating.apiId === '7' && slotWhenNavigating.apiName === '创建订单'),
+      slotWhenNavigating
+    );
+    check('S3：切到的是 codegen 工具页（route 判别联合的 tool 分支）', nav.length === 1 && nav[0] && nav[0].type === 'tool' && nav[0].key === 'codegen', nav);
+
+    // 再点一次，这次用「不消费槽位」的 onNavigate，好把「只生效一次」验干净
+    const mounted3 = mountApis({ onNavigate: () => {} });
+    const genBtn3 = findGenBtn(mounted3.tree);
+    if (genBtn3) genBtn3.props.onClick();
+    const takenOnce = codegenHandoff.takeCodegenHandoff();
+    check(
+      'S3：交接槽只生效一次（写入后 take 一次拿到值，第二次 take 为空）',
+      !!(takenOnce && takenOnce.apiId === '7') && codegenHandoff.takeCodegenHandoff() === null,
+      takenOnce
+    );
+  }
 
   report();
 })().catch((e) => {

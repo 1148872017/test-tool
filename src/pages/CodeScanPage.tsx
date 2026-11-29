@@ -10,7 +10,8 @@ import {
   Tooltip,
   Select,
   Checkbox,
-  Drawer
+  Drawer,
+  Pagination
 } from 'antd';
 import {
   FolderOpenOutlined,
@@ -26,9 +27,21 @@ import {
 } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
+import PageHeader from '../components/PageHeader';
 import StateEmpty from '../components/states/StateEmpty';
 import StateError from '../components/states/StateError';
 import LoadingRows from '../components/states/LoadingRows';
+import { TOOLS } from '../../shared/collections';
+
+/**
+ * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
+ * 页头和侧栏从此是同一份文案，不是两份。
+ * 找不到时退回写死的兜底文案：宁可文案旧半句，也不要页面顶上出现一个空白标题。
+ */
+const TOOL = TOOLS.find((t: any) => t.key === 'codescan') || {
+  name: '代码体检',
+  desc: '接口覆盖矩阵 + 硬编码 / 脆弱定位扫描'
+};
 
 type CoverageItem = {
   id: string;
@@ -128,8 +141,8 @@ const sevMeta = (s: string) => {
  * 色弱用户、黑白打印、截图转灰度都能读出来。
  */
 const SEV_BORDER: Record<string, string> = {
-  high: '#B42318',
-  medium: '#A15C00',
+  high: 'var(--danger)',
+  medium: 'var(--warning)',
   low: '#E1E5EE'
 };
 
@@ -156,12 +169,21 @@ const SEV_FULL: Record<string, string> = {
  * issue 行仍然严格用 SEV_BORDER。
  */
 const SEV_RAIL: Record<string, string> = {
-  high: '#B42318',
-  medium: '#A15C00',
+  high: 'var(--danger)',
+  medium: 'var(--warning)',
   low: '#98a0b3'
 };
 
 const SEV_KEYS = ['high', 'medium', 'low'];
+
+/**
+ * 结果区每页多少条。
+ *
+ * 改造前是所有命中一次性铺进 DOM：几千条问题（或几千条未覆盖接口）进来后，
+ * 滚动、切筛选、连展开规则抽屉都卡一下 —— 而用户一次也看不了 50 条以上。
+ * 50 是 ReportPage 已经在用的档位，两页看起来一致。
+ */
+const PAGE_SIZE = 50;
 
 /** 规则分类 → 展示名 + 排序（和 electron/scan-rules.js 的 category 对应） */
 const CATEGORY_META: Record<string, { label: string; order: number }> = {
@@ -259,7 +281,47 @@ function StatBar({
   );
 }
 
-export default function CodeScanPage() {
+/**
+ * 结果区底部：受控分页（和 ReportPage 同一套：50 条/页，超过一页才出现）。
+ *
+ * 为什么是分页而不是虚拟滚动：
+ *   这些列表是 .cov-list / .issue-list 的普通 div 行，虚拟化得改样式和滚动容器
+ *   （styles.css 不归本页改），而「只渲染一页」就已经把 DOM 数量从几千压到 50，
+ *   操作路径和报表页完全一致，用户不用学两套。
+ */
+function Pager({ total, page, onChange }: { total: number; page: number; onChange: (p: number) => void }) {
+  if (total <= PAGE_SIZE) return null;
+  return (
+    <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', padding: '8px 2px' }}>
+      <Pagination
+        size="small"
+        current={page}
+        pageSize={PAGE_SIZE}
+        total={total}
+        showSizeChanger={false}
+        onChange={onChange}
+        showTotal={(t) => '共 ' + t + ' 条 / ' + PAGE_SIZE + ' 条每页'}
+      />
+    </div>
+  );
+}
+
+/** 取第 page 页（1 起）。纯函数：四张列表共用，避免四份重复的 slice 算术 */
+function pageSlice<T>(list: T[], page: number): T[] {
+  const start = (Math.max(1, page) - 1) * PAGE_SIZE;
+  return list.slice(start, start + PAGE_SIZE);
+}
+
+/**
+ * 可选导航出口（F7 的一半）。
+ *
+ * 本页多处空态写着「先去补接口记录 / 页面元素」，但页面上没有出口 —— 用户只能自己
+ * 去左边侧栏找。这里声明 prop 让按钮真的能跳；App.tsx 的接线由路由负责人在下一轮补，
+ * 所以写宽松类型 `(route: any) => void` 并允许不传（不传时按钮退化成一句提示，不是死按钮）。
+ */
+export type CodeScanPageProps = { onNavigate?: (route: any) => void };
+
+export default function CodeScanPage({ onNavigate }: CodeScanPageProps = {}) {
   const [root, setRoot] = useState('');
   /** 当前看哪一类结果：coverage（含接口/页面两种）/ hardcoded（代码体检）/ deps */
   const [view, setView] = useState<'coverage' | 'hardcoded' | 'deps'>('coverage');
@@ -305,6 +367,26 @@ export default function CodeScanPage() {
   const [sevFilter, setSevFilter] = useState('');
   /** 覆盖矩阵的列表筛选：'' 全部 / miss 未覆盖 / hit 已覆盖 */
   const [covFilter, setCovFilter] = useState<'' | 'miss' | 'hit'>('');
+
+  /**
+   * 四张结果列表各记一页（未覆盖 / 已覆盖 / 代码体检问题 / 依赖问题）。
+   *
+   * 不共用一个页码：三张列表长度差得远，共用一个就会出现「在代码体检翻到第 3 页，
+   * 切到依赖检查只有 1 页」→ 白屏一页，用户以为检查没结果。
+   */
+  const [covMissPage, setCovMissPage] = useState(1);
+  const [covHitPage, setCovHitPage] = useState(1);
+  const [auditPage, setAuditPage] = useState(1);
+  const [depsPage, setDepsPage] = useState(1);
+
+  /**
+   * 空态里的「出口」按钮：有 onNavigate 就真跳，没有就说清该去哪儿。
+   * 不静默什么都不做 —— 那比不给按钮更糟（用户会以为界面卡了）。
+   */
+  const goTo = (route: any, hint: string) => {
+    if (onNavigate) onNavigate(route);
+    else toast(hint, 'warning');
+  };
 
   /* ---------- 规则表 ---------- */
   const loadRules = async () => {
@@ -712,6 +794,29 @@ export default function CodeScanPage() {
     return deps.issues.filter((it: any) => it.severity === sevFilter);
   }, [deps, sevFilter]);
 
+  /* ---------- 只渲染当前页（结果区上限 50 条） ---------- */
+  const pagedUncovered = useMemo(() => pageSlice(cov ? cov.uncovered : [], covMissPage), [cov, covMissPage]);
+  const pagedCovered = useMemo(() => pageSlice(cov ? cov.coveredList : [], covHitPage), [cov, covHitPage]);
+  const pagedIssues = useMemo(() => pageSlice(filteredIssues, auditPage), [filteredIssues, auditPage]);
+  const pagedDeps = useMemo(() => pageSlice(filteredDeps, depsPage), [filteredDeps, depsPage]);
+
+  /**
+   * 换了结果 / 换了筛选就回到第 1 页。
+   *
+   * 只做「越界回拉」是不够的：新结果正好有 2 页、旧页码停在 2 页，用户看到的是空列表，
+   * 会以为「这次扫出来是空的」。直接回第 1 页，语义最直白。
+   */
+  useEffect(() => {
+    setCovMissPage(1);
+    setCovHitPage(1);
+  }, [cov, covFilter]);
+  useEffect(() => {
+    setAuditPage(1);
+  }, [scan, sevFilter]);
+  useEffect(() => {
+    setDepsPage(1);
+  }, [deps, sevFilter]);
+
   const covPct = cov && cov.total ? Math.round((cov.covered / cov.total) * 100) : 0;
 
   /* ---------- 左栏 rail：视图内的「范围」筛选（替代横向 Segmented）---------- */
@@ -719,8 +824,8 @@ export default function CodeScanPage() {
     if (view === 'coverage') {
       return [
         { key: '', label: '全部', count: cov ? cov.total : 0, color: 'var(--text-3)' },
-        { key: 'miss', label: '未覆盖', count: cov ? cov.uncovered.length : 0, color: '#B42318' },
-        { key: 'hit', label: '已覆盖', count: cov ? cov.coveredList.length : 0, color: '#2e9e5b' }
+        { key: 'miss', label: '未覆盖', count: cov ? cov.uncovered.length : 0, color: 'var(--danger)' },
+        { key: 'hit', label: '已覆盖', count: cov ? cov.coveredList.length : 0, color: 'var(--success-text)' }
       ];
     }
     const data = view === 'deps' ? deps : scan;
@@ -748,8 +853,8 @@ export default function CodeScanPage() {
       return (
         <StatBar
           stats={[
-            { label: '未覆盖', value: cov ? cov.uncovered.length : 0, color: '#B42318' },
-            { label: '已覆盖', value: cov ? cov.coveredList.length : 0, color: '#2e9e5b' }
+            { label: '未覆盖', value: cov ? cov.uncovered.length : 0, color: 'var(--danger)' },
+            { label: '已覆盖', value: cov ? cov.coveredList.length : 0, color: 'var(--success-text)' }
           ]}
           extra={
             <>
@@ -762,7 +867,7 @@ export default function CodeScanPage() {
                   size="small"
                   showInfo={false}
                   style={{ width: 90, margin: 0 }}
-                  strokeColor={covPct >= 80 ? '#2e9e5b' : covPct >= 50 ? '#f5a623' : '#e5534b'}
+                  strokeColor={covPct >= 80 ? 'var(--success)' : covPct >= 50 ? '#f5a623' : '#e5534b'}
                 />
               </span>
               <span className="codescan-divider" />
@@ -889,6 +994,9 @@ export default function CodeScanPage() {
 
   return (
     <div className="codescan-page">
+      {/* 页头（U1）：改造前这 5 个页面的根节点直接是工具条，没有任何标题 */}
+      <PageHeader title={TOOL.name} desc={TOOL.desc} />
+
       {/* 第一行：扫哪个目录 */}
       <div className="codescan-bar">
         <span className="muted">代码目录</span>
@@ -981,7 +1089,7 @@ export default function CodeScanPage() {
               </Button>
             </Tooltip>
             {/* 改过范围还没重扫时换成警示色：不改色的话这句话会被当成普通说明读过去 */}
-            <span className="muted" style={{ fontSize: 12, color: scopeChanged ? '#A15C00' : undefined }}>
+            <span className="muted" style={{ fontSize: 12, color: scopeChanged ? 'var(--warning)' : undefined }}>
               {scopeChanged ? scopeHint + '；范围改过了，点「开始扫描」才生效' : scopeHint}
             </span>
           </>
@@ -1070,7 +1178,17 @@ export default function CodeScanPage() {
                     kind="no-data"
                     object={covKind === 'page' ? '页面记录' : '接口记录'}
                     desc="「接口记录 / 页面元素」里还没有可比对的数据：先去补记录，再回来扫覆盖"
-                    action={{ label: '重新扫描', onClick: doScan }}
+                    action={{
+                      label: covKind === 'page' ? '去页面元素里挑一页' : '去接口记录里挑一条',
+                      onClick: () =>
+                        goTo(
+                          { type: 'collection', key: covKind === 'page' ? 'pages' : 'apis' },
+                          covKind === 'page'
+                            ? '从左侧「页面元素」里新增一页记录，回来再扫'
+                            : '从左侧「接口记录」里新增一条，回来再扫'
+                        )
+                    }}
+                    secondary={{ label: '重新扫描', onClick: doScan }}
                   />
                 ) : (
                   <>
@@ -1081,16 +1199,19 @@ export default function CodeScanPage() {
                           {cov.uncovered.length}）
                         </div>
                         {cov.uncovered.length ? (
-                          <div className="cov-list">
-                            {cov.uncovered.map((u: CoverageItem) => (
-                              <div className="cov-row cov-row-miss" key={u.id}>
-                                {u.method ? <Tag color="blue">{u.method}</Tag> : null}
-                                <span className="mono cov-url">{u.url}</span>
-                                <span className="cov-name muted">{u.name}</span>
-                                {u.module ? <Tag>{u.module}</Tag> : null}
-                              </div>
-                            ))}
-                          </div>
+                          <>
+                            <div className="cov-list">
+                              {pagedUncovered.map((u: CoverageItem) => (
+                                <div className="cov-row cov-row-miss" key={u.id}>
+                                  {u.method ? <Tag color="blue">{u.method}</Tag> : null}
+                                  <span className="mono cov-url">{u.url}</span>
+                                  <span className="cov-name muted">{u.name}</span>
+                                  {u.module ? <Tag>{u.module}</Tag> : null}
+                                </div>
+                              ))}
+                            </div>
+                            <Pager total={cov.uncovered.length} page={covMissPage} onChange={setCovMissPage} />
+                          </>
                         ) : (
                           <StateEmpty
                             kind="no-match"
@@ -1106,28 +1227,31 @@ export default function CodeScanPage() {
                     {covFilter !== 'miss' ? (
                       <>
                         <div className="cov-section-title" style={{ marginTop: 4 }}>
-                          <CheckCircleOutlined style={{ color: '#2e9e5b' }} /> 已覆盖（
+                          <CheckCircleOutlined style={{ color: 'var(--success)' }} /> 已覆盖（
                           {cov.coveredList.length}）
                         </div>
                         {cov.coveredList.length ? (
-                          <div className="cov-list">
-                            {cov.coveredList.map((c: CoverageItem) => (
-                              <div className="cov-row" key={c.id}>
-                                {c.method ? <Tag color="blue">{c.method}</Tag> : null}
-                                <span className="mono cov-url">{c.url}</span>
-                                <span className="cov-name muted">{c.name}</span>
-                                <Tag color="green">{c.hits} 处</Tag>
-                                {c.files.length ? (
-                                  <Tooltip title={c.files.join('\n')}>
-                                    <span className="muted" style={{ fontSize: 12 }}>
-                                      {c.files[0].split(/[\\/]/).pop()}
-                                      {c.files.length > 1 ? ` +${c.files.length - 1}` : ''}
-                                    </span>
-                                  </Tooltip>
-                                ) : null}
-                              </div>
-                            ))}
-                          </div>
+                          <>
+                            <div className="cov-list">
+                              {pagedCovered.map((c: CoverageItem) => (
+                                <div className="cov-row" key={c.id}>
+                                  {c.method ? <Tag color="blue">{c.method}</Tag> : null}
+                                  <span className="mono cov-url">{c.url}</span>
+                                  <span className="cov-name muted">{c.name}</span>
+                                  <Tag color="green">{c.hits} 处</Tag>
+                                  {c.files.length ? (
+                                    <Tooltip title={c.files.join('\n')}>
+                                      <span className="muted" style={{ fontSize: 12 }}>
+                                        {c.files[0].split(/[\\/]/).pop()}
+                                        {c.files.length > 1 ? ` +${c.files.length - 1}` : ''}
+                                      </span>
+                                    </Tooltip>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                            <Pager total={cov.coveredList.length} page={covHitPage} onChange={setCovHitPage} />
+                          </>
                         ) : (
                           <StateEmpty
                             kind="no-match"
@@ -1188,19 +1312,22 @@ export default function CodeScanPage() {
                     />
                   )
                 ) : (
-                  <div className="issue-list">
-                    {filteredDeps.map((it: any, i: number) => {
-                      const m = sevMeta(it.severity);
-                      return (
-                        <div className={issueRowClass(it.severity)} key={i}>
-                          <Tag color={m.color}>{SEV_FULL[it.severity] || m.label}</Tag>
-                          <span className="issue-label">{it.title}</span>
-                          <span className="issue-file mono muted">{it.file}</span>
-                          <div className="issue-snippet mono">{it.detail}</div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <>
+                    <div className="issue-list">
+                      {pagedDeps.map((it: any, i: number) => {
+                        const m = sevMeta(it.severity);
+                        return (
+                          <div className={issueRowClass(it.severity)} key={i}>
+                            <Tag color={m.color}>{SEV_FULL[it.severity] || m.label}</Tag>
+                            <span className="issue-label">{it.title}</span>
+                            <span className="issue-file mono muted">{it.file}</span>
+                            <div className="issue-snippet mono">{it.detail}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <Pager total={filteredDeps.length} page={depsPage} onChange={setDepsPage} />
+                  </>
                 )}
 
                 <div className="muted" style={{ fontSize: 12 }}>
@@ -1269,23 +1396,26 @@ export default function CodeScanPage() {
                     />
                   )
                 ) : (
-                  <div className="issue-list">
-                    {filteredIssues.map((it: Issue, i: number) => {
-                      const m = sevMeta(it.severity);
-                      return (
-                        <div className={issueRowClass(it.severity)} key={i}>
-                          {/* 颜色 + 文字双通道：色弱 / 灰度截图也能读出来 */}
-                          <Tag color={m.color}>{SEV_FULL[it.severity] || m.label}</Tag>
-                          <span className="issue-label">{it.label}</span>
-                          <span className="issue-file mono muted">
-                            {it.file.split(/[\\/]/).slice(-2).join('/')}:{it.line}
-                          </span>
-                          <div className="issue-snippet mono">{it.snippet}</div>
-                          <div className="issue-hint muted">{it.hint}</div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <>
+                    <div className="issue-list">
+                      {pagedIssues.map((it: Issue, i: number) => {
+                        const m = sevMeta(it.severity);
+                        return (
+                          <div className={issueRowClass(it.severity)} key={i}>
+                            {/* 颜色 + 文字双通道：色弱 / 灰度截图也能读出来 */}
+                            <Tag color={m.color}>{SEV_FULL[it.severity] || m.label}</Tag>
+                            <span className="issue-label">{it.label}</span>
+                            <span className="issue-file mono muted">
+                              {it.file.split(/[\\/]/).slice(-2).join('/')}:{it.line}
+                            </span>
+                            <div className="issue-snippet mono">{it.snippet}</div>
+                            <div className="issue-hint muted">{it.hint}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <Pager total={filteredIssues.length} page={auditPage} onChange={setAuditPage} />
+                  </>
                 )}
               </div>
             )

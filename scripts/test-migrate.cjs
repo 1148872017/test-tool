@@ -44,6 +44,19 @@ CREATE INDEX IF NOT EXISTS idx_records_collection ON records(collection);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `;
 
+/** 读一个 .db 的 PRAGMA user_version（D8：版本降级保护的第二道口径） */
+function userVersionOf(SQLmod, file) {
+  const db = new SQLmod.Database(new Uint8Array(fs.readFileSync(file)));
+  try {
+    const res = db.exec('PRAGMA user_version');
+    return res && res.length ? Number(res[0].values[0][0]) || 0 : 0;
+  } catch (e) {
+    return -1;
+  } finally {
+    db.close();
+  }
+}
+
 (async () => {
   // --- 1. 造一个「旧版」数据库：schemaVersion=1，字段还是 account，另带一个未知字段 ---
   const initSqlJs = require(path.join(proj, 'node_modules', 'sql.js'));
@@ -106,7 +119,19 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
   check('真实迁移里有 v2（环境回填）', migrations.MIGRATIONS.some((m) => m.to === 2), migrations.MIGRATIONS.map((m) => m.to));
   check('真实迁移里有 v6（回收站字段）', migrations.MIGRATIONS.some((m) => m.to === 6), migrations.MIGRATIONS.map((m) => m.to));
   check('真实迁移里有 v7（回扫明文密码）', migrations.MIGRATIONS.some((m) => m.to === 7), migrations.MIGRATIONS.map((m) => m.to));
-  check('SCHEMA_VERSION 已经是 7', migrations.SCHEMA_VERSION === 7, migrations.SCHEMA_VERSION);
+  /**
+   * 原来这里写死 `=== 7`，每次涨版本都要回来改数字（v0.73 加 run_cases 表时又踩了一次）。
+   * 真正要守的不变量不是「等于某个具体数字」，而是**版本号与迁移链末位一致** ——
+   * 涨了 SCHEMA_VERSION 却忘了加迁移（库会停在旧结构），或者加了迁移忘了涨版本号
+   * （新库不会被标成新版本），都会在这里红。
+   */
+  const chain = Array.isArray(migrations.MIGRATIONS) ? migrations.MIGRATIONS : [];
+  const lastTo = chain.length ? Number(chain[chain.length - 1].to) : 0;
+  check(
+    'SCHEMA_VERSION 是正整数且与迁移链末位一致（当前 ' + migrations.SCHEMA_VERSION + '）',
+    Number.isInteger(migrations.SCHEMA_VERSION) && migrations.SCHEMA_VERSION > 0 && lastTo === migrations.SCHEMA_VERSION,
+    { version: migrations.SCHEMA_VERSION, chainLast: lastTo }
+  );
   migrations.MIGRATIONS.push({
     to: REAL_VERSION + 1,
     note: 'account → username（测试注入）',
@@ -300,6 +325,51 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
     );
 
     storeV7.close();
+  }
+
+  /* ============================================================
+   * D8：版本降级保护的两道口径（meta.schemaVersion + PRAGMA user_version）
+   *
+   * 为什么两道都要写：meta 表是业务口径（迁移靠它），user_version 是 SQLite 自带口径。
+   * 旧版程序打开新版库时，只要任何一个说「你太新了」就必须拦住启动。
+   * ============================================================ */
+  {
+    check(
+      'D8：新库把 schemaVersion 同步写进了 PRAGMA user_version',
+      userVersionOf(SQL, path.join(freshDir, 'data.db')) === migrations.SCHEMA_VERSION,
+      userVersionOf(SQL, path.join(freshDir, 'data.db'))
+    );
+    check(
+      'D8：迁移后的老库 user_version 也跟到最新',
+      userVersionOf(SQL, path.join(tmp, 'data.db')) === migrations.SCHEMA_VERSION,
+      userVersionOf(SQL, path.join(tmp, 'data.db'))
+    );
+
+    // 同版本重开不该被自己的降级保护误伤（误伤 = 启动直接被拦，比漏洞更显眼）
+    let sameErr = null;
+    try {
+      await store2.init(freshDir);
+    } catch (e) {
+      sameErr = e;
+    }
+    check('D8：同版本重复 init 不会被降级保护误伤', !sameErr, sameErr && sameErr.code);
+
+    // 反过来：库里的版本比程序新 → 必须拦住（写盘不动的断言在 test-data-safety 第 13 节）
+    const future = path.join(tmp, 'future');
+    fs.mkdirSync(future, { recursive: true });
+    const futureDb = new SQL.Database();
+    futureDb.run(SCHEMA);
+    futureDb.run('ALTER TABLE records ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0');
+    futureDb.run('INSERT INTO meta (k, v) VALUES (?, ?)', ['schemaVersion', JSON.stringify(migrations.SCHEMA_VERSION + 3)]);
+    fs.writeFileSync(path.join(future, 'data.db'), Buffer.from(futureDb.export()));
+    futureDb.close();
+    let futureErr = null;
+    try {
+      await store2.init(future);
+    } catch (e) {
+      futureErr = e;
+    }
+    check('D8：库里版本比程序新 → DB_VERSION_TOO_NEW', !!futureErr && futureErr.code === 'DB_VERSION_TOO_NEW', futureErr && futureErr.code);
   }
 
   store.close();

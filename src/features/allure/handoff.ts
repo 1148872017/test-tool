@@ -1,23 +1,25 @@
 /**
  * 「测试执行」→「报告分析」的一次性目录交接。
  *
- * 为什么用模块级变量而不是把参数塞进 App.tsx 的 route：
- *   和 v0.45 的 features/jmx/handoff.ts 是同一个理由 —— 两个页面都是
- *   「按 route.type 条件渲染」的兄弟页面，跳转只需要换 route。
- *   为了一次跳转把 dir 挂到路由上，等于以后每个互跳都要在 route 里加字段
- *   （openId / openCase / logFor 已经三个了）。
- *   这里用一个进程内交接槽：跳转前 set、目标页挂载时 take 并清空，
- *   不污染路由、刷新即失效（本来也只需要生效一次）。
+ * 机制说明见 features/handoff/createSlot.ts（评审报告 §4.6 S1：一次性交接原来有
+ * 2 套机制 × 4 份实现，现在统一走 createSlot，本文件只剩「钩子怎么写」这层业务）。
  *
  * 方向说明：
  *   测试执行 --(点「关联报告」图标)--> 报告分析：把 reportDir 带过去自动解析
  *   报告分析 --(归档成功)--> 测试执行：不需要交接槽，直接切 route 就行，
  *   但用户可能马上又想回报告页，所以两边的导航都用同一种 route 切换。
  *
+ * 为什么这里**不加 TTL**（和 jmx 的 30s 不一样）：
+ *   槽里只有「要打开的目录」一个值，报告分析页拿到它也只是把目录填进输入框并解析一次，
+ *   不会覆盖用户在其它表单里的输入 —— 晚到一会儿最多是多解析一个目录，
+ *   却不会悄悄改掉用户手上的东西。用户想让目录「别自动填了」，那是关掉页面的问题，
+ *   不是过期时间能解决的，所以不引入额外规则。
+ *
  * 注意：只在渲染进程内存里，不过 IPC、不落盘，页面关闭即丢。
  */
 
 import { useEffect } from 'react';
+import { createSlot } from '../handoff/createSlot';
 
 export type AllureHandoff = {
   /** 要打开并自动解析的 allure-results 目录 */
@@ -26,19 +28,23 @@ export type AllureHandoff = {
   from?: string;
 };
 
-/** 待交接的目录；null = 没有（用户是正常点菜单进来的） */
-let pending: AllureHandoff | null = null;
+/** 待交接的目录槽位（无 TTL；排空即清） */
+const slot = createSlot<AllureHandoff>();
 
-/** 跳转前写入 */
+/** 跳转前写入（value 为空 / 没有 dir 一律当成「取消交接」） */
 export function setAllureHandoff(value: AllureHandoff | null): void {
-  pending = value && value.dir ? value : null;
+  if (value && value.dir) slot.set(value);
+  else slot.clear();
 }
 
 /** 目标页挂载时取出并清空 —— 只能消费一次，避免来回切页面时反复覆盖用户选的目录 */
 export function takeAllureHandoff(): AllureHandoff | null {
-  const value = pending;
-  pending = null;
-  return value;
+  return slot.take();
+}
+
+/** 主动清空（跳转被取消 / 用户手动换了目录时用；四个实现统一都有 clear） */
+export function clearAllureHandoff(): void {
+  slot.clear();
 }
 
 /**

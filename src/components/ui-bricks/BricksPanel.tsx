@@ -106,6 +106,19 @@ type Props = {
   pomReady?: boolean;
   /** 点「去生成页面对象类」：调用方切到 POM 视图并顺手生成 */
   onGoGeneratePom?: () => void;
+  /**
+   * M5：包名（**受控**）。
+   *
+   * 传了 = 以这个值为准：面板不再维护自己的包名 state、也不再渲染自己的输入框，
+   *        由调用方（CodegenPage 的工具条）统一填 —— 否则同一个页面上会有两个包名框，
+   *        用户在整份骨架那边填了 com.acme，切到积木还得再填一遍，漏填就回到
+   *        「积木 import com.acme.pages.LoginPage、页面对象 package com.test.pages」。
+   * 不传 = 保持老行为（内部 state + 自己的输入框），别的调用方一个字都不用改。
+   *
+   * 传的是**基包**（com.acme 这种）：子包 .pages 由 uiStepGen 的 pomPackageOf 叠，
+   * 和页面对象文件里 `package …` 用的是同一个函数。
+   */
+  packageName?: string;
   /** 切走再切回来时恢复上次的步骤 / POM 配置（切换视图会卸载本面板） */
   initialState?: any;
   /** 每次步骤或 POM 配置变化都回报给调用方（配合 initialState 做跨视图保留） */
@@ -132,7 +145,7 @@ const PANE_HEAD: React.CSSProperties = {
   alignItems: 'center',
   justifyContent: 'space-between',
   padding: '6px 10px',
-  background: '#f7f8fc',
+  background: 'var(--bg-subtle)',
   borderBottom: '1px solid var(--line-soft)',
   fontSize: 12.5,
   fontWeight: 600,
@@ -158,6 +171,7 @@ export default function BricksPanel(props: Props) {
     onNotify,
     pomReady,
     onGoGeneratePom,
+    packageName: packageNameProp,
     initialState,
     onStateChange
   } = props;
@@ -189,8 +203,15 @@ export default function BricksPanel(props: Props) {
   /**
    * v0.65：可选包名。空 = 不写 package 行（用户自己粘进项目时补）。
    * 填了就会写在完整文件的第一行，粘进 IDE 直接能放对应目录。
+   *
+   * M5 追加：调用方传了 `packageName` prop 就进**受控模式** —— 这个内部 state 不参与
+   * 计算（以 prop 为准），下面那个输入框也不再渲染，避免同屏两个框互相打架。
    */
-  const [packageName, setPackageName] = useState('');
+  const [packageNameState, setPackageNameState] = useState('');
+  /** 传了 prop（哪怕是空串）= 受控：值来自调用方 */
+  const pkgControlled = packageNameProp !== undefined;
+  /** 真正参与生成的包名：受控取 prop，否则取内部 state（老行为逐字不变） */
+  const packageName = pkgControlled ? String(packageNameProp || '') : packageNameState;
   /**
    * v0.63：「选择已有类」点「选文件」后的结果提示。
    * ok = 从文件里读到了 class 声明；warn = 只用文件名推的（可能不准）；error = 读不了。
@@ -604,7 +625,7 @@ export default function BricksPanel(props: Props) {
               <span
                 style={{
                   fontSize: 11.5,
-                  color: pickHint.tone === 'ok' ? '#389e0d' : pickHint.tone === 'warn' ? '#d46b08' : '#cf1322'
+                  color: pickHint.tone === 'ok' ? 'var(--success-text)' : pickHint.tone === 'warn' ? 'var(--warning)' : 'var(--danger)'
                 }}
               >
                 {pickHint.text}
@@ -631,19 +652,29 @@ export default function BricksPanel(props: Props) {
           空着 = 生成的文件不写 package 行（用户自己粘进项目时补）；
           填了 = 写在文件第一行，复制/保存出去就是能直接放到对应目录的完整文件。
           Java 用点分包名，Python 不用（所以 Python 下不显示）。
+
+          M5：受控模式下**不出输入框**，只留一行「在上方统一填」的说明 ——
+          调用方（CodegenPage）那侧有一个同名的框，两个框同时出现用户就没法知道哪个生效。
+          非受控（别的调用方、老用法）仍然是这个框，行为一点没变。
         */}
         {lang === 'java' ? (
-          <>
-            <span className="muted">包名</span>
-            <Input
-              size="small"
-              style={{ width: 150 }}
-              value={packageName}
-              onChange={(e) => setPackageName(e.target.value)}
-              placeholder="可选，如 com.test.test"
-              allowClear
-            />
-          </>
+          pkgControlled ? (
+            <span className="muted" title="包名在上方的工具条里统一填写，这里只跟着它走">
+              包名在上方统一填{packageName ? '：' + packageName : '（留空 = 用默认包）'}
+            </span>
+          ) : (
+            <>
+              <span className="muted">包名</span>
+              <Input
+                size="small"
+                style={{ width: 150 }}
+                value={packageNameState}
+                onChange={(e) => setPackageNameState(e.target.value)}
+                placeholder="可选，如 com.test.test"
+                allowClear
+              />
+            </>
+          )
         ) : null}
 
         {/* 「流程模板」：保存 / 载入。放在工具条最右边，拼完随手存 */}
@@ -682,7 +713,7 @@ export default function BricksPanel(props: Props) {
             flexWrap: 'wrap',
             padding: '6px 10px',
             borderRadius: 8,
-            background: pomReady ? '#f6ffed' : '#fffbe6',
+            background: pomReady ? '#f6ffed' : 'var(--warning-soft)',
             border: '1px solid ' + (pomReady ? '#b7eb8f' : '#ffe58f')
           }}
         >
@@ -897,7 +928,7 @@ export default function BricksPanel(props: Props) {
               }}
             >
               {gen.warnings.map((w, i) => (
-                <div key={i} style={{ fontSize: 12, color: '#d46b08', lineHeight: 1.6 }}>
+                <div key={i} style={{ fontSize: 12, color: 'var(--warning)', lineHeight: 1.6 }}>
                   {'⚠ ' + w}
                 </div>
               ))}
@@ -920,12 +951,12 @@ export default function BricksPanel(props: Props) {
                 padding: '10px 12px',
                 fontSize: 12.5,
                 lineHeight: 1.7,
-                background: '#fff',
+                background: 'var(--surface)',
                 whiteSpace: 'pre'
               }}
             />
           ) : shown ? (
-            <div style={{ flex: 1, minHeight: 120, overflow: 'auto', background: '#fff' }}>
+            <div style={{ flex: 1, minHeight: 120, overflow: 'auto', background: 'var(--surface)' }}>
               <CodeBlockLazy
                 code={shown}
                 lang={lang === 'python' ? 'python' : 'java'}

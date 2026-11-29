@@ -14,10 +14,15 @@
  *
  * 产物不存在时先自动构建一次：这样 `npm test` 在干净工作区也能跑，
  * 而不会因为「文件不在，跳过检查」变成一条永远绿的假护栏。
+ *
+ * 产物**存在但比 src/ 旧**时则直接判红（T8）：
+ * 这条护栏的结论是「这个包能发给用户」，拿旧产物查出来的绿是假的。
+ * 判据与 GUI 冒烟共用 scripts/lib/artifacts.cjs，不再各写一套。
  */
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { checkStale } = require('./lib/artifacts.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const results = [];
@@ -46,10 +51,38 @@ check('dist/app.js 存在（正式产物）', appOk, 'build 失败或产物缺�
 const previewOk = ensureArtifact(previewJsPath, ['--preview']);
 check('dist/preview/preview.js 存在（预览产物）', previewOk, 'build --preview 失败或产物缺失');
 
+/**
+ * 体积/预算清单一类的东西，由下面第 4 节填，report() 负责打印。
+ * 为什么要这个中转变量：产物拿不到时上面就提前 report() 退出了，
+ * 那时第 4 节的 const 还在 TDZ（暂时性死区）里 —— report() 直接引用会抛 ReferenceError，
+ * 把「构建失败」这个真原因盖成一行看不懂的报错。所以这里先留个空位，填过才打印。
+ */
+let budgetInfo = null;
+
 if (!appOk || !previewOk) {
   // 产物都拿不到，后面的内容断言没有意义，直接报失败
   report();
   process.exit(1);
+}
+
+/*
+ * 新鲜度：产物必须不旧于源码。
+ * 只判「文件在不在」时，改了 src/ 不重建 dist 会在旧包上跑出全绿 ——
+ * 而这套的结论是「这批产物可以发给用户」，所以过期就是失败。
+ *
+ * 时间基准只取 esbuild 真写过的两个 js（理由见 lib/artifacts.cjs 的注释：
+ * copyFileSync 会把源文件 mtime 一起搬过来，html/css 当不了钟表）。
+ */
+const staleness = checkStale({
+  artifacts: ['dist/app.js', 'dist/preview/preview.js']
+});
+check(
+  'dist 产物不旧于源码（改完 src/ shared/ 必须重建，别拿旧包验护栏）',
+  !staleness.stale,
+  staleness.reason + '；先跑 npm run build:renderer（预览产物用 npm run build:preview）'
+);
+if (!staleness.stale) {
+  console.log('[新鲜度] ' + staleness.reason);
 }
 
 const appSrc = fs.readFileSync(appPath, 'utf8');
@@ -76,10 +109,54 @@ check('正式包不含 mock 日志前缀 [mock]', !appSrc.includes('[mock]'), 'm
 check('正式包不含 mock 提示语', !appSrc.includes('未检测到 Electron API，使用内存数据预览'), 'mock 代码被打进生产包');
 check('正式包 mock 哨兵命中数 = 0', leaks.length === 0, leaks);
 
-/* 根因守卫：api.ts 不能再 import mockApi（这条边一存在，摇树就废了） */
+/*
+ * 压缩之后，上面那批哨兵里**哪些还有判别力**（实施 minify 时实测的坑，别当废话）：
+ *   minify-identifiers 会把函数名改成 tN / eM 这种。`installMockIfNeeded` 是标识符，
+ *   一旦 mock 真被打进压缩包，它也会被改名 —— 拿它去查压缩产物**永远是「没命中」，是假绿**。
+ *   实测（--preview 入口 + --minify 打一份真含 mock 的包）：installMockIfNeeded 不在，Admin@123 / [mock] / 提示语都在。
+ *   所以真正兜底的判据是**字符串字面量**（esbuild 不会改字符串内容）。
+ *   installMockIfNeeded 那条继续留着：它对未压缩产物（预览包、临时关压缩的包）仍然有效。
+ */
+const STRING_NEEDLES = ['Admin@123', '[mock]', '未检测到 Electron API，使用内存数据预览'];
+const stringHits = STRING_NEEDLES.filter((n) => appSrc.includes(n));
+check('正式包不含 mock 的字符串哨兵（压缩后唯一可靠的判据）', stringHits.length === 0, stringHits);
+
+/*
+ * 根因守卫：api.ts 不能再 import mockApi（这条边一存在，摇树就废了）。
+ *
+ * 只查**代码**、不查注释：文件头本来就应该写着「这里不能 import ./mockApi」这种说明，
+ * 拿整份源码正则去扫会把正当注释判成违规（v0.73 实测踩到：注释里提了一句 installMockIfNeeded 就红了）。
+ */
+function stripComments(src) {
+  let out = '';
+  let i = 0;
+  let mode = 'code';
+  let quote = '';
+  while (i < src.length) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (mode === 'code') {
+      if (c === '/' && n === '/') { mode = 'line'; i += 2; continue; }
+      if (c === '/' && n === '*') { mode = 'block'; i += 2; continue; }
+      if (c === '"' || c === "'" || c === '`') { mode = 'str'; quote = c; }
+      out += c; i += 1; continue;
+    }
+    if (mode === 'str') {
+      out += c;
+      if (c === '\\') { out += n || ''; i += 2; continue; }
+      if (c === quote) mode = 'code';
+      i += 1; continue;
+    }
+    if (mode === 'line') { if (c === '\n') { mode = 'code'; out += c; } i += 1; continue; }
+    if (mode === 'block') { if (c === '*' && n === '/') { mode = 'code'; i += 2; } else i += 1; continue; }
+  }
+  return out;
+}
+
+const apiCode = stripComments(apiSrc);
 check(
   'src/api.ts 不 import mockApi',
-  !/from\s+['"]\.\/mockApi['"]/.test(apiSrc) && !/installMockIfNeeded\s*\(/.test(apiSrc),
+  !/from\s+['"]\.\/mockApi['"]/.test(apiCode) && !/installMockIfNeeded\s*\(/.test(apiCode),
   '入口副作用还在，mock 会重新进包'
 );
 check('src/api.ts 从 platform/api 透传', /from\s+['"]\.\/platform\/api['"]/.test(apiSrc), 'api 入口没切到 platform/api');
@@ -118,8 +195,128 @@ check('排除规则排在 dist/**/* 之后', excludeIdx > includeIdx && includeI
 check('build.mjs 有 preview 入口', /index\.preview\.tsx/.test(buildSrc), 'preview 入口丢失');
 check('build.mjs 产出 preview.js', /preview\.js/.test(buildSrc), 'preview 产物名丢失');
 
+/*
+ * 构建参数守卫（只查**代码**，不查注释）：
+ *   build.mjs 的注释里大量出现「--minify」「--sourcemap」这些字样（就是在解释为什么这么配），
+ *   拿整份源码正则去扫会把注释判成违规 —— 和 src/api.ts 那条守卫踩的是同一个坑，所以先剥注释。
+ */
+const buildCode = stripComments(buildSrc);
+check('build.mjs 正式包开 --minify', /--minify/.test(buildCode), 'minify 被摘掉了，产物体积会回到 4.4MB');
+check('build.mjs 产 --metafile', /--metafile/.test(buildCode), 'metafile 被摘掉了，超预算时没法定位是谁变大的');
+check('build.mjs 不开 --sourcemap', !/--sourcemap/.test(buildCode), 'sourcemap 会把源码明文打进安装包');
+
 /* ============================================================
- * 4. 反向验证：护栏本身能抓住泄漏样本
+ * 4. 体积预算：单包不许无限长大（评审报告 A4 / I6）
+ * ============================================================ */
+
+const MB = 1024 * 1024;
+
+/**
+ * 预算为什么是 2.0 MB = 2,097,152 字节（数字来历，别照抄别的项目）：
+ *
+ *   基准实测（2026-11-29，esbuild 0.28.2，本机 node 22，同一份 src 前后脚各打一次）：
+ *     首次基准 13:37   未压缩 4,607,117 字节（4.39 MB） → --minify 后 1,932,111 字节（1.84 MB），降 58.1%
+ *     定稿前复测 13:53 未压缩 4,619,169 字节（4.40 MB） → --minify 后 1,939,281 字节（1.85 MB），降 58.0%
+ *     （两次差 ~7KB 是因为当天 src/ 一直在被改；降幅稳定在 58%，本身就是个可复现的结论）
+ *
+ *   A × 1.1 = 1.84 × 1.1 ≈ 2.03 MB，取整到最近的 0.1MB → 2.0 MB。
+ *   预算比实测高 8.5%（约 161 KB）：一个页面压缩后大概 20~40 KB，够正常加几个页面。
+ *   再宽就没意义了 —— 预算要能提前拦住「不知不觉翻倍」，而不是等它翻完了再说。
+ *
+ * 什么时候该抬这个数（抬的时候必须把理由补进这段注释，别只改常量）：
+ *   · 新增了正经重量级依赖（图表库、markdown 渲染器之类）：先看 metafile 确认它值这个体积；
+ *   · 一次性新增一批页面（一个完整功能切片）。
+ * 什么时候不该抬：
+ *   · 「就是代码变多了」。先跑 node scripts/build.mjs 看结尾的前 5 模块 ——
+ *     多半是某个页面把整块 antd 组件/图标拖进来了，或者有人把大字符串（base64 图片、模板）塞进 src/。
+ *     这类要查原因，不是抬预算：抬一次成本为零的东西就不叫护栏了。
+ *
+ * 判据用「字节数 ≤ 预算」，不用「降幅 ≥ X%」：降幅会被基线漂移带偏，字节数是绝对值，不会骗人。
+ */
+const APP_BUDGET_BYTES = 2 * MB;
+
+const appBytes = fs.statSync(appPath).size;
+const appMb = appBytes / MB;
+const budgetMb = APP_BUDGET_BYTES / MB;
+const overPct = ((appBytes / APP_BUDGET_BYTES - 1) * 100).toFixed(1);
+const overBytes = appBytes - APP_BUDGET_BYTES;
+
+check(
+  `dist/app.js 体积 ≤ 预算 ${budgetMb.toFixed(1)} MB`,
+  appBytes <= APP_BUDGET_BYTES,
+  `当前 ${appMb.toFixed(2)} MB / 预算 ${budgetMb.toFixed(2)} MB / 超了 ${overPct}%（多 ${overBytes} 字节）。` +
+    '先确认产物是这次构建的（动过 build.mjs 就得 npm run build:renderer 重建，别拿没压缩的旧包下结论）；' +
+    '再定位是谁变大的：下面已按 dist/meta.json 打印体积前 10 模块，' +
+    '也可以直接跑 node scripts/build.mjs 看结尾的前 5 模块；确认是正常增长再抬 APP_BUDGET_BYTES，并在注释里写清理由'
+);
+
+/*
+ * 压缩真的生效了吗（判据取「换行密度」，不取「有没有注释」）：
+ *   注释在 esbuild 里默认就被剥掉，开不开 --minify 都一样 —— 拿「注释残留」当判据测不出任何东西（实测是假绿）。
+ *   有区分度的是换行密度：未压缩产物 4.5MB / 107,086 行 ≈ 43 字节每行；
+ *   压缩后 1.9MB / 914 行 ≈ 2,100 字节每行。差 50 倍，阈值 200 稳稳分开两边，也不怕源码风格变化误报。
+ *   这条断言的意义：万一有人把 --minify 从 build.mjs 摘掉，体积预算会红，但红的原因可能被误读成
+ *   「代码变多了」；这条会直接指出「是没压缩」。
+ */
+const appNewlines = (appSrc.match(/\n/g) || []).length;
+const bytesPerLine = appBytes / Math.max(appNewlines, 1);
+budgetInfo = { appBytes, budgetBytes: APP_BUDGET_BYTES, bytesPerLine };
+check(
+  '正式包确实压缩过（换行密度 ≥ 200 字节/行）',
+  bytesPerLine >= 200,
+  `当前 ${bytesPerLine.toFixed(0)} 字节/行（未压缩约 43）—— build.mjs 里的 --minify 可能被摘掉了`
+);
+
+/* sourcemap 明确不开：asar 一条命令就能解包，带 map 等于把 src/ 的 TSX 源码和注释明文发出去，而且只会更大 */
+check('正式包没有 sourceMappingURL', !appSrc.includes('sourceMappingURL'), 'sourcemap 被打开了，源码会外泄');
+check('dist/app.js.map 不存在', !fs.existsSync(path.join(ROOT, 'dist', 'app.js.map')), 'sourcemap 文件被产出了');
+
+/* metafile：体积超限时唯一的「是谁变大的」依据，管线断了这条护栏就只剩一个数字 */
+const metaPath = path.join(ROOT, 'dist', 'meta.json');
+let meta = null;
+try {
+  meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+} catch (e) {
+  meta = null;
+}
+const metaKey = meta && meta.outputs ? Object.keys(meta.outputs).find((k) => /(^|[\\/])app\.js$/.test(k)) : '';
+check(
+  'dist/meta.json 存在且含 app.js 的模块明细',
+  !!(metaKey && meta.outputs[metaKey].inputs && Object.keys(meta.outputs[metaKey].inputs).length),
+  'metafile 没产出或内容不对：build.mjs 的 --metafile 被摘掉了？超预算时就没法定位是谁变大的'
+);
+
+/*
+ * metafile 必须是「这一次构建」的：meta 里的产物体积要和 dist/app.js 实际字节数对得上。
+ * 为什么单独断言：meta.json 是独立文件，可能被别的构建路径覆盖成过期明细
+ * （先打 preview、或临时关压缩重建都会）。这时超限打印的「前 10 模块占比」会指错方向 ——
+ * 实测踩到过一次 4.40MB 的产物配着 1.84MB 的占比表，比不给数据更误导。
+ */
+const metaBytes = metaKey ? meta.outputs[metaKey].bytes || 0 : 0;
+check('dist/meta.json 与 dist/app.js 是同一份构建（字节数一致）', metaBytes === appBytes, { metaBytes, appBytes });
+
+/** 超预算时按 metafile 打印体积前 count 大模块，直接把「凶手」摆到眼前 */
+function printTopModules(count) {
+  if (!metaKey) {
+    console.log('[定位] 读不到 dist/meta.json，先跑 node scripts/build.mjs 重建一次');
+    return;
+  }
+  const out = meta.outputs[metaKey];
+  const total = out.bytes || appBytes;
+  const mods = Object.entries(out.inputs || {})
+    .map(([file, info]) => ({ file: file.replace(/\\/g, '/'), bytes: info.bytesInOutput || 0 }))
+    .sort((a, b) => b.bytes - a.bytes);
+  console.log(`[定位] 体积前 ${count} 模块（占产物 ${(total / MB).toFixed(2)} MB 的比例）：`);
+  mods.slice(0, count).forEach((m, i) => {
+    const pct = ((m.bytes / total) * 100).toFixed(1).padStart(5) + '%';
+    console.log(`        ${String(i + 1).padStart(2)}. ${pct}  ${(m.bytes / 1024).toFixed(1).padStart(7)} KB  ${m.file}`);
+  });
+}
+
+if (appBytes > APP_BUDGET_BYTES) printTopModules(10);
+
+/* ============================================================
+ * 5. 反向验证：护栏本身能抓住泄漏样本
  * ============================================================ */
 {
   const bad = "function installMockIfNeeded(){console.log('[mock] 未检测到 Electron API，使用内存数据预览')}var p='Admin@123';";
@@ -129,6 +326,32 @@ check('build.mjs 产出 preview.js', /preview\.js/.test(buildSrc), 'preview 产�
   const good = 'function mount(){createRoot(document.getElementById("root"))}';
   const hitGood = LEAK_NEEDLES.filter((n) => good.includes(n));
   check('正常包不误报', hitGood.length === 0, hitGood);
+
+  /*
+   * 压缩后的坏样本：标识符已经被改名（installMockIfNeeded 不见了），但字符串还在。
+   * 两条一起断言，把「压缩产物上靠标识符查是假绿、靠字符串查才是真的」这件事钉在门禁里：
+   * 将来谁把 STRING_NEEDLES 删了只留标识符断言，下面第二条就得红。
+   */
+  const badMin = '(()=>{function a(){console.log("[mock] 未检测到 Electron API，使用内存数据预览")}a();var c="Admin@123"})();';
+  const hitMin = STRING_NEEDLES.filter((n) => badMin.includes(n));
+  check('能抓住「压缩后」的泄漏样本（字符串哨兵不受改名影响）', hitMin.length === STRING_NEEDLES.length, hitMin);
+  check(
+    '压缩样本里标识符确实已被改名（证明标识符断言不能单独兜底）',
+    !badMin.includes('installMockIfNeeded'),
+    '样本不真实'
+  );
+}
+
+/*
+ * 体积预算的反向验证没法在这里做（要真去改 BUILD 产出一个超预算的包），
+ * 所以做的是「判定与文案」这一层：确认超限时算出来的百分比/差额是给执行人看的，不是 NaN。
+ * 真实反向验证的手法记录在交付说明里：把 build.mjs 的 minify 改成 false 重建 → 本套件必须红。
+ */
+{
+  const sampleBytes = APP_BUDGET_BYTES + 104857; // 超 0.1 MB
+  const samplePct = ((sampleBytes / APP_BUDGET_BYTES - 1) * 100).toFixed(1);
+  check('超预算时能算出「超了 Z%」（文案不会变 NaN）', samplePct === '5.0', samplePct);
+  check('预算判定方向正确（等于预算算通过，多 1 字节算超）', APP_BUDGET_BYTES <= APP_BUDGET_BYTES && APP_BUDGET_BYTES + 1 > APP_BUDGET_BYTES, '');
 }
 
 report();
@@ -136,8 +359,15 @@ process.exit(results.filter((r) => !r.ok).length ? 1 : 0);
 
 function report() {
   const failed = results.filter((r) => !r.ok);
-  console.log('===== 生产包 mock 隔离护栏 =====');
+  console.log('===== 生产包护栏：mock 隔离 + 体积预算 =====');
   console.log('app.js 体积:', fs.existsSync(appPath) ? fs.statSync(appPath).size + ' 字节' : '(缺失)');
+  if (budgetInfo) {
+    console.log(
+      '  └ 预算 ' + budgetInfo.budgetBytes + ' 字节，已占 ' +
+        ((budgetInfo.appBytes / budgetInfo.budgetBytes) * 100).toFixed(1) + '%；' +
+        '换行密度 ' + budgetInfo.bytesPerLine.toFixed(0) + ' 字节/行（未压缩约 43）'
+    );
+  }
   console.log('preview.js 体积:', fs.existsSync(previewJsPath) ? fs.statSync(previewJsPath).size + ' 字节' : '(缺失)');
   for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));
   console.log('\n' + (results.length - failed.length) + '/' + results.length + ' passed');

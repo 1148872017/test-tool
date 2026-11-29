@@ -5,6 +5,50 @@ const path = require('path');
 const results = [];
 const check = (name, cond, extra) => results.push({ name, ok: !!cond, extra: cond ? '' : JSON.stringify(extra) });
 
+/**
+ * 删掉测试自己造的临时目录：**重试几次，最后失败也不判失败，只告警**（2026-11-29）。
+ *
+ * 为什么要重试：
+ *   M6 把 JMeter 启动改成异步 spawn 之后，子进程是 detached 的，而且 cwd 指的就是
+ *   这个临时目录（electron/shared-helpers.js 里 `cwd: path.dirname(bat)`）。
+ *   launchJmeterAsync 拿到 'spawn' 事件就回 ok:true —— 那一刻子进程只是「建起来了」，
+ *   里面那个 cmd.exe 可能正开着目录里的 jmeter.bat（杀软也可能还在扫），
+ *   于是紧跟着的 rmSync 偶发 EBUSY / EPERM。
+ *   这类失败是**瞬时的**：句柄一松手就能删。测试侧拿不到子进程句柄，
+ *   能做的正确动作就是「等一会儿再试」——所以这里退避重试。
+ *   （实测：Node 22 的 rmSync 走 POSIX 删除语义，光是被别的进程当成 cwd 已经不阻塞；
+ *    卡住的是「目录里的文件还被开着」。两种成因都靠重试吸收。）
+ *
+ * 为什么「清理失败不算测试失败」不等于把失败藏起来：
+ *   · 这个目录是**测试的垫脚石**（里面只有一个假的 jmeter.bat），不是被测对象。
+ *     被测行为（启动失败必须判失败、跨块多字节字符不出替换符 …）已经在 check() 里断言完；
+ *   · 清理失败只说明「有个句柄还没松手」，它不会让任何一条被测结论变错。
+ *     把它算成测试失败，等于用「临时目录没删掉」去否定「行为正确」—— 那是假红，
+ *     而且红在一个这次根本没在测的东西上；
+ *   · 但也不能装作没发生：最后仍删不掉就打一行 WARN、把错误码和路径写进输出，
+ *     谁去翻磁盘都能看见（告警 ≠ 静默）；
+ *   · 真正的产品行为失败仍然走 check()，那条路一个字节都没放宽。
+ */
+async function removeTempDirWithRetry(dir, label) {
+  // 第一次不等待（多数情况一把就删掉），之后退避等待句柄释放；总等待约 2.3s 封顶
+  const waits = [0, 60, 120, 240, 400, 700, 1000];
+  let lastErr = null;
+  for (let i = 0; i < waits.length; i++) {
+    if (waits[i]) await new Promise((r) => setTimeout(r, waits[i]));
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      if (i > 0) console.log('  INFO  临时目录第 ' + (i + 1) + ' 次尝试后清理成功（' + label + '）');
+      return true;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  const code = lastErr && lastErr.code ? lastErr.code : String(lastErr);
+  console.log('  WARN  临时目录没删掉（' + label + '）：' + code + ' → ' + dir);
+  console.log('        这不是被测行为失败：只是还有句柄没松手（子进程/杀软），重试几次都没等到，手工删掉即可。');
+  return false;
+}
+
 /* ---------- 1. 运行器配置 ---------- */
 const { RUNNERS, listRunners } = require('../shared/runners.js');
 
@@ -134,6 +178,7 @@ check('列出测试类', classes.includes('LoginTest'), classes);
 check('空目录返回 ok:false', projects.scanProjects('').ok === false);
 check('不存在目录返回 ok:false', projects.scanProjects('D:/nonexistent-xyz').ok === false);
 
+// 这个目录只有 fs 造出来的假项目（没有子进程碰过它），不需要重试逻辑，直接删
 fs.rmSync(tmp, { recursive: true, force: true });
 
 /* ---------- 4. 环境探测 ---------- */
@@ -171,7 +216,16 @@ check('Maven 模式不显示编辑器', /!isMaven \?/.test(pageSrc), 'maven show
 const collections = require('../shared/collections.js');
 check('TOOLS 有代码调试', collections.TOOLS.some((t) => t.key === 'runner'), collections.TOOLS.map((t) => t.key));
 const appSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'App.tsx'), 'utf8');
-check('App 有 runner 路由', /route\.key === 'runner'/.test(appSrc), 'no route');
+/**
+ * 断言「接线」而不是「某一种写法」（2026-11-29）：
+ * App.tsx 的路由从 if 串改成了 map（`runner: () => <CodeRunnerPage />`），
+ * 老断言写死了 `route.key === 'runner'`，改结构就假红。两种形态都算接上了。
+ */
+check(
+  'App 有 runner 路由',
+  /route\.key === 'runner'/.test(appSrc) || /runner:\s*\(\s*\)\s*=>/.test(appSrc),
+  'no route'
+);
 const iconsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'icons.tsx'), 'utf8');
 check('BugOutlined 已注册', /BugOutlined/.test(iconsSrc), 'no icon');
 
@@ -200,6 +254,42 @@ if (home17) {
   check('detectJavaHome(17) 路径存在', fs.existsSync(path.join(home17, 'bin', 'java.exe')), home17);
 }
 
+/* ---------- 9b. JDK 版本解析（M7：jdk1.8.0_371 曾被解析成 1）---------- */
+{
+  const cases = [
+    // [目录名 / 版本串, 期望 major, 期望 minor]
+    ['jdk1.8.0_371', 8, 0],   // JDK 8 的老命名：老正则取到的是 1，按版本选永远匹配不上
+    ['1.8.0_371', 8, 0],
+    ['jdk-1.8', 8, 0],
+    ['jdk8u371', 8, 0],
+    ['jdk-17', 17, 0],
+    ['jdk-17.0.12', 17, 0],
+    ['jdk-11.0.2', 11, 0],
+    ['17.0.1+12', 17, 0],
+    ['java-1.8.0-openjdk', 8, 0],
+    ['随便一个目录', 0, 0]
+  ];
+  const wrong = cases.filter(([name, major, minor]) => {
+    const v = runner.parseJdkVersion(name);
+    return !v || v.major !== major || v.minor !== minor;
+  });
+  check('parseJdkVersion 覆盖 jdk1.8.0_371 / jdk-17 / jdk-11.0.2 / 1.8.0_371 / 17.0.1+12', wrong.length === 0, wrong.map((c) => [c[0], runner.parseJdkVersion(c[0])]));
+
+  // 关键是「8 要能匹配上」：老实现把它解析成 1，按 8 找 JDK 永远找不到
+  check('parseJdkVersion(jdk1.8.0_371).major === 8（不是 1）', runner.parseJdkVersion('jdk1.8.0_371').major === 8, runner.parseJdkVersion('jdk1.8.0_371'));
+  // 输出可比较：{major, minor} 两个数，排序 / 匹配都只用它们
+  const a = runner.parseJdkVersion('jdk-1.8.0_202');
+  const b = runner.parseJdkVersion('jdk-1.8.0_371');
+  check('同 major 的两个版本可比较（major 相等、minor 是数字）', a.major === b.major && typeof a.minor === 'number' && typeof b.minor === 'number', [a, b]);
+
+  // listJdks 里每一项都要带 major/minor（界面仍用 version 数字显示）
+  const jdks = runner.listJdks();
+  check('listJdks 每项都带 major/minor', jdks.every((j) => typeof j.major === 'number' && typeof j.minor === 'number'), jdks);
+  check('listJdks 的 version 仍是数字（界面 `JDK ${j.version}` 要用）', jdks.every((j) => typeof j.version === 'number'), jdks.map((j) => typeof j.version));
+  check('listJdks 按 major 降序', jdks.length < 2 || jdks.every((j, i) => i === 0 || jdks[i - 1].major >= j.major), jdks.map((j) => [j.major, j.minor]));
+}
+
+// 同上：只有假 pom.xml / 假 jdk 目录，没有子进程的 cwd 落在里面，直接删
 fs.rmSync(tmp2, { recursive: true, force: true });
 
 /* ---------- 10. main.js 传 JAVA_HOME ---------- */
@@ -313,8 +403,106 @@ check('有 util:pickFile', /handle\('util:pickFile'/.test(mainSrc3), 'no pickFil
 const preloadSrc2 = fs.readFileSync(path.join(__dirname, '..', 'electron', 'preload.js'), 'utf8');
 check('preload 暴露 pickFile', /pickFile: \(payload\)/.test(preloadSrc2), 'not exposed');
 
-const failed = results.filter((r) => !r.ok);
-console.log('===== 代码调试测试 =====');
-for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));
-console.log('\n' + (results.length - failed.length) + '/' + results.length + ' passed');
-process.exit(failed.length ? 1 : 0);
+/* ---------- 21. 进程生命周期：取消所有 / 启动失败判定 / 跨块解码 ----------
+ * 这三件事都要真起子进程，所以收在 async IIFE 里；汇总也挪进来了
+ * （CommonJS 顶层没有 await）。
+ */
+(async () => {
+  /* ---- 21.1 M2：cancelAll 真的杀掉在跑的子进程树 ---- */
+  {
+    const ranIds = [];
+    const id = runner.run({
+      cmd: process.execPath,
+      args: ['-e', 'setTimeout(() => {}, 60000)'],
+      timeout: 60000,
+      onData() {},
+      onExit(r) {
+        ranIds.push(r);
+      }
+    });
+    check('run() 返回运行 id', typeof id === 'string' && id.length > 0, id);
+    check('run() 之后 runningCount() === 1', runner.runningCount() === 1, runner.runningCount());
+
+    const canceled = runner.cancelAll();
+    check('cancelAll() 返回 Promise（taskkill 是异步的，退出流程要能等它）', canceled && typeof canceled.then === 'function', typeof canceled);
+    const killed = await canceled;
+    check('cancelAll() 报出杀掉的数量', killed === 1, killed);
+    check('cancelAll() 之后 runningCount() === 0', runner.runningCount() === 0, runner.runningCount());
+    // 取消后不是「等它自己退出」：真被杀掉的话不会再有 onExit
+    await new Promise((r) => setTimeout(r, 400));
+    check('cancelAll() 之后任务不会再回退出回调（已被杀）', runner.runningCount() === 0, ranIds.length);
+  }
+
+  /* ---- 21.2 M6：启动失败要能被判成失败（spawn 的 error 是异步的）---- */
+  {
+    const os3 = require('os');
+    const tmp3 = fs.mkdtempSync(path.join(os3.tmpdir(), 'jmeter-launch-'));
+    const fakeBat = path.join(tmp3, 'jmeter.bat');
+    fs.writeFileSync(fakeBat, '@echo off\r\nexit /b 0\r\n', 'utf8');
+
+    const sharedHelpers = require('../electron/shared-helpers.js');
+    check('shared-helpers 导出 launchJmeterAsync（生产链路用异步版判失败）', typeof sharedHelpers.launchJmeterAsync === 'function', typeof sharedHelpers.launchJmeterAsync);
+    check('launchJmeter 仍是同步函数（老调用方 / 单测不受影响）', typeof sharedHelpers.launchJmeter === 'function' && !(sharedHelpers.launchJmeter({}, () => {}, 'D:/x.jmx & calc').then), typeof sharedHelpers.launchJmeter);
+
+    // ENOENT：把 comspec 指到一个不存在的文件 —— cmd.exe 起不来，spawn 必报 ENOENT。
+    // 这样既真的走到「异步 error 事件」，又不会真的拉起 JMeter GUI。
+    const savedComspec = process.env.comspec;
+    process.env.comspec = path.join(tmp3, 'no-such-cmd.exe');
+    let failedRes = null;
+    try {
+      failedRes = await sharedHelpers.launchJmeterAsync({ jmeterPath: fakeBat }, () => {}, '');
+    } finally {
+      if (savedComspec === undefined) delete process.env.comspec;
+      else process.env.comspec = savedComspec;
+    }
+    check('启动失败被判成失败（ok:false，不再谎报成功）', !!(failedRes && failedRes.ok === false), failedRes);
+    check('失败结果带可展示的中文原因 + 错误码', !!(failedRes && failedRes.code === 'ENOENT' && /找不到|启动失败/.test(String(failedRes.message))), failedRes);
+
+    // 正例：假的 jmeter.bat 经真的 cmd.exe 启动 → 走到 'spawn' 事件才算成功
+    // （脚本内容只是 exit /b 0，不会弹任何窗口）
+    const okRes = await sharedHelpers.launchJmeterAsync({ jmeterPath: fakeBat }, () => {}, '');
+    check('正常启动回 ok:true 且带命令行（排查用）', !!(okRes && okRes.ok === true && typeof okRes.command === 'string' && okRes.command.indexOf('jmeter.bat') >= 0), okRes);
+    check('正常启动回版本字段（读不到就是空串，不是 undefined）', !!(okRes && typeof okRes.version === 'string'), okRes && okRes.version);
+
+    // 清理要重试：这里刚 spawn 出来的子进程 cwd 就是这个目录（见 removeTempDirWithRetry 的注释）
+    await removeTempDirWithRetry(tmp3, 'M6 启动失败/成功两支的假 jmeter.bat');
+  }
+
+  /* ---- 21.3 P2：跨块多字节字符不能再变成 �� ---- */
+  {
+    /**
+     * 一个中文字符 = 3 字节 UTF-8。这里把「中」拆成两次 write（中间隔 150ms），
+     * 保证落在两个 data 块里：老实现 chunk.toString() 会解出两个替换符，
+     * StringDecoder 会把不完整的尾巴留到下一块拼起来。
+     */
+    const script = [
+      'process.stdout.write(Buffer.from([0xe4, 0xb8]));',
+      'setTimeout(() => process.stdout.write(Buffer.from([0xad])), 150);'
+    ].join('');
+    let out = '';
+    await new Promise((resolve) => {
+      runner.run({
+        cmd: process.execPath,
+        args: ['-e', script],
+        timeout: 20000,
+        onData({ text }) {
+          out += text;
+        },
+        onExit() {
+          resolve();
+        }
+      });
+    });
+    check('跨块的多字节字符解出「中」（不是两个替换符）', out.indexOf('中') >= 0, JSON.stringify(out));
+    check('输出里没有 U+FFFD 替换符', out.indexOf('\uFFFD') < 0, JSON.stringify(out));
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log('===== 代码调试测试 =====');
+  for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));
+  console.log('\n' + (results.length - failed.length) + '/' + results.length + ' passed');
+  process.exit(failed.length ? 1 : 0);
+})().catch((e) => {
+  console.error('TEST CRASH', e);
+  process.exit(2);
+});

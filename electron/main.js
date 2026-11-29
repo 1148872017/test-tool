@@ -137,6 +137,18 @@ function logStartup(msg) {
   }
 }
 
+/**
+ * 单实例锁（P2，2026-11-29 评审）。
+ *
+ * 老写法的问题：锁失败只调了一次 app.quit()，**模块继续往下跑** ——
+ * app.whenReady() 照样注册、store.init 照样开库、registerIpc 照样注册 100 多个通道、
+ * 窗口/tray/热键照样建。第二个实例于是在退出前先把数据目录、端口、热键全抢一遍，
+ * 极端情况下两个进程同时写同一个 sqlite（这次另一个代理在做的「数据目录 pid 锁」
+ * 才是那件事的正解；这里只管 Electron 自己的单实例锁）。
+ *
+ * 现在：锁失败 → 提示一句 → 立刻结束本模块，初始化链一步都不走。
+ * （CommonJS 里顶层 return 是合法的，等价于「这个模块到此为止」。）
+ */
 if (!app.requestSingleInstanceLock()) {
   // 锁失败时给明确提示：首次用户不知道有托盘，会以为启动失败
   try {
@@ -150,16 +162,18 @@ if (!app.requestSingleInstanceLock()) {
   } catch (e) {
     /* 弹框失败也要退出 */
   }
+  logStartup('single instance lock failed, quit without initializing');
   app.quit();
-} else {
-  app.on('second-instance', () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
-  });
+  return;
 }
+
+app.on('second-instance', () => {
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+});
 
 function loadSettings() {
   const saved = store.getMeta('settings', {}) || {};
@@ -462,7 +476,12 @@ function registerIpc() {
     rememberRoot: sharedHelpers.rememberRoot,
     detectJmeter: () => sharedHelpers.detectJmeter(settings, saveSettings),
     jmeterVersionOf: sharedHelpers.jmeterVersionOf,
-    launchJmeter: (jmxFile) => sharedHelpers.launchJmeter(settings, saveSettings, jmxFile),
+    /**
+     * M6：注入**异步版**启动（launchJmeterAsync）。
+     * 同步版的 spawn error 是异步事件、抓不到，启动失败会被报成成功；
+     * 异步版等到子进程真的建起来（'spawn' 事件）才回 ok，ENOENT/EACCES 一律判失败。
+     */
+    launchJmeter: (jmxFile) => sharedHelpers.launchJmeterAsync(settings, saveSettings, jmxFile),
     logStartup
   };
   for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.js')).sort()) {
@@ -612,23 +631,177 @@ app.on('window-all-closed', () => {
   app.quit();
 });
 
-app.on('before-quit', () => {
+/**
+ * 退出前把**本进程起的子进程树**统一杀掉（M2）。
+ *
+ * 为什么要收口成一个函数：以前散在各处、而且 runner.cancelAll() 全仓零调用点 ——
+ * 在跑的 Maven / Groovy / pytest 子进程树在主进程退出后继续活着，
+ * 占着 target/ 和端口，下次启动直接报「文件被占用」。
+ *
+ * 这里杀什么、不杀什么：
+ *   · runner 管的代码调试任务（mvn / java / python）→ 杀，`taskkill /T /F` 连树杀；
+ *   · JMeter GUI（shared-helpers.launchJmeter）→ **不杀**：detached 启动的独立窗口，
+ *     用户自己关。退出时连它一起杀等于把用户正在看的 JMeter 也关了；
+ *   · 浏览器嗅探 / Playwright 会话 → 归 ipc-sniff.js 域自己管（它有自己的 before-quit），
+ *     这里不重复处理，免得两处各杀一半。
+ *
+ * @returns {{pending: number, done: Promise<number>}} pending = 同步就能知道「有没有东西在跑」
+ */
+function shutdownChildProcesses() {
+  let runnerRef;
   try {
-    store.persist();
+    // 懒 require：单测里 main.js 被加载时不必把 runner 也拽起来
+    runnerRef = require('./runner');
   } catch (e) {
-    /* ignore */
+    logStartup('shutdown: require runner failed: ' + (e && e.message));
+    return { pending: 0, done: Promise.resolve(0) };
+  }
+  try {
+    // runningCount() 是同步的：没东西在跑就不拦退出（不给用户加无谓延迟）
+    const pending = typeof runnerRef.runningCount === 'function' ? runnerRef.runningCount() : 0;
+    const done = Promise.resolve(runnerRef.cancelAll()).then((n) => (typeof n === 'number' ? n : pending));
+    return { pending, done };
+  } catch (e) {
+    logStartup('shutdown: cancelAll failed: ' + (e && e.message));
+    return { pending: 0, done: Promise.resolve(0) };
+  }
+}
+
+/** 退出流程最多等这么久（taskkill 卡在杀软/网络盘上时也不能让程序退不掉） */
+const QUIT_KILL_TIMEOUT = 3000;
+
+/** before-quit 只允许「拦一次」：防止 preventDefault + 二次 quit 造成的退出循环 */
+let quitting = false;
+
+app.on('before-quit', (event) => {
+  /**
+   * 先做同步收尾：store.flushPersist() 是「用户最后那笔修改」，绝不能被下面的
+   * 异步等子进程拖住（哪怕 taskkill 卡住，数据也已经落盘了）。
+   *
+   * 用 flushPersist 而不是 persist()（v0.73，评审报告 D5/D2）：
+   *   1) 它会把还压在 400ms 防抖队列里的那笔改动**立刻**写掉 ——
+   *      退出前 400ms 内改的东西，persist() 根本不在队列里等它；
+   *   2) 它顺带取消指数退避重试定时器并回 {ok, state}，不会在磁盘满时
+   *      把异常抛进退出流程（那会让「退出」变成「卡住 + 弹错误」）。
+   * 返回值的 ok 仍然要记：写失败就是用户最后那次修改真丢了。
+   */
+  let finalPersist = null;
+  try {
+    finalPersist = typeof store.flushPersist === 'function' ? store.flushPersist() : (store.persist(), null);
+    if (finalPersist && finalPersist.ok === false) {
+      console.error('[main] final persist failed', finalPersist.state && finalPersist.state.lastError);
+      try {
+        fs.appendFileSync(
+          path.join(DATA_DIR, 'debug.log'),
+          `[${new Date().toISOString()}] PERSIST_FAILED ${(finalPersist.state && finalPersist.state.lastError) || 'unknown'}\n`
+        );
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+  } catch (e) {
+    /**
+     * 退出前这一笔写失败 = 用户最后那次修改真丢了，不能静默。
+     * 控制台留一份，debug.log 再留一份（用户反馈丢数据时靠它定位）。
+     */
+    console.error('[main] final persist failed', e);
+    try {
+      fs.appendFileSync(path.join(DATA_DIR, 'debug.log'), `[${new Date().toISOString()}] PERSIST_FAILED ${(e && e.stack) || e}\n`);
+    } catch (e2) {
+      /* ignore */
+    }
   }
   if (tray) {
     tray.destroy();
     tray = null;
   }
   globalShortcut.unregisterAll();
+
+  /**
+   * 再收子进程（M2）。taskkill 是异步的：有东西在跑就必须
+   * preventDefault → 杀完 → app.exit()，否则 taskkill 还没落地主进程就没了（等于没杀）。
+   * 没东西在跑时**不拦**，走正常退出流程。
+   */
+  if (quitting) return;
+  quitting = true;
+
+  const shutdown = shutdownChildProcesses();
+  if (!shutdown.pending) return;
+
+  event.preventDefault();
+  const timeout = new Promise((resolve) => {
+    const t = setTimeout(() => resolve(shutdown.pending), QUIT_KILL_TIMEOUT);
+    if (t && typeof t.unref === 'function') t.unref();
+  });
+  Promise.race([shutdown.done, timeout])
+    .catch(() => 0)
+    .then((n) => {
+      if (n) logStartup('before-quit: killed ' + n + ' child process tree(s)');
+    })
+    .catch(() => {})
+    .then(() => {
+      // app.exit 跳过后续 will-quit，避免再次进 before-quit 转圈
+      try {
+        app.exit(0);
+      } catch (e) {
+        app.quit();
+      }
+    });
 });
 
 app.on('activate', () => {
   if (!win) createWindow();
 });
 
+/**
+ * 兜底异常（P2，2026-11-29 评审）。
+ *
+ * 老写法只 console.error —— 打包后的应用没有控制台，等于**静默吞掉**：
+ * 用户看到的是「某个功能点了没反应」，我们手里一条线索都没有。
+ *
+ * 现在三件事，都是「不能默默继续跑」的最低要求：
+ *   1. 写 debug.log（带完整堆栈，反馈问题时能直接要这个文件）；
+ *   2. 立刻 persist 一次 —— 异常可能已经把内存状态弄脏了，但「脏着落盘」
+ *      也比「整段未落盘的修改全丢」好，而且这份快照是排查的第一手现场；
+ *   3. 弹一次对话框，明确告诉用户「程序遇到内部错误，请重启」，不要假装没事。
+ * 只弹一次：一个异常链会连着抛好几次，弹一堆框反而挡住用户。
+ */
+let crashNotified = false;
+
 process.on('uncaughtException', (err) => {
+  const stack = (err && err.stack) || String(err);
+  const line = `[${new Date().toISOString()}] UNCAUGHT ${stack}\n`;
   console.error('[main] uncaught', err);
+  try {
+    fs.appendFileSync(path.join(DATA_DIR, 'debug.log'), line);
+  } catch (e) {
+    /* 写不了日志也不能在这里再抛一次 */
+  }
+  logStartup('UNCAUGHT ' + String((err && err.message) || err));
+  try {
+    store.persist();
+  } catch (e) {
+    try {
+      fs.appendFileSync(path.join(DATA_DIR, 'debug.log'), `[${new Date().toISOString()}] PERSIST_FAILED ${(e && e.stack) || e}\n`);
+    } catch (e2) {
+      /* ignore */
+    }
+  }
+  if (!crashNotified) {
+    crashNotified = true;
+    try {
+      if (dialog && typeof dialog.showErrorBox === 'function') {
+        dialog.showErrorBox(
+          '程序遇到内部错误',
+          '测试工作台刚刚遇到一个内部错误，请重启程序后再继续。\n\n' +
+            '你刚才的输入已经尽量保存了；如果重启后数据不对，把下面的日志文件发给开发：\n' +
+            path.join(DATA_DIR, 'debug.log') +
+            '\n\n' +
+            String((err && err.message) || err)
+        );
+      }
+    } catch (e) {
+      /* 弹框失败就只能靠日志了 */
+    }
+  }
 });

@@ -70,6 +70,17 @@ type Props = {
   onNotify?: (message: string, level?: 'success' | 'warning' | 'error') => void;
   /** 切走再切回来时恢复上次的步骤（切换视图会卸载本面板） */
   initialState?: any;
+  /**
+   * M5：包名（**受控**），和 ui-bricks 的 BricksPanel 同一个约定。
+   *
+   * 传了 = 以这个值为准：面板不再维护自己的包名 state、也不再渲染自己的输入框，
+   *        由调用方（CodegenPage 的工具条）统一填 —— 同屏两个包名框只会让人不知道哪个生效。
+   * 不传 = 保持老行为（内部 state + 自己的输入框），向后兼容。
+   *
+   * 这里是**字面**包名（接口流程产物直接写 `package <值>;`），不叠子包：
+   * 接口流程测试类是一个独立文件，和 api 类的 .api 子包没有依赖关系。
+   */
+  packageName?: string;
   /** 每次变化都回报给调用方（配合 initialState 做跨视图保留） */
   onStateChange?: (state: { steps: ApiBricksStep[]; baseUrl: string; testName: string }) => void;
 };
@@ -87,7 +98,7 @@ const PANE_HEAD: React.CSSProperties = {
   alignItems: 'center',
   justifyContent: 'space-between',
   padding: '6px 10px',
-  background: '#f7f8fc',
+  background: 'var(--bg-subtle)',
   borderBottom: '1px solid var(--line-soft)',
   fontSize: 12.5,
   fontWeight: 600,
@@ -95,7 +106,19 @@ const PANE_HEAD: React.CSSProperties = {
 };
 
 export default function ApiBricksPanel(props: Props) {
-  const { apis, lang, flows, openFlowId, onCopy, onSave, onSaveFlow, onNotify, initialState, onStateChange } = props;
+  const {
+    apis,
+    lang,
+    flows,
+    openFlowId,
+    onCopy,
+    onSave,
+    onSaveFlow,
+    onNotify,
+    packageName: packageNameProp,
+    initialState,
+    onStateChange
+  } = props;
 
   /**
    * 初始状态：默认空，但支持从 initialState 恢复 ——
@@ -115,8 +138,17 @@ export default function ApiBricksPanel(props: Props) {
   const [manual, setManual] = useState<string | null>(null);
   /** v0.62：默认高亮块，点「编辑」切 textarea（和 UI 积木面板保持一致） */
   const [editing, setEditing] = useState(false);
-  /** v0.65：可选包名（空 = 不写 package 行） */
-  const [packageName, setPackageName] = useState('');
+  /**
+   * v0.65：可选包名（空 = 不写 package 行）。
+   *
+   * M5 追加：调用方传了 `packageName` prop 就进**受控模式** —— 以 prop 为准，
+   * 内部这个 state 不参与计算，下面那个输入框也不渲染（改成一行说明）。
+   */
+  const [packageNameState, setPackageNameState] = useState('');
+  /** 传了 prop（哪怕是空串）= 受控 */
+  const pkgControlled = packageNameProp !== undefined;
+  /** 真正参与生成的包名：受控取 prop，否则取内部 state（老行为逐字不变） */
+  const packageName = pkgControlled ? String(packageNameProp || '') : packageNameState;
   const [saveOpen, setSaveOpen] = useState(false);
   const [flowName, setFlowName] = useState('');
   const [flowNote, setFlowNote] = useState('');
@@ -399,19 +431,29 @@ export default function ApiBricksPanel(props: Props) {
           allowClear
           onChange={(e) => setTestName(e.target.value)}
         />
-        {/* v0.65：可选包名（只有 Java 用得上；Python 是模块级函数，没有包的概念） */}
+        {/*
+          v0.65：可选包名（只有 Java 用得上；Python 是模块级函数，没有包的概念）。
+          M5：受控模式下不出输入框，只留一行说明 —— 包名在上方工具条里统一填，
+          两个框同屏的话用户没法知道哪个生效。
+        */}
         {lang === 'java' ? (
-          <>
-            <span className="muted">包名</span>
-            <Input
-              size="small"
-              style={{ width: 150 }}
-              value={packageName}
-              placeholder="可选，如 com.test.api"
-              allowClear
-              onChange={(e) => setPackageName(e.target.value)}
-            />
-          </>
+          pkgControlled ? (
+            <span className="muted" title="包名在上方的工具条里统一填写，这里只跟着它走">
+              包名在上方统一填{packageName ? '：' + packageName : '（留空 = 不写 package 行）'}
+            </span>
+          ) : (
+            <>
+              <span className="muted">包名</span>
+              <Input
+                size="small"
+                style={{ width: 150 }}
+                value={packageNameState}
+                placeholder="可选，如 com.test.api"
+                allowClear
+                onChange={(e) => setPackageNameState(e.target.value)}
+              />
+            </>
+          )
         ) : null}
         {allVars.length ? (
           <Tag color="blue">
@@ -625,7 +667,7 @@ export default function ApiBricksPanel(props: Props) {
               }}
             >
               {gen.warnings.map((w, i) => (
-                <div key={i} style={{ fontSize: 12, color: '#d46b08', lineHeight: 1.6 }}>
+                <div key={i} style={{ fontSize: 12, color: 'var(--warning)', lineHeight: 1.6 }}>
                   {'⚠ ' + w}
                 </div>
               ))}
@@ -648,12 +690,12 @@ export default function ApiBricksPanel(props: Props) {
                 padding: '10px 12px',
                 fontSize: 12.5,
                 lineHeight: 1.7,
-                background: '#fff',
+                background: 'var(--surface)',
                 whiteSpace: 'pre'
               }}
             />
           ) : shown ? (
-            <div style={{ flex: 1, minHeight: 120, overflow: 'auto', background: '#fff' }}>
+            <div style={{ flex: 1, minHeight: 120, overflow: 'auto', background: 'var(--surface)' }}>
               <CodeBlockLazy
                 code={shown}
                 lang={lang === 'python' ? 'python' : 'java'}

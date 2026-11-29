@@ -975,6 +975,29 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
     !!panelNode && panelNode.props.apis.length === 2 && panelNode.props.lang === 'java',
     panelNode && { apis: panelNode.props.apis.length, lang: panelNode.props.lang }
   );
+  /**
+   * M5：页面那一个包名要真的喂进接口积木面板（以前面板自己有框，用户得填两遍）。
+   * 这里读面板节点收到的 props，不看源码字符串。
+   */
+  check(
+    'CodegenPage → 接口积木：包名是受控传下来的（留空就是空串，不是自己另存一份）',
+    !!panelNode && panelNode.props.packageName === '',
+    panelNode && String(panelNode.props.packageName)
+  );
+  {
+    const pkgInputNode = collect(tree).find(
+      (n) => n.type === rt.antd.Input && n.props && n.props.placeholder === 'com.test.api'
+    );
+    check('接口积木视图下工具条里也有包名输入框（这一页唯一的包名来源）', !!pkgInputNode, 'no package input in api bricks view');
+    if (pkgInputNode) pkgInputNode.props.onChange({ target: { value: 'com.acme' } });
+    tree = rt.render(pageMod.default, {});
+    const panelAfter = collect(tree).find((n) => n.type === ApiBricksPanel);
+    check(
+      '页面填 com.acme → 接口积木面板收到的 packageName 就是 com.acme（同一份 state）',
+      !!panelAfter && panelAfter.props.packageName === 'com.acme',
+      panelAfter && panelAfter.props.packageName
+    );
+  }
   check('积木视图下工具条的「生成预览」让位（不点了没反应）', !hasText(tree, '生成预览'), 'preview button still there');
 
   /* 切到 Playwright 目标 → 接口积木消失、出现 UI 积木 */
@@ -1415,6 +1438,66 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
     /warnings\.push|warnOnce\(/.test(genSrc) && /variables:/.test(genSrc) && /imports:/.test(genSrc),
     'generator shape changed'
   );
+
+  /* ============================================================
+   * 八.1 包名：受控 prop 与老行为（M5 的最后一米）
+   * ============================================================
+   * 面板原来有自己的「包名」state + 输入框；CodegenPage 上面又有一个。
+   * 用户在整份骨架那边填了 com.acme，切到接口积木还得再填一遍 —— 漏填就是两份包名，
+   * 生成的类分散在两个包里。现在传了 packageName 就进受控模式：听调用方的，自己不出框。
+   * ============================================================ */
+  {
+    /** 渲染 + 点「复制」→ 拿到的就是 fileCode（带 package 行的完整文件） */
+    const renderAndCopy = (r, p) => {
+      let copied = '';
+      const panelX = r.render(r.load(PANEL).default, Object.assign({}, p, { onCopy: (t) => (copied = t) }));
+      const btn = nodesOf(panelX, r.antd.Button).find(
+        (n) => n.props.icon && n.props.icon.type === r.icons.CopyOutlined
+      );
+      if (btn) btn.props.onClick();
+      return { panel: panelX, file: copied };
+    };
+    const ownPkgInput = (r, p) =>
+      collect(p).some((n) => n.type === r.antd.Input && n.props.placeholder === '可选，如 com.test.api');
+    const pkgProps = Object.assign({}, props, { initialState: BOOT, flows: [] });
+
+    // (a) 不传 packageName：老行为不变 —— 自己的输入框还在，空包名 = 不写 package 行
+    const rtKeep = createRuntime();
+    const keep = renderAndCopy(rtKeep, pkgProps);
+    check(
+      '包名（不传 prop）：接口积木面板仍然渲染自己的输入框（向后兼容，别的调用方不受影响）',
+      ownPkgInput(rtKeep, keep.panel),
+      'own package input gone'
+    );
+    check(
+      '包名（不传 prop）：完整文件里没有 package 行（与改动前逐字一致）',
+      !/(?:^|\n)package\s/.test(keep.file) && keep.file.indexOf('given()') >= 0,
+      keep.file.split('\n').slice(0, 4).join(' | ')
+    );
+
+    // (b) 传 packageName='com.acme'：产物跟 prop 走，且不再出第二个输入框
+    const rtCtl = createRuntime();
+    const ctl = renderAndCopy(rtCtl, Object.assign({}, pkgProps, { packageName: 'com.acme' }));
+    check(
+      '包名（传 prop com.acme）：接口积木产物的第一行就是 package com.acme;',
+      /^package com\.acme;$/m.test(ctl.file),
+      ctl.file.split('\n').slice(0, 4).join(' | ')
+    );
+    check(
+      '包名（传 prop）：不再渲染自己的输入框，改成一行「包名在上方统一填」（同屏两个框会打架）',
+      !ownPkgInput(rtCtl, ctl.panel) && hasText(ctl.panel, '包名在上方统一填'),
+      'controlled mode still renders its own input'
+    );
+
+    // (c) 传空串（CodegenPage 留空时就是这个）：等同「不传」，产物逐字一致
+    const rtEmpty = createRuntime();
+    const empty = renderAndCopy(rtEmpty, Object.assign({}, pkgProps, { packageName: '' }));
+    check(
+      '包名（传空串）：不写 package 行，产物与「不传」逐字相同',
+      empty.file === keep.file && !/(?:^|\n)package\s/.test(empty.file),
+      { empty: empty.file.slice(0, 100), keep: keep.file.slice(0, 100) }
+    );
+  }
 
   /* ============================================================
    * 九、真实 React + antd 渲染（防 antd 用法写错）

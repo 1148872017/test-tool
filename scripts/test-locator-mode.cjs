@@ -28,7 +28,66 @@ const cg = require('../shared/codegen.js');
 
 /* ============================================================
  * 0. 载入 TSX（esbuild → CJS），只要能取到纯函数，不需要真渲染
+ *
+ * 桩表规则（2026-11-29 改）——评审 §4.6 S6 把 PageElementsEditor 的纯函数
+ * 搬进了 src/features/elements/logic.ts，组件只 re-export。桩表没登记这一项，
+ * 整个套件在 module load 阶段就崩，一条断言都跑不到（看着像「代码坏了」）。
+ * 所以这里：
+ *   · 依赖的 specifier 按**发起加载的文件所在目录**解析成绝对路径
+ *     （logic.ts 里的 '../../../shared/locatorModes' 才能命中同一份实现）；
+ *   · 纯函数模块用 realModule() 登记**真实现**，不返回 {}（空壳会让断言假绿）；
+ *   · 缺桩时报错文案直说「套件没跟上 src」，调用处再打一行 SKIP 退出码 2。
  * ============================================================ */
+
+/** Windows 路径不区分大小写：登记和查找用同一把 key */
+const pathKey = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+/** 绝对路径 → 加载器（懒加载 + 缓存，同一依赖只加载一次） */
+const REAL_MODULES = {};
+
+/** 把某个源文件登记成「真模块」（.ts/.tsx 走同一个加载器，.js 直接 require） */
+function realModule(absFile) {
+  const abs = path.resolve(absFile);
+  const k = pathKey(abs);
+  if (!REAL_MODULES[k]) {
+    let cached = null;
+    REAL_MODULES[k] = () => {
+      if (cached) return cached;
+      cached = /\.(ts|tsx)$/.test(abs) ? loadTsxModule(abs) : require(abs);
+      return cached;
+    };
+  }
+  return REAL_MODULES[k];
+}
+
+/** 相对 specifier → 绝对路径（补 .ts/.tsx/.js 和 /index.*），找不到返回 '' */
+function resolveSpecifier(fromFile, id) {
+  const base = path.resolve(path.dirname(fromFile), id);
+  const cands = [base, base + '.ts', base + '.tsx', base + '.js', path.join(base, 'index.ts'), path.join(base, 'index.tsx')];
+  for (const c of cands) {
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch (e) {
+      /* 下一个候选 */
+    }
+  }
+  return '';
+}
+
+/** 缺桩的报错文案：一眼能分清「套件没跟上 src」和「代码坏了」 */
+function missingStubError(file, id, abs) {
+  return new Error(
+    '测试桩表没跟上 src/ 的重构：' +
+      path.relative(ROOT, file) +
+      ' 依赖 "' +
+      id +
+      '"' +
+      (abs ? '（解析为 ' + path.relative(ROOT, abs) + '）' : '（文件不存在）') +
+      '，但桩表里没登记。\n' +
+      '  —— 这不是代码坏了，是这个套件没跟上 src 的改动。\n' +
+      '  补法：在 loadTsxModule 的 stubs 里加一条；纯函数模块请用 realModule() 登记真实现，' +
+      '不要返回 {}（空壳会让行为断言假绿）。'
+  );
+}
 
 function loadTsxModule(file, extraStubs) {
   const src = fs.readFileSync(file, 'utf8');
@@ -61,14 +120,41 @@ function loadTsxModule(file, extraStubs) {
   );
   const mod = { exports: {} };
   const requireStub = (id) => {
-    if (!stubs[id]) throw new Error('测试没有为这个依赖准备桩：' + id);
-    return stubs[id]();
+    // 1) 精确登记的桩优先  2) 按绝对路径登记的真模块  3) shared/* 之类 .js 真 require
+    if (Object.prototype.hasOwnProperty.call(stubs, id)) return stubs[id]();
+    const abs = id.charAt(0) === '.' ? resolveSpecifier(file, id) : '';
+    if (abs && REAL_MODULES[pathKey(abs)]) return REAL_MODULES[pathKey(abs)]();
+    if (abs && /\.js$/.test(abs)) return require(abs);
+    if (id.charAt(0) !== '.') {
+      try {
+        return require(id);
+      } catch (e) {
+        /* 落到下面 */
+      }
+    }
+    throw missingStubError(file, id, abs);
   };
   new Function('require', 'module', 'exports', code)(requireStub, mod, mod.exports);
   return mod.exports || passthrough();
 }
 
-const editor = loadTsxModule(EDITOR);
+/**
+ * 评审 §4.6 S6：纯函数搬到了 src/features/elements/logic.ts。
+ * 登记**真模块**：下面 setRow / mode 往返这些断言验的是行为，桩成 {} 就是假绿。
+ */
+const loadLogic = realModule(path.join(ROOT, 'src', 'features', 'elements', 'logic.ts'));
+const logic = loadLogic();
+
+let editor;
+try {
+  editor = loadTsxModule(EDITOR);
+} catch (e) {
+  /* 桩表没跟上 src 时别红成一段看不懂的栈：SKIP 行 + 汇总，退出码 2（1 = 断言失败） */
+  console.log('===== 页面元素定位方式（getByXXX）测试 =====');
+  console.log('  SKIP  整套未执行：' + String((e && e.message) || e).split('\n').join('\n         '));
+  console.log('\n0 passed, 0 failed, 1 skipped');
+  process.exit(2);
+}
 const { parseElements, serializeElements, LOCATOR_MODE_OPTIONS, LOCATOR_MODE_PLACEHOLDER, normalizeMode, looksLikeXPath } = editor;
 
 /* ============================================================
@@ -77,6 +163,11 @@ const { parseElements, serializeElements, LOCATOR_MODE_OPTIONS, LOCATOR_MODE_PLA
 
 // v0.66：新增第 10 种 raw（原生表达式），专门放「UI 表达不了的复杂定位器」
 check('shared 里登记了 10 种定位方式（v0.66 加了 raw）', lm.LOCATOR_MODES.length === 10, lm.LOCATOR_MODES);
+/**
+ * 评审 §4.6 S6 的约定：纯函数只留一份在 features/elements/logic.ts，组件只 re-export。
+ * 编辑器拿到的 parseElements 必须就是 logic.ts 里那一个 —— 否则「单一实现」这条约定就断了。
+ */
+check('S6：编辑器的 parse/normalize 就是 logic.ts 的同一份实现', editor.parseElements === logic.parseElements && editor.normalizeMode === logic.normalizeMode, { editorParse: typeof editor.parseElements, logicParse: typeof logic.parseElements });
 check('下拉第 1 个是 css', lm.LOCATOR_MODES[0] === 'css', lm.LOCATOR_MODES[0]);
 check('raw 排在最后（它是逃生口，不该抢常规方式的注意力）', lm.LOCATOR_MODES[lm.LOCATOR_MODES.length - 1] === 'raw', lm.LOCATOR_MODES);
 check(

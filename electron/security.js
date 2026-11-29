@@ -2,9 +2,21 @@
 
 const { safeStorage } = require('electron');
 const crypto = require('crypto');
+const { promisify } = require('util');
+
+const scrypt = promisify(crypto.scrypt);
 
 const PREFIX_ENC = 'enc:';
 const PREFIX_RAW = 'raw:';
+
+/**
+ * PIN 的口令学参数。
+ *
+ * N=16384 是 Node 的默认值（scrypt 的内存成本 ≈ 128*N*r ≈ 16 MB）。
+ * 为什么要显式写出来：以后想调参只改这里，不要散落在两处。
+ */
+const SCRYPT_KEY_LEN = 32;
+const SCRYPT_OPTS = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 
 function available() {
   try {
@@ -56,18 +68,38 @@ function decrypt(value) {
   return decryptResult(value).value;
 }
 
-function hashPin(pin, salt) {
+/**
+ * 生成 PIN 哈希（异步）。
+ *
+ * M4：原来用 scryptSync —— 每次解锁 / 改密码都把主线程卡住几十到几百毫秒，
+ * 那段时间**所有** IPC 都排队（连运行动画的定时器都会被拖），
+ * 用户看到的是「点解锁之后整个窗口僵一下」。
+ * 改成异步：口令学强度不变，主线程不再被占。
+ *
+ * @returns {Promise<{salt: string, hash: string}>}
+ */
+async function hashPin(pin, salt) {
   const useSalt = salt || crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(String(pin), useSalt, 32).toString('hex');
-  return { salt: useSalt, hash };
+  const buf = await scrypt(String(pin), useSalt, SCRYPT_KEY_LEN, SCRYPT_OPTS);
+  return { salt: useSalt, hash: Buffer.from(buf).toString('hex') };
 }
 
-function verifyPin(pin, salt, hash) {
+/**
+ * 校验 PIN（异步，等时比较）。
+ *
+ * 注意：**调用方必须 await**。以前是同步布尔值，直接 `if (verifyPin(...))` 会永远拿到
+ * 一个 Promise（真值）→ 任何 PIN 都通过。所以这里把返回值做成 Promise，
+ * 老写法会立刻失效并暴露出来，而不是静默放行。
+ *
+ * @returns {Promise<boolean>}
+ */
+async function verifyPin(pin, salt, hash) {
   if (!salt || !hash) return false;
   try {
-    const h = crypto.scryptSync(String(pin), salt, 32).toString('hex');
-    const a = Buffer.from(h, 'hex');
-    const b = Buffer.from(hash, 'hex');
+    const buf = await scrypt(String(pin), salt, SCRYPT_KEY_LEN, SCRYPT_OPTS);
+    const a = Buffer.from(buf);
+    const b = Buffer.from(String(hash), 'hex');
+    // 长度不同 timingSafeEqual 会抛，先自己判掉
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   } catch (e) {
     return false;

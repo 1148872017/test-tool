@@ -6,33 +6,55 @@ import api from '../api';
 import SniffPanel, { type SniffBrowser, type SniffPhase, type SniffTarget } from './SniffPanel';
 import { parsePlaywrightSnippet } from '../utils/playwrightSnippet';
 
-/**
- * 定位方式。
+import {
+  blankRow,
+  initialRows,
+  looksLikeXPath,
+  normalizeMode,
+  parseElements,
+  reopenWithBrowser,
+  serializeElements,
+  settleSniff,
+  shouldAdoptIncoming,
+  type LocatorMode,
+  type PageElement
+} from '../features/elements/logic';
+
+/* ============================================================================
+ * 纯函数已经搬到 src/features/elements/logic.ts（评审报告 §3.6 A8 / §4.6 S6）。
  *
- * css 是缺省值：老记录的 elements 里没有 mode 字段，一律当 css（不做「/ 开头就是 xpath」那种推断）。
- * 其余 8 种是 Playwright 1.27+ 的语义化定位，抗 DOM 结构变化，比 CSS 稳。
+ * 搬走的是「不依赖 React 状态、不碰 DOM」的那一层：elements 的解析 / 序列化、
+ * 实时校验的状态机、reopen 的重试判据，以及它们要用的两个类型。
+ * 留在这里的是：组件本身、JSX、内联样式、定位方式的文案表，
+ * 还有三个读写 localStorage 的函数（有副作用，搬走会让 logic.ts 不再好 require）。
+ *
+ * 下面这个 re-export 是刻意的：**对外路径不变**。
+ * CodegenPage / RecordDetail / RecordForm 和 scripts/ 里的用例都按
+ * `from '../components/PageElementsEditor'` 取这些符号，换路径等于一次没有收益的连锁改动。
+ * 新代码请直接 import features/elements/logic.ts，别再从这里转一道。
+ * ========================================================================== */
+export {
+  blankRow,
+  dropEmptyElements,
+  initialRows,
+  looksLikeXPath,
+  normalizeMode,
+  parseElements,
+  reopenWithBrowser,
+  serializeElements,
+  settleSniff,
+  shouldAdoptIncoming
+} from '../features/elements/logic';
+export type { LocatorMode, PageElement } from '../features/elements/logic';
+
+/**
+ * 定位方式的显示名。
+ *
+ * 为什么这张表留在组件里而不是跟着纯函数搬进 logic.ts：
+ * 它是**界面文案**（下拉里显示的那几个字），而 scripts/test-locator-mode.cjs
+ * 有一批源码守卫直接盯着本文件里的 GROUPS 定义（顺序 CSS → getBy → 其他、十项齐全）。
+ * 文案跟着逻辑一起搬走，那些守卫就失去落点了 —— 这一轮不值得为「更整齐」去动别人的测试。
  */
-export type LocatorMode =
-  | 'css'
-  | 'xpath'
-  | 'role'
-  | 'label'
-  | 'placeholder'
-  | 'text'
-  | 'alttext'
-  | 'title'
-  | 'testid';
-
-/** 一个页面元素 */
-export type PageElement = {
-  name: string;
-  /** 定位方式，缺省 = 'css' */
-  mode?: LocatorMode;
-  selector: string;
-  desc: string;
-};
-
-/** 下拉显示名（顺序由 shared/locatorModes.js 的 LOCATOR_MODES 决定） */
 const MODE_LABEL: Record<string, string> = {
   css: 'CSS 选择器',
   xpath: 'XPath',
@@ -204,14 +226,6 @@ export const LOCATOR_MODE_HELP: Partial<Record<LocatorMode, string>> = {
   raw: '整段原样生成，平台不解释也不校验。⚠ 不跨语言：Java 的 getByRole(AriaRole.BUTTON,…) 与 Python 的 get_by_role("button",…) 写法不同，切语言时要自己改。'
 };
 
-/** 定位方式兜底：没填 / 认不出的脏值一律 css */
-export function normalizeMode(mode: any): LocatorMode {
-  const v = String(mode === undefined || mode === null ? '' : mode)
-    .trim()
-    .toLowerCase();
-  return LOCATOR_MODES.indexOf(v) >= 0 ? (v as LocatorMode) : 'css';
-}
-
 /* ============================================================
  * codegen 录制 / 解析语言（v0.55，v0.58 改口径）
  *
@@ -292,142 +306,6 @@ export function writeSniffBrowser(browser: SniffBrowser) {
 }
 
 /**
- * 调 sniff:reopen，并把「用哪个浏览器」带上。
- *
- * 入参契约（v0.56）：`{ url, browser }`。但老 preload 的签名是
- * `sniffReopen: (url) => invoke('sniff:reopen', { url })` —— 它会自己再包一层，
- * 传对象进去就变成 `{ url: { url, browser } }`，后端只会回「只支持 http(s)」。
- *
- * 所以：先按新契约传对象；**只有当回包说 url 不合法**时才退回老形态再调一次。
- * 老 preload 收到对象会把 url 变成 '[object Object]'，后端判它不合法 —— 那条回执
- * 说明的是 preload 形态没跟上，不是用户地址写错；退回字符串再调，错的地址照样会被拒。
- */
-export async function reopenWithBrowser(
-  request: (method: string, payload?: any) => Promise<any>,
-  url: string,
-  browser: SniffBrowser
-): Promise<any> {
-  const res = await request('sniffReopen', { url, browser });
-  if (res && res.ok === false && /http/i.test(String(res.message || ''))) {
-    return request('sniffReopen', url);
-  }
-  return res;
-}
-
-/**
- * 这个定位值看起来像 XPath 吗？（以 / 或 // 开头）
- *
- * 只用来给一条橙色提示，**绝不自动改**用户的定位方式 ——
- * 提示是建议，改不改由用户自己决定（有人的 CSS 选择器里确实会带奇怪的写法）。
- */
-export function looksLikeXPath(selector: any): boolean {
-  const s = String(selector === undefined || selector === null ? '' : selector).trim();
-  return s.startsWith('/');
-}
-
-/**
- * 解析 elements 字段。
- *
- * 兼容两种格式：
- *   1. JSON 数组：[{"name":"usernameInput","selector":"#username","desc":"用户名"}]
- *      （带定位方式时才有 mode 字段，css 是缺省值不写进 JSON）
- *   2. 多行文本（旧格式）：usernameInput = #username
- * 空行和残缺行直接跳过，不报错。
- */
-export function parseElements(raw: any): PageElement[] {
-  const s = String(raw === undefined || raw === null ? '' : raw).trim();
-  if (!s) return [];
-
-  // 先试 JSON
-  if (s.startsWith('[')) {
-    try {
-      const arr = JSON.parse(s);
-      if (Array.isArray(arr)) {
-        return arr
-          .filter((x) => x && typeof x === 'object')
-          .map((x) => ({
-            name: String(x.name || '').trim(),
-            // 老记录没有 mode → css（不推断）
-            mode: normalizeMode(x.mode),
-            selector: String(x.selector || '').trim(),
-            desc: String(x.desc || '').trim()
-          }));
-      }
-    } catch (e) {
-      /* 落到文本解析 */
-    }
-  }
-
-  // 文本格式：每行 "name = selector"（等号也支持中文冒号 / 冒号）
-  const out: PageElement[] = [];
-  for (const line of s.split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
-    const i = t.indexOf('=');
-    if (i <= 0) continue;
-    out.push({
-      name: t.slice(0, i).trim(),
-      mode: 'css',
-      selector: t.slice(i + 1).trim(),
-      desc: ''
-    });
-  }
-  return out;
-}
-
-/** 序列化成 JSON（保存用） */
-export function serializeElements(list: PageElement[]): string {
-  const clean = list
-    .filter((x) => String(x.name || '').trim())
-    .map((x) => {
-      const mode = normalizeMode(x.mode);
-      const row: any = { name: String(x.name).trim() };
-      // css 是缺省值：不写进 JSON，老记录和新记录格式保持一致，一眼看不出差别
-      if (mode !== 'css') row.mode = mode;
-      row.selector = String(x.selector || '').trim();
-      row.desc = String(x.desc || '').trim();
-      return row;
-    });
-  if (!clean.length) return '';
-  return JSON.stringify(clean);
-}
-
-/** 保存前丢掉完全空的行（编辑路径不过滤，保存时才过滤） */
-export function dropEmptyElements(raw: any): string {
-  return serializeElements(parseElements(raw));
-}
-
-/** 一行空白草稿（新增记录时至少给一行可填） */
-export function blankRow(): PageElement {
-  return { name: '', selector: '', desc: '' };
-}
-
-/**
- * 外部 value → 编辑行。
- *
- * 抽成纯函数有两个原因：
- *   1. 组件里要「首次挂载」和「外部值变化」都用它，逻辑只留一份；
- *   2. 可以在 node 里直接单测（这条正是会丢数据的那条路径）。
- *
- * 空值兜底一行空行：新增记录时表格不能是空的。
- */
-export function initialRows(value: any): PageElement[] {
-  const parsed = parseElements(value);
-  return parsed.length ? parsed : [blankRow()];
-}
-
-/**
- * 外部 value 要不要回填到表格？
- *
- * 自己 commit 出去的值会被父组件原样传回来（受控组件的回声），
- * 这种回声不能回填，否则刚输入的内容会被旧值冲掉、光标也会跳。
- */
-export function shouldAdoptIncoming(incoming: any, lastEmitted: string): boolean {
-  const s = String(incoming === undefined || incoming === null ? '' : incoming);
-  return s !== lastEmitted;
-}
-
-/**
  * 定位值下方「真警告」的样式（v0.67 之后这里只剩 XPath 误判这一种）。
  *
  * 生成的代码预览和过滤后缀说明都搬进了 hover 提示 —— 它们是「想确认时才看」的信息，
@@ -491,34 +369,6 @@ const SNIFF_IDLE: SniffSession = {
   skipped: [],
   browserNotice: ''
 };
-
-/**
- * 统一返回体 → 面板该处在哪个状态。规则只写这一处（纯函数，好断言）：
- *
- *   ok:false 且浏览器没跑（启动失败：找不到浏览器 / url 不是 http(s)、预览模式不支持）
- *     → 未启动 + message 原文；
- *   ok:false 但浏览器还在跑（比如这一次高亮没成功）
- *     → 保持已就绪 + message 原文；
- *   ok:true 且 running:false（用户把浏览器窗口关了 / 重启了应用）
- *     → 会话已结束，可重新开始；
- *   其余 → 已就绪。
- *
- * 注意这里**不改写 message**：后端说什么就显示什么。
- */
-export function settleSniff(res: any, prev: SniffPhase): { phase: SniffPhase; resp: any; error: string } {
-  const r = res && typeof res === 'object' ? res : {};
-  const failed = r.ok === false;
-  const running = !!r.running;
-  const message = failed ? String(r.message || '（后端没有给出原因）') : '';
-
-  if (failed) {
-    if (running) return { phase: prev === 'starting' ? 'ready' : prev === 'idle' ? 'idle' : 'ready', resp: r, error: message };
-    // 起不来就是没起来；高亮阶段回来说「没在跑」说明窗口已经被关了
-    return { phase: prev === 'starting' || prev === 'idle' ? 'idle' : 'ended', resp: r, error: message };
-  }
-  if (!running) return { phase: prev === 'starting' ? 'idle' : 'ended', resp: r, error: '' };
-  return { phase: 'ready', resp: r, error: '' };
-}
 
 type Props = {
   value: any;

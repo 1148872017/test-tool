@@ -73,6 +73,21 @@ type Props = {
 };
 
 /**
+ * 可点击容器的键盘通道（Enter / Space 等同点击），和 Sidebar / CasePage 同一套配方。
+ *
+ * 模板列表项用的是 `.tpl-item`，这条规则只按 div 写过样式（没有按钮复位），
+ * styles.css 也不归本文件改：换 <button> 会多出浏览器默认灰底 + 边框，
+ * 行内复位又会盖掉 `.tpl-item:hover` / `.active` 的背景（行内永远赢过类）。
+ */
+function activateOnEnterSpace(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    // Space 不 preventDefault 会顺手滚动模板列表
+    e.preventDefault();
+    run();
+  }
+}
+
+/**
  * 脚本模板库。
  * 定位是「带注释的起点」，不是生成器——用户能看懂示例、在示例上改。
  */
@@ -216,7 +231,12 @@ export default function ScriptTemplatesDrawer({
           />
           <div
             className={'tpl-item' + (showNoCode ? ' active' : '')}
+            role="button"
+            tabIndex={0}
+            aria-pressed={showNoCode}
+            aria-label="先看：这些不用写代码"
             onClick={() => setShowNoCode(true)}
+            onKeyDown={(e) => activateOnEnterSpace(e, () => setShowNoCode(true))}
           >
             <BulbOutlined style={{ color: '#f5a623' }} />
             <span>先看：这些不用写代码</span>
@@ -230,18 +250,26 @@ export default function ScriptTemplatesDrawer({
                 </Tag>
                 <span className="tpl-group-count">{group.items.length}</span>
               </div>
-              {group.items.map((t) => (
-                <div
-                  key={t.id}
-                  className={'tpl-item' + (!showNoCode && activeId === t.id ? ' active' : '')}
-                  onClick={() => {
-                    setActiveId(t.id);
-                    setShowNoCode(false);
-                  }}
-                >
-                  <span className="tpl-item-name">{t.name}</span>
-                </div>
-              ))}
+              {group.items.map((t) => {
+                const pick = () => {
+                  setActiveId(t.id);
+                  setShowNoCode(false);
+                };
+                return (
+                  <div
+                    key={t.id}
+                    className={'tpl-item' + (!showNoCode && activeId === t.id ? ' active' : '')}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={!showNoCode && activeId === t.id}
+                    aria-label={`${group.name}｜${t.name}`}
+                    onClick={pick}
+                    onKeyDown={(e) => activateOnEnterSpace(e, pick)}
+                  >
+                    <span className="tpl-item-name">{t.name}</span>
+                  </div>
+                );
+              })}
             </div>
           ))}
           {!filtered.length ? <div className="tpl-empty">没有匹配的模板</div> : null}

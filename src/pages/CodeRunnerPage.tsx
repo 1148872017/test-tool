@@ -16,8 +16,9 @@ import {
 } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
+import PageHeader from '../components/PageHeader';
 import { CODE_LANGS, DEFAULT_TIMEOUT_MS, clampTimeout } from '../../shared/codelab';
-import { RUN_KIND_OPTIONS, RUN_RESULT_OPTIONS, ENV_OPTIONS } from '../../shared/collections';
+import { TOOLS, RUN_KIND_OPTIONS, RUN_RESULT_OPTIONS, ENV_OPTIONS } from '../../shared/collections';
 import { buildLedgerDraft } from '../features/runner/runLedger';
 import {
   TEMPLATES as SCRIPT_TEMPLATES,
@@ -31,6 +32,7 @@ import { createLineBuffer, DEFAULT_LINE_CAP } from '../features/runner/lineBuffe
 import type { RunnerLine } from '../features/runner/lineBuffer';
 import OutputConsole from '../features/runner/OutputConsole';
 import { useHotkeys } from '../hooks/useHotkeys';
+import { DIALOG_W } from '../dialogWidth';
 
 type Runner = {
   key: string;
@@ -52,6 +54,16 @@ type Project = {
 
 /** 输出批量刷进 state 的间隔（毫秒）：每来一行 setState 会把界面拖死 */
 const FLUSH_INTERVAL = 100;
+
+/**
+ * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
+ * 页头和侧栏从此是同一份文案，不是两份。
+ * 找不到时退回写死的兜底文案：宁可文案旧半句，也不要页面顶上出现一个空白标题。
+ */
+const TOOL = TOOLS.find((t: any) => t.key === 'runner') || {
+  name: '代码调试',
+  desc: 'Groovy / Python / pytest / Maven 跑代码看输出'
+};
 
 /** 单文件调试的运行环境（runner:detect 的返回） */
 type Detect = {
@@ -727,6 +739,9 @@ export default function CodeRunnerPage() {
 
   return (
     <div className="code-runner">
+      {/* 页头（U1）：改造前这 5 个页面的根节点直接是工具条，没有任何标题 */}
+      <PageHeader title={TOOL.name} desc={TOOL.desc} />
+
       {/* 首次引导弹窗 */}
       <Modal
         open={guideOpen}
@@ -737,7 +752,7 @@ export default function CodeRunnerPage() {
             知道了
           </Button>
         ]}
-        width={520}
+        width={DIALOG_W.sm}
       >
         <div style={{ fontSize: 13, lineHeight: 1.9 }}>
           <p>
@@ -1037,7 +1052,7 @@ export default function CodeRunnerPage() {
         open={ledgerOpen}
         title="记入执行账本（测试执行）"
         onCancel={() => setLedgerOpen(false)}
-        width={560}
+        width={DIALOG_W.md}
         footer={
           <Space>
             <Button onClick={() => setLedgerOpen(false)}>取消</Button>

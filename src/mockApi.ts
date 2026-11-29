@@ -1,10 +1,15 @@
 /**
  * 浏览器预览用的内存实现。
  * 只有在没有 window.api（即不是 Electron 环境）时才启用，不影响正式运行。
+ *
+ * 契约提醒（评审 A5）：这份 mock 是「同一份 IPC 契约」的 4 个副本之一，
+ * 出入参必须和 src/platform/api.ts 里的类型一致。见 installMockIfNeeded 里的
+ * `_mockMatchesContract` —— 那是编译期断言，改歪了 tsc 会当场报错。
  */
 
 import { COLLECTION_MAP } from '../shared/collections';
 import { buildTemplate, templateFileName } from '../shared/importTemplate';
+import type { RendererApi, RunCase } from './platform/api';
 
 const now = () => Date.now();
 const uid = () => 'r_' + now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -432,8 +437,83 @@ function seedOptions() {
   return { env, role, tags };
 }
 
+/**
+ * 造一次执行的用例明细（预览用）。
+ *
+ * 为什么按 run 的 result 分两套：预览最怕「界面自相矛盾」—— 一条 result=ok 的执行
+ * 底下却躺着一个 failed 用例，看的人会以为统计算错了。所以：
+ *   r1（压测，result=ok）  → 3 通过 + 1 跳过，共 4 条
+ *   r2（接口，result=bad） → 3 通过 + 1 失败 + 1 跳过，共 5 条（三态齐全）
+ * 真机上这些数据来自 Allure 报告解析（electron/allure.js 的 tests[]），
+ * 字段映射写在 src/platform/api.ts 的 RunCase 注释里。
+ */
+function mockRunCases(run: any): RunCase[] {
+  const d = (run && run.data) || {};
+  const title = String(d.name || (run && run.title) || '（未命名执行）');
+  const bad = d.result === 'bad' || Number(d.failCount) > 0;
+
+  const list: RunCase[] = [
+    {
+      case_id: 'mock-case-1',
+      case_name: title + ' · 正常路径退款成功',
+      status: 'passed',
+      duration_ms: 128,
+      message: null,
+      stack: null,
+      source: 'com.example.mock.RefundApiTest.shouldRefundSuccess'
+    },
+    {
+      case_id: 'mock-case-2',
+      case_name: title + ' · 缺少必填参数返回 400',
+      status: 'passed',
+      duration_ms: 96,
+      message: null,
+      stack: null,
+      source: 'com.example.mock.RefundApiTest.shouldRejectMissingParam'
+    },
+    {
+      case_id: 'mock-case-4',
+      case_name: title + ' · 重复提交保持幂等',
+      status: 'passed',
+      duration_ms: 132,
+      message: null,
+      stack: null,
+      source: 'com.example.mock.RefundApiTest.shouldBeIdempotent'
+    },
+    {
+      // 手工补的用例没有 Allure uuid —— 契约允许 case_id 为 null
+      case_id: null,
+      case_name: title + ' · 老用例（依赖的下游未部署，本次跳过）',
+      status: 'skipped',
+      duration_ms: null,
+      message: '环境未部署：pay-core 未启动，本用例由脚本主动 skip',
+      stack: null,
+      source: null
+    }
+  ];
+
+  if (bad) {
+    // 插到第 3 条位置，看起来像「跑了一圈，第三条挂了」
+    list.splice(2, 0, {
+      case_id: 'mock-case-3',
+      case_name: title + ' · X-Request-Id 缺失时仍应返回 400',
+      status: 'failed',
+      duration_ms: 214,
+      message: 'expected 400 but was 500（X-Request-Id 必填后，老用例没带这个头）',
+      stack:
+        'java.lang.AssertionError: expected 400 but was 500\n' +
+        '\tat io.restassured.internal.ValidatableResponseImpl.statusCode(ValidatableResponseImpl.java:141)\n' +
+        '\tat com.example.mock.RefundApiTest.shouldRejectMissingRequestId(RefundApiTest.java:88)',
+      source: 'com.example.mock.RefundApiTest.shouldRejectMissingRequestId'
+    });
+  }
+
+  return list;
+}
+
 export function installMockIfNeeded() {
-  if ((window as any).api) return;
+  // 已经有 window.api（真机的 preload、或预览里第二次调用）就别覆盖，原样交回去
+  if ((window as any).api) return (window as any).api;
   // eslint-disable-next-line no-console
   console.log('[mock] 未检测到 Electron API，使用内存数据预览');
 
@@ -448,6 +528,12 @@ export function installMockIfNeeded() {
     backupKeep: 10,
     hasPin: false,
     pin: '',
+    /**
+     * 工作区根目录（真机 main.js 的默认值是 ''，可在设置页改）。
+     * 这里以前漏了这个键，init() 却照读 settings.workspaceDir ——
+     * 预览里那个字段就是 undefined（真机是 ''），tsc 一直在报同一处。
+     */
+    workspaceDir: 'D:\\demo',
     casesDir: 'D:\\demo\\cases',
     allureDir: '',
     jmxDir: 'D:\\demo\\jmx',
@@ -516,6 +602,11 @@ const isTrashed = (id: string) => {
    * 这样两种 toast 文案在浏览器里各点一次保存就能各看到一次。
    */
   let jmxWriteSeq = 0;
+  /**
+   * jmxgenSave 的「第几次保存同名文件」计数（契约：同名要走原生三选框）。
+   * 按文件名记，一轮三拍：新建 → 取消 → 覆盖，见 jmxgenSave 的注释。
+   */
+  const jmxSaveHits: Record<string, number> = {};
   /**
    * 线程组基线：type 跟真后端一致（thread / setup / teardown），
    * index 是全文顺序下三类合起来的序号 —— 和 jmxScan 里那一行的 threadGroups 顺序对齐，
@@ -750,9 +841,22 @@ const isTrashed = (id: string) => {
       settings.backupKeep = isFinite(n) && n > 0 ? Math.max(1, Math.min(100, n)) : 10;
       return { ...settings };
     },
-    records: async (collection: string) =>
+    /**
+     * 列表（**契约已冻结**）：返回 `{ items, total, truncated }`，不再是裸数组。
+     *
+     * total = 同过滤条件下的全量条数，truncated = 这次有没有被截。
+     * mock 的数据量很小，不截断，所以恒有 total === items.length、truncated === false；
+     * 真机 store.list 有 `LIMIT 5000` 的硬上限（见 electron/store.js）。
+     *
+     * opts（keyword / tag / favorite / includeDeleted）在 mock 里**不参与过滤** ——
+     * 和改动前一致：预览的搜索与筛选一直是页面本地做的（searchIndex + useDeferredValue），
+     * 这里再筛一遍反而会和真机的 SQL LIKE 语义对不上，制造第二种真相。
+     */
+    records: async (collection: string) => {
       // 回收站里的不出现（和真机 store.list 一致）
-      clone(findCollection(collection).filter((r: any) => !(r.deleted_at || 0))),
+      const items = clone(findCollection(collection).filter((r: any) => !(r.deleted_at || 0)));
+      return { items, total: items.length, truncated: false };
+    },
     record: async (id: string) => {
       for (const key of Object.keys(db)) {
         const hit = db[key].find((r: any) => r.id === id && !(r.deleted_at || 0));
@@ -760,6 +864,13 @@ const isTrashed = (id: string) => {
       }
       return null;
     },
+    /**
+     * 保存（**契约已冻结**）：新记录 / 更新都返回「完整记录 + persisted」。
+     *
+     * mock 没有磁盘，落盘永远不会失败，所以恒为 persisted:true。
+     * 真机写盘是 400ms 防抖 + 失败只写 debug.log（评审 M 系列），
+     * 所以那边可能是 false —— 界面拿到 false 时要提示「只在内存里」。
+     */
     saveRecord: async (input: any) => {
       const list = findCollection(input.collection);
       // 和真实 store 一样：新标签自动收进配置
@@ -780,7 +891,7 @@ const isTrashed = (id: string) => {
           updated_at: now()
         };
         list[idx] = updated;
-        return clone(updated);
+        return { ...clone(updated), persisted: true };
       }
       const created = {
         id: uid(),
@@ -794,8 +905,22 @@ const isTrashed = (id: string) => {
         updated_at: now()
       };
       list.unshift(created);
-      return clone(created);
+      return { ...clone(created), persisted: true };
     },
+    /**
+     * 落盘状态（**契约已冻结**，只读通道 `data:persistState`）。
+     *
+     * 预览没有磁盘，所以这里演的就是「一切正常」：ok:true、lastOkAt 取当前时间、
+     * 从没失败过（failedAt / lastError 空）、attempts 为 0（没发生过真实写盘）。
+     * 真机由主进程统计，字段含义见 src/platform/api.ts 的 PersistState 注释。
+     */
+    persistState: async () => ({
+      ok: true,
+      lastOkAt: now(),
+      failedAt: null,
+      attempts: 0,
+      lastError: ''
+    }),
     /** 删除 = 移入回收站（软删除），和真实 store 语义一致：只打 deleted_at */
     removeRecord: async (id: string) => {
       let hit: any = null;
@@ -948,7 +1073,29 @@ const isTrashed = (id: string) => {
       filename: '压测计划.jmx',
       xml: '<?xml version="1.0" encoding="UTF-8"?>\n<jmeterTestPlan version="1.2" properties="5.0" jmeter="5.6.3">\n  <hashTree>\n    <!-- mock 预览 -->\n  </hashTree>\n</jmeterTestPlan>\n'
     }),
-    jmxgenSave: async () => ({ ok: false, canceled: true }),
+    /**
+     * 保存 jmx（**契约已冻结**）。
+     *
+     * 真机上同名文件已存在时会弹原生三选框（覆盖 / 另存 / 取消），mock 得能把
+     * 三条分支都演出来，否则「点了取消界面却报错」这种毛病在预览里永远看不见。
+     * 按文件名记次数，一轮三拍：
+     *   第 1 次 → ok:true（新文件）
+     *   第 2 次 → { ok:false, canceled:true }（模拟点了「取消」，**不是失败**）
+     *   第 3 次 → ok:true + replaced:true（模拟点了「覆盖」），然后回到第 1 拍
+     * 换个 name 就是另一个文件，从头数起。
+     */
+    jmxgenSave: async (payload: any) => {
+      const raw = String((payload && payload.name) || '').trim() || '压测计划';
+      // 和真机一样把文件名里的非法字符换掉（Windows 不让写 \ / : * ? " < > |）
+      const safe = raw.replace(/[\\/:*?"<>|]/g, '_');
+      const filename = /\.jmx$/i.test(safe) ? safe : safe + '.jmx';
+      const n = (jmxSaveHits[filename] || 0) + 1;
+      jmxSaveHits[filename] = n;
+      const file = 'D:\\demo\\jmx\\' + filename;
+      if (n % 3 === 2) return { ok: false, canceled: true };
+      if (n % 3 === 0) return { ok: true, file, filename, replaced: true };
+      return { ok: true, file, filename };
+    },
 
     /* ---- MySQL / SQLite SQL 生成（mock）---- */
     sqlgenSnapshot: async (payload: any) => {
@@ -1054,6 +1201,18 @@ const isTrashed = (id: string) => {
         duration: Number((payload && payload.duration) || 7000)
       }
     }),
+
+    /**
+     * 一次执行里的用例明细（**契约已冻结**，只读通道 `runs:cases`）。
+     *
+     * 入参 runId 就是 runs 集合里的记录 id（r1 / r2）。找不到就回空数组 ——
+     * 真机上也一样：没有这次执行，就没有它的用例，界面该显示空态而不是编数据。
+     */
+    runsCases: async (runId: string) => {
+      const run = (db['runs'] || []).find((r: any) => r && r.id === runId);
+      if (!run) return [];
+      return mockRunCases(run);
+    },
 
     /* ---- 代码体检（mock）---- */
     codescanCoverage: async () => ({
@@ -2161,5 +2320,25 @@ const isTrashed = (id: string) => {
     })
   };
 
+  /**
+   * 编译期契约断言（评审 A5 的护栏）。
+   *
+   * 把 mock 的 surface 赋给 `RendererApi` 类型的变量：已冻结的那几个通道
+   * （records / saveRecord / persistState / runsCases / jmxgenSave）只要形状对不上，
+   * `tsc -p tsconfig.preflight.json --noEmit` 就会在这行报错。运行期没有副作用。
+   *
+   * 为什么值得多这一行：mock 是同一份契约的 4 个副本之一，而 scripts/test-mock-coverage.cjs
+   * 用的是文本正则，只认「有没有这个名字」，不认形状 —— 名字对、返回裸数组照样能过。
+   */
+  const _mockMatchesContract: RendererApi = api;
+  void _mockMatchesContract;
+
   (window as any).api = api;
+
+  /**
+   * 返回值只给测试用（老调用忽略它，行为不变）。
+   * 拿来做一次性契约体检：`checkApiContract(installMockIfNeeded())`，
+   * 见 src/api.ts 的 checkApiContract 注释。
+   */
+  return api;
 }

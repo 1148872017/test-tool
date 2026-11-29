@@ -165,8 +165,119 @@ function seedDb(file, opts) {
   return file;
 }
 
-/** 以「外来库」的方式读一个 .db（不动 store 的内存库） */
-function readDbFile(file) {
+/**
+ * 桩 A：「每次只写一半，但一直有进展」。
+ *
+ * 这一档验的是**修法本身**：老代码 writeSync 只调一次，于是磁盘上留下半个库；
+ * 新代码 while(off<n) 会自动补齐，所以这种桩下写盘必须**成功且内容完整**。
+ */
+function installHalfWriteStub() {
+  const orig = fs.writeSync;
+  let calls = 0;
+  fs.writeSync = function (fd, buf, off, len) {
+    calls++;
+    const half = Math.max(1, Math.floor(len / 2));
+    return orig.call(fs, fd, buf, off, half);
+  };
+  return {
+    restore: () => {
+      fs.writeSync = orig;
+    },
+    calls: () => calls
+  };
+}
+
+/**
+ * 桩 B：「磁盘满」——只允许写 budget 字节，之后 writeSync 返回 0（写不动了）。
+ *
+ * 这一档验的是**失败处理**：必须抛带 code 的错误、主库一个字节不动、不留 .tmp。
+ */
+function installDiskFullStub(budget) {
+  const orig = fs.writeSync;
+  let left = Math.max(1, Math.floor(Number(budget) || 1));
+  fs.writeSync = function (fd, buf, off, len) {
+    if (left <= 0) return 0;
+    const n = Math.max(1, Math.min(len, left));
+    left -= n;
+    return orig.call(fs, fd, buf, off, n);
+  };
+  return () => {
+    fs.writeSync = orig;
+  };
+}
+
+/**
+ * 桩 C：前 n 次 writeSync 正常，之后一律返回 0（写不动）。
+ *
+ * 用途：恢复流程开始时会先 flush 一次当前库（正常写），
+ * 我们要让失败落在**候选库写盘**那一步，才能验「切库前后原子」这件事。
+ */
+function installFailAfterCalls(n) {
+  const orig = fs.writeSync;
+  let passed = 0;
+  fs.writeSync = function (fd, buf, off, len) {
+    if (passed >= n) return 0;
+    passed++;
+    return orig.call(fs, fd, buf, off, len);
+  };
+  return () => {
+    fs.writeSync = orig;
+  };
+}
+
+/**
+ * 造一个「记录很多」的库（D3 用）。
+ *
+ * 为什么直接写 sql.js 而不是循环 store.save()：
+ * 5001 条走 save() 要 5001 次 hydrate + JSON，几十秒；这里一条语句批量插，秒级。
+ */
+function seedMany(file, collection, n) {
+  const db = new SQL.Database();
+  db.run(
+    'CREATE TABLE records (id TEXT PRIMARY KEY, collection TEXT NOT NULL, title TEXT NOT NULL DEFAULT \'\', data TEXT NOT NULL DEFAULT \'{}\', tags TEXT NOT NULL DEFAULT \'\', favorite INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER NOT NULL DEFAULT 0);'
+  );
+  db.run('CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);');
+  db.run('INSERT INTO meta (k, v) VALUES (?, ?)', ['schemaVersion', JSON.stringify(REAL_VERSION)]);
+  db.run('BEGIN');
+  const stmt = db.prepare(
+    'INSERT INTO records (id, collection, title, data, tags, favorite, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  );
+  for (let i = 0; i < n; i++) {
+    stmt.run([
+      'r_many_' + i,
+      collection,
+      '记录' + i,
+      JSON.stringify({ name: '记录' + i, sql: 'select ' + i }),
+      '',
+      0,
+      1700000000000 + i,
+      1700000000000 + i,
+      0
+    ]);
+  }
+  stmt.free();
+  db.run('COMMIT');
+  fs.writeFileSync(file, Buffer.from(db.export()));
+  db.close();
+  return file;
+}
+
+/**
+ * 把一条记录的 data 改成任意原文（M3 用）：模拟半截写入 / 手工改坏的 JSON。
+ * 走 sql.js 直接改文件，不进 store —— 只有这样才能造出「库里有坏 data」的现场。
+ */
+function corruptDataRow(file, id, rawData) {
+  const db = new SQL.Database(new Uint8Array(fs.readFileSync(file)));
+  try {
+    db.run('UPDATE records SET data = ? WHERE id = ?', [rawData, id]);
+    fs.writeFileSync(file, Buffer.from(db.export()));
+  } finally {
+    db.close();
+  }
+  return file;
+}
+
+/** 以「外来库」的方式读一个 .db（不动 store 的内存库） */function readDbFile(file) {
   const db = new SQL.Database(new Uint8Array(fs.readFileSync(file)));
   try {
     const recs = [];
@@ -607,6 +718,663 @@ function readDbFile(file) {
     check('main.js：接收 store.init 的返回值', /initInfo = await store\.init\(DATA_DIR\)/.test(mainSrc));
     check('main.js：把 migration 信息写进启动日志', /storeInitSummary\(initInfo\)/.test(mainSrc) && /info\.migration/.test(mainSrc));
     check('main.js：用了备份要告诉用户', /notifyStoreInit\(initInfo\)/.test(mainSrc) && /info\.recovered/.test(mainSrc));
+  }
+
+  /* ================================================================== *
+   * 6. D1 写盘不校验短写（用「只写一半」的 writeSync 桩）
+   *
+   * 这一条盯的是最贵的事故：磁盘满 / 杀软截断时，写出来的 .tmp 是
+   * 「SQLite 语法合法但内容截断」的库，rename 上去 = 用好库换坏库且没有回滚点。
+   * 桩只写一半，断言：识别出来、主库没被覆盖、.tmp 不留在盘上、.prev 能回落。
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'd1');
+    fs.mkdirSync(dir, { recursive: true });
+    const dbFile = path.join(dir, 'data.db');
+    await store.init(dir);
+
+    /**
+     * D2：形状必须和 src/platform/api.ts 里冻结的 PersistState 对齐
+     * （lastOkAt/failedAt 用 null 表示「从没发生过」，不是 0 —— 0 会被渲染成 1970-01-01）。
+     */
+    const st0 = store.getPersistState();
+    check(
+      'D2：persistState 形状 = {ok,lastOkAt,failedAt,attempts,failures,lastError,pending}',
+      st0.ok === true &&
+        typeof st0.lastOkAt === 'number' &&
+        st0.failedAt === null &&
+        typeof st0.attempts === 'number' &&
+        typeof st0.failures === 'number' &&
+        st0.lastError === '' &&
+        st0.pending === false,
+      st0
+    );
+
+    store.save({ collection: 'sqls', data: { name: '第一代', sql: 'select 1' }, tags: [] });
+    store.persist();
+    store.save({ collection: 'sqls', data: { name: '第二代', sql: 'select 2' }, tags: [] });
+    store.persist(); // 这一次写入会把上一代轮换成 .prev
+
+    check('D1：rename 前把旧库留成 data.db.prev（不删，能回滚）', fs.existsSync(dbFile + '.prev'), dbFile + '.prev');
+    const prevInfo = readDbFile(dbFile + '.prev');
+    check(
+      'D1：.prev 是上一代**完整**库（能打开且里面是第一代）',
+      prevInfo.records.some((r) => JSON.parse(r.data).name === '第一代'),
+      prevInfo.records.map((r) => JSON.parse(r.data).name)
+    );
+
+    /** 桩 A：每次只写一半，但一直有进展 → 新代码必须循环写满（老代码会截断） */
+    const third = store.save({ collection: 'sqls', data: { name: '第三代', sql: 'select 3' }, tags: [] });
+    const half = installHalfWriteStub();
+    store.persist();
+    half.restore();
+    check('D1：每次只写一半的 writeSync 也会被循环写满（走了多次 writeSync）', half.calls() > 1, half.calls());
+    const diskThird = readDbFile(dbFile);
+    check(
+      'D1：循环写满后主库是完整库（第三代在，且能正常读出所有记录）',
+      diskThird.records.some((r) => JSON.parse(r.data).name === '第三代') && diskThird.records.length >= 3,
+      diskThird.records.map((r) => JSON.parse(r.data).name)
+    );
+
+    /** 桩 B：真的写不动了（磁盘满）→ 必须抛错、主库不动、不留 .tmp */
+    const sizeNow = fs.statSync(dbFile).size;
+    const fourth = store.save({ collection: 'sqls', data: { name: '第四代', sql: 'select 4' }, tags: [] });
+    const restoreFull = installDiskFullStub(Math.floor(sizeNow / 2));
+    let shortErr = null;
+    try {
+      store.persist();
+    } catch (e) {
+      shortErr = e;
+    }
+    restoreFull();
+
+    check('D1：写不动时抛 PERSIST_SHORT_WRITE（不是静默成功）', !!shortErr && shortErr.code === 'PERSIST_SHORT_WRITE', shortErr && shortErr.code);
+    check('D1：失败时不留 .tmp（半截文件不留在盘上）', !fs.existsSync(dbFile + '.tmp'));
+    const diskAfterShort = readDbFile(dbFile);
+    const namesAfterShort = diskAfterShort.records.map((r) => JSON.parse(r.data).name);
+    check(
+      'D1：主库没被截断的第四代覆盖（还是第三代的完整数据）',
+      namesAfterShort.indexOf('第三代') >= 0 && namesAfterShort.indexOf('第四代') < 0,
+      namesAfterShort
+    );
+    const stShort = store.getPersistState();
+    check(
+      'D2：写盘失败进 persistState（ok=false / attempts / failedAt / lastError）',
+      stShort.ok === false && stShort.attempts >= 1 && stShort.failedAt > 0 && !!stShort.lastError,
+      stShort
+    );
+    check('D2：失败时 pending=true（界面知道还有东西没落盘）', stShort.pending === true, stShort);
+
+    // 恢复写入能力 → 下一次写盘必须成功，状态回 ok（退避重试也是走这条路径）
+    store.persist();
+    const stOk = store.getPersistState();
+    check(
+      'D2：恢复后写盘成功，persistState 回 ok=true、连续失败清零（attempts 是累计值，不清零）',
+      stOk.ok === true && stOk.failures === 0 && stOk.attempts >= 2 && stOk.lastOkAt > 0,
+      stOk
+    );
+    check(
+      'D2：恢复了就真的把第四代写下去了',
+      readDbFile(dbFile).records.some((r) => JSON.parse(r.data).name === '第四代')
+    );
+    check('D1：.prev 仍留着上一次完整库（出事了能回滚）', fs.existsSync(dbFile + '.prev') && readDbFile(dbFile + '.prev').records.length >= 1);
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 7. D3 LIMIT 5000 不再被当全集
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'd3');
+    fs.mkdirSync(dir, { recursive: true });
+    const dbFile = path.join(dir, 'data.db');
+    const N = 5001; // 比 LIST_LIMIT 多一条，才验得出「截断」
+    seedMany(dbFile, 'sqls', N);
+    await store.init(dir);
+
+    const page = store.listPage('sqls');
+    check('D3：listPage().total 是**真数**（不受 LIMIT 影响）', page.total === N, page.total);
+    check('D3：items 只给前 5000 条', page.items.length === store.LIST_LIMIT, page.items.length);
+    check('D3：truncated = 被截断了（false 才代表 items 是全集）', page.truncated === true, page.truncated);
+
+    const arr = store.list('sqls');
+    check('D3：list() 仍是数组（40 处老调用方 / demo.js 不用改）', Array.isArray(arr) && arr.length === store.LIST_LIMIT, { isArray: Array.isArray(arr), len: arr.length });
+    check('D3：list().total 也是真数（元信息挂在数组上）', arr.total === N, arr.total);
+    check('D3：list().truncated 也有', arr.truncated === true, arr.truncated);
+    check('D3：元信息是非枚举的（JSON.stringify 结果和以前一模一样）', JSON.stringify(arr).indexOf('"total"') < 0 && JSON.stringify(arr).slice(0, 1) === '[');
+
+    // 过滤条件也要跟着生效（total 用的是同一条 WHERE）
+    const filtered = store.listPage('sqls', { keyword: '记录50' });
+    check('D3：带 keyword 时 total 也是过滤后的真数', filtered.total === filtered.items.length && filtered.truncated === false, {
+      total: filtered.total,
+      items: filtered.items.length
+    });
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 8. D4 / T9：每日备份「成功才写 lastBackup」，失败下次会重试
+   *
+   * T9 的原话是「lastBackup 至今零断言，一句会说谎的承诺没有测试盯着」。
+   * 这里把两条都钉住：
+   *   备份成功  → 写 lastBackup（今天已备份，不重复备份）
+   *   备份失败  → **不写**，并且下一次 tick 会真的重试（不是永远放弃）
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'daily');
+    fs.mkdirSync(dir, { recursive: true });
+    const today = new Date().toISOString().slice(0, 10);
+    const daily = () => fs.readdirSync(path.join(dir, 'backups')).filter((f) => /^data-\d{4}-\d{2}-\d{2}/.test(f));
+
+    const info = await store.init(dir);
+    check('T9：init 成功备份后写了 lastBackup（今天已备份）', store.getMeta('lastBackup') === today, store.getMeta('lastBackup'));
+    check('T9：init 返回的 backupFile 真的存在', !!info.backupFile && fs.existsSync(info.backupFile), info.backupFile);
+    check('D4：启动时已装上每小时巡检定时器（不再只在启动跑一次）', typeof store.dailyBackupTick === 'function');
+
+    // 备份失败桩：copyFileSync 直接抛（等价于 backups 目录只读 / 磁盘满）
+    const origCopy = fs.copyFileSync;
+    store.setMeta('lastBackup', null); // 模拟「今天还没备份」
+    const before = daily().length;
+    fs.copyFileSync = () => {
+      const e = new Error('EPERM: 备份目录不可写（测试桩）');
+      e.code = 'EPERM';
+      throw e;
+    };
+    const failedTick = store.dailyBackupTick();
+    fs.copyFileSync = origCopy;
+
+    check('T9：备份失败时 tick 报 ok=false', failedTick && failedTick.ok === false, failedTick);
+    check('T9：备份失败**不写** lastBackup（不会假装今天备份过）', store.getMeta('lastBackup') === null, store.getMeta('lastBackup'));
+    check('T9：备份失败时确实没有新备份文件', daily().length === before, daily().length);
+
+    const retryTick = store.dailyBackupTick();
+    check('T9：下一次巡检会重试并成功（不是永远放弃）', retryTick && retryTick.ok === true && !!retryTick.file && fs.existsSync(retryTick.file), retryTick);
+    check('T9：重试成功后 lastBackup 才写上', store.getMeta('lastBackup') === today, store.getMeta('lastBackup'));
+    check('D4：同一天再 tick 不重复备份（already-today）', store.dailyBackupTick().skipped === 'already-today');
+
+    /* ---- D5：backup:now 必须先 flush 未决写入 ---- */
+    store.save({ collection: 'sqls', data: { name: '刚保存还没落盘', sql: 'select 9' }, tags: [] });
+    check(
+      'D5：save 之后磁盘上确实还没有这条（400ms 防抖没到）',
+      !readDbFile(path.join(dir, 'data.db')).records.some((r) => JSON.parse(r.data).name === '刚保存还没落盘')
+    );
+    const flushed = store.flushPersist();
+    check('D5：flushPersist 成功', flushed.ok === true, flushed);
+    check(
+      'D5：flush 之后磁盘上有了这条',
+      readDbFile(path.join(dir, 'data.db')).records.some((r) => JSON.parse(r.data).name === '刚保存还没落盘')
+    );
+    const bkFile = store.backup();
+    check('D5：backup:now 的产物包含调用前最后一次保存（备份不再是 400ms 前的快照）', !!bkFile && readDbFile(bkFile).records.some((r) => JSON.parse(r.data).name === '刚保存还没落盘'), bkFile);
+
+    /* ---- D6：data-before-* / data-corrupt-* 有界 ---- */
+    const backupsDir = path.join(dir, 'backups');
+    for (let i = 0; i < 15; i++) {
+      fs.writeFileSync(path.join(backupsDir, 'data-before-restore-2020-01-01-00-00-' + String(i).padStart(2, '0') + '.db'), 'x');
+    }
+    for (let i = 0; i < 12; i++) {
+      fs.writeFileSync(path.join(backupsDir, 'data-corrupt-2020-01-01-00-00-' + String(i).padStart(2, '0') + '.db'), 'x');
+    }
+    store.pruneSafetyBackups();
+    const countPrefix = (p) => fs.readdirSync(backupsDir).filter((f) => f.indexOf(p) === 0 && f.endsWith('.db')).length;
+    check('D6：data-before-* 收到 10 份（以前永不清理、无界增长）', countPrefix('data-before-') === 10, countPrefix('data-before-'));
+    check('D6：data-corrupt-* 收到 10 份', countPrefix('data-corrupt-') === 10, countPrefix('data-corrupt-'));
+    check('D6：每日备份不受安全副本策略影响', countPrefix('data-') - countPrefix('data-before-') - countPrefix('data-corrupt-') >= 1);
+
+    const cleared = store.clearBackups();
+    check(
+      'D6：clearBackups 是「清空整个备份目录」，并把安全副本一起算进计数（语义写清）',
+      cleared.removed >= 20 && cleared.safety >= 20 && cleared.daily >= 1,
+      cleared
+    );
+    check('D6：清完备份目录里没有 .db 了', fs.readdirSync(backupsDir).filter((f) => /\.db(\.tmp)?$/.test(f)).length === 0);
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 9. T10 clearLocalData 的计时器竞态
+   *
+   * 代码里自己写着「这是这块最容易出的事故」：清库之后，一个迟到的写盘
+   * 把内存里的旧数据又写回磁盘 → 界面上「清空了又自己回来」。
+   * 现在有两条迟到路径都要测：400ms 防抖 和 写盘失败的退避重试。
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'clear-race');
+    fs.mkdirSync(dir, { recursive: true });
+    await store.init(dir);
+    store.save({ collection: 'sqls', data: { name: '清库前的旧数据', sql: 'select 1' }, tags: [] });
+    const res = store.clearLocalData();
+    check('T10：清库返回删掉的数据库文件', Array.isArray(res.removed) && res.removed.length >= 1, res);
+    check('T10：清库后 pending 立刻归零（没有未决写盘）', store.getPersistState().pending === false, store.getPersistState());
+    await sleep(700); // 等过 400ms 防抖窗口
+    check('T10：过了防抖窗口，旧数据没有自己回来（内存）', store.listPage('sqls').total === 0, store.listPage('sqls').total);
+    check('T10：过了防抖窗口，旧数据没有自己回来（磁盘）', readDbFile(path.join(dir, 'data.db')).records.length === 0);
+
+    // 第二条迟到路径：写盘失败排了个 1s 的退避重试，清库必须把它也取消
+    const sizeNow2 = fs.statSync(path.join(dir, 'data.db')).size;
+    store.save({ collection: 'sqls', data: { name: '会失败的一代', sql: 'select 2' }, tags: [] });
+    const restoreFull2 = installDiskFullStub(Math.floor(sizeNow2 / 2));
+    let perr = null;
+    try {
+      store.persist();
+    } catch (e) {
+      perr = e;
+    }
+    restoreFull2();
+    check('T10：先造出一次写盘失败（退避重试定时器已排上）', !!perr && store.getPersistState().ok === false, perr && perr.code);
+    store.clearLocalData();
+    await sleep(1300); // 超过 1s 的第一档退避
+    check('T10：清库会取消退避重试，旧数据不会被迟到写盘写回来', store.listPage('sqls').total === 0 && readDbFile(path.join(dir, 'data.db')).records.length === 0, store.listPage('sqls').total);
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 10. D7 restoreFrom：失败时内存与磁盘**必须一致**（要么全成，要么都没动）
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'd7');
+    fs.mkdirSync(dir, { recursive: true });
+    const dbFile = path.join(dir, 'data.db');
+    seedDb(dbFile, { version: REAL_VERSION, records: [{ id: 'old-A', collection: 'sqls', title: '旧库记录', data: { name: '旧库记录', sql: 'select 1' } }] });
+    await store.init(dir);
+    check('D7 前置：旧库读得到', !!store.get('old-A'));
+
+    const foreign = path.join(tmpRoot, 'd7-foreign.db');
+    seedDb(foreign, { version: REAL_VERSION, records: [{ id: 'new-B', collection: 'sqls', title: '新库记录', data: { name: '新库记录', sql: 'select 2' } }] });
+
+    // 让**候选库写盘**那一步失败（恢复开始时的 flush 放行）：必须变成「什么都没发生」
+    const restoreFull3 = installFailAfterCalls(1);
+    let rerr = null;
+    try {
+      store.restoreFrom(foreign);
+    } catch (e) {
+      rerr = e;
+    }
+    restoreFull3();
+
+    check('D7：写盘失败 → 抛 RESTORE_PERSIST_FAILED（不是「已装上」）', !!rerr && rerr.code === 'RESTORE_PERSIST_FAILED', rerr && rerr.code);
+    check('D7：内存库仍是旧库（没有内存新盘旧）', !!store.get('old-A') && !store.get('new-B'));
+    check('D7：磁盘上也仍是旧库', readDbFile(dbFile).records.some((r) => r.id === 'old-A') && !readDbFile(dbFile).records.some((r) => r.id === 'new-B'));
+
+    // 恢复写盘能力后，同一份外来库必须能成功装上（说明失败只是写盘那次）
+    const okAgain = store.restoreFrom(foreign);
+    check('D7：写盘恢复后能正常恢复（内存换新库）', !!okAgain && !!store.get('new-B') && !store.get('old-A'), okAgain && okAgain.fromVersion);
+    check('D7：磁盘上也是新库（两边一致）', readDbFile(dbFile).records.some((r) => r.id === 'new-B'));
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 11. M3 一条坏 data 不能让关键字搜索整表挂
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'm3');
+    fs.mkdirSync(dir, { recursive: true });
+    const dbFile = path.join(dir, 'data.db');
+    seedDb(dbFile, {
+      version: REAL_VERSION,
+      records: [
+        { id: 'good-1', collection: 'sites', title: '好站点', data: { name: '好站点', url: 'https://good.test.local', accounts: [] } },
+        { id: 'bad-1', collection: 'sites', title: '坏行', data: { name: '坏行', accounts: [] } }
+      ]
+    });
+    // 把其中一条的 data 改成非法 JSON（模拟半截写入 / 手工改坏）
+    corruptDataRow(dbFile, 'bad-1', '"not-json{{{');
+    await store.init(dir);
+    check('M3：坏 data 的行还在库里（不删用户数据）', !!store.get('bad-1'));
+
+    let serr = null;
+    let page = null;
+    try {
+      // sites 的搜索表达式里有 json_set（密码字段置空），旧实现遇到坏 JSON 直接抛 malformed JSON
+      page = store.listPage('sites', { keyword: 'good.test.local' });
+    } catch (e) {
+      serr = e;
+    }
+    check('M3：有关键字搜索不再因坏行抛错', !serr, serr && serr.message);
+    check('M3：好行照常搜得到', !!page && page.items.some((r) => r.id === 'good-1'), page && page.items.map((r) => r.id));
+    let noThrow = true;
+    try {
+      store.listPage('sites', { keyword: 'accounts' });
+    } catch (e) {
+      noThrow = false;
+    }
+    check('M3：搜密码字段名也不炸（坏行走退化的原文匹配）', noThrow);
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 12. M8 save() 不再静默新建 / 不再跨集合改错记录；D10 乐观锁；D12 导入
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'm8');
+    fs.mkdirSync(dir, { recursive: true });
+    await store.init(dir);
+    const a = store.save({ collection: 'sqls', data: { name: 'A', sql: 'select 1' }, tags: [] });
+
+    /* ---- M8-1：传了不存在的 id ---- */
+    let e1 = null;
+    try {
+      store.save({ id: 'r_does_not_exist', collection: 'sqls', data: { name: '幽灵' }, tags: [] });
+    } catch (e) {
+      e1 = e;
+    }
+    check('M8：传了库里没有的 id → RECORD_NOT_FOUND（不再静默新建）', !!e1 && e1.code === 'RECORD_NOT_FOUND', e1 && e1.code);
+    check('M8：也没有偷偷用这个 id 建一条', store.get('r_does_not_exist') === null);
+
+    const created = store.save({ id: 'r_keep_id', collection: 'sqls', data: { name: '保 id 新建' }, tags: [], allowCreate: true });
+    check('M8：allowCreate:true 时才按给定 id 新建（importAll 保 id 靠它）', !!created && created.id === 'r_keep_id', created && created.id);
+
+    /* ---- M8-2：id 跨集合 ---- */
+    let e2 = null;
+    try {
+      store.save({ id: a.id, collection: 'sites', data: { name: '错集合' }, tags: [] });
+    } catch (e) {
+      e2 = e;
+    }
+    check('M8：id 属于别的集合 → COLLECTION_MISMATCH', !!e2 && e2.code === 'COLLECTION_MISMATCH', e2 && e2.code);
+    check('M8：被拒绝时原记录一个字节都没动', store.get(a.id).data.name === 'A', store.get(a.id).data);
+
+    /* ---- D10：乐观锁 ---- */
+    const fresh = store.get(a.id);
+    const first = store.save({ id: a.id, collection: 'sqls', data: { name: 'A2' }, tags: [], baseUpdatedAt: fresh.updated_at });
+    check('D10：baseUpdatedAt 与库里一致 → 正常保存', !!first && first.data.name === 'A2', first && first.data);
+    const conflict = store.save({ id: a.id, collection: 'sqls', data: { name: 'A3' }, tags: [], baseUpdatedAt: fresh.updated_at });
+    check('D10：baseUpdatedAt 过期 → 返回 conflict:true + current', !!conflict && conflict.conflict === true && !!conflict.current, conflict && Object.keys(conflict));
+    check('D10：冲突时把库里当前的值给回去（界面能展示差异）', conflict.current.data.name === 'A2', conflict.current.data);
+    check('D10：冲突时没有写库', store.get(a.id).data.name === 'A2');
+    const noBase = store.save({ id: a.id, collection: 'sqls', data: { name: 'A4' }, tags: [] });
+    check('D10：不传 baseUpdatedAt = 保持旧行为（向后兼容）', !!noBase && noBase.data.name === 'A4', noBase && noBase.data);
+
+    /* ---- D12：导入去重 + 原子性 ---- */
+    const payload = {
+      records: [
+        { collection: 'sqls', data: { name: '导入甲', sql: 'select 1' } },
+        { collection: 'sqls', data: { name: '导入乙', sql: 'select 2' } }
+      ]
+    };
+    const beforeCount = store.listPage('sqls').total;
+    const imp1 = store.importAll(payload, null);
+    check('D12：首次导入 2 条、没有判重命中', imp1.imported === 2 && imp1.duplicated === 0, imp1);
+    check('D12：库里真的多了 2 条', store.listPage('sqls').total === beforeCount + 2, store.listPage('sqls').total);
+
+    const imp2 = store.importAll(payload, null);
+    check('D12：同一份文件再导一次不再翻倍（duplicated=2）', imp2.duplicated === 2 && imp2.imported === 2, imp2);
+    check('D12：库里条数没变（这是「重复导入翻倍」的根治）', store.listPage('sqls').total === beforeCount + 2, store.listPage('sqls').total);
+
+    // 原子性：中途抛错必须整份回滚（用循环引用造一个必然失败的条目）
+    const circular = {};
+    circular.self = circular;
+    const badPayload = {
+      records: [
+        { collection: 'sqls', data: { name: '会被回滚的第一条', sql: 'select 1' } },
+        { collection: 'sqls', data: { name: '循环引用', circular } }
+      ]
+    };
+    const beforeBad = store.listPage('sqls').total;
+    let e3 = null;
+    try {
+      store.importAll(badPayload, null);
+    } catch (e) {
+      e3 = e;
+    }
+    check('D12：中途失败 → 抛 IMPORT_FAILED（带 code）', !!e3 && e3.code === 'IMPORT_FAILED', e3 && e3.code);
+    check('D12：失败后库里没有留下半份数据（事务回滚）', store.listPage('sqls').total === beforeBad, store.listPage('sqls').total);
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 13. D8 版本降级保护（旧程序不许打开新库）
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'd8');
+    fs.mkdirSync(dir, { recursive: true });
+    const dbFile = path.join(dir, 'data.db');
+    seedDb(dbFile, { version: REAL_VERSION + 5, records: [{ id: 'future-1', collection: 'sqls', title: '未来版记录', data: { name: '未来版记录' } }] });
+    const before = fs.readFileSync(dbFile);
+    let e = null;
+    try {
+      await store.init(dir);
+    } catch (err) {
+      e = err;
+    }
+    check('D8：库的结构版本比程序新 → DB_VERSION_TOO_NEW（带 code）', !!e && e.code === 'DB_VERSION_TOO_NEW', e && e.code);
+    check('D8：报错文案说清「启动已中止、数据没动、去升级程序」', !!e && /升级/.test(e.message) && /中止/.test(e.message) && /没有任何改动/.test(e.message), e && e.message);
+    check('D8：磁盘上的库一个字节都没被写', fs.readFileSync(dbFile).equals(before));
+    check('D8：启动被拦住时把 pid 锁放掉了（不留垃圾锁）', !fs.existsSync(path.join(dir, 'data.db.lock')));
+  }
+
+  /* ================================================================== *
+   * 14. D13 并发写保护（数据目录 pid 锁）
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'lock');
+    fs.mkdirSync(dir, { recursive: true });
+    const lockFile = path.join(dir, 'data.db.lock');
+    await store.init(dir);
+    check('D13：init 后写了 pid 锁（pid + 启动时间）', (() => {
+      if (!fs.existsSync(lockFile)) return false;
+      const info = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      return Number(info.pid) === process.pid && Number(info.startedAt) > 0;
+    })(), fs.existsSync(lockFile) && fs.readFileSync(lockFile, 'utf8'));
+    check('D13：store.hasLock() 报持锁', store.hasLock() === true);
+    store.close();
+    check('D13：close 之后锁被放掉（下次启动不被自己挡住）', !fs.existsSync(lockFile));
+
+    // 陈旧锁（pid 已死）→ 直接接管
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: 999999, startedAt: 1, touchedAt: 1 }));
+    const info = await store.init(dir);
+    check('D13：陈旧锁（进程已死）视为可接管，能正常启动', !!info && store.hasLock() === true, info && info.locked);
+
+    // 活锁（另一个活着的 pid）→ DB_LOCKED
+    const other = process.ppid || 0;
+    if (other > 0) {
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: other, startedAt: Date.now(), touchedAt: Date.now() }));
+      let le = null;
+      try {
+        await store.init(dir);
+      } catch (err) {
+        le = err;
+      }
+      check('D13：目录被另一个活进程占着 → DB_LOCKED（带 code）', !!le && le.code === 'DB_LOCKED', le && le.code);
+      check('D13：DB_LOCKED 的文案点名了占用 pid 和锁文件位置', !!le && String(le.message).indexOf(String(other)) >= 0 && String(le.message).indexOf('data.db.lock') >= 0, le && le.message);
+      fs.unlinkSync(lockFile);
+    }
+  }
+
+  /* ================================================================== *
+   * 15. D11：persist() 在事务里必须被**明确拒绝**（不是靠注释约定）
+   *
+   * 背景（评审报告 D11）：sql.js 在事务里 export() 会抛
+   * 「Unable to export: SQLite is busy or locked...」，既没 code 也说不清源头，
+   * 而 Database 上根本没有 inTransaction 属性（实测 undefined）。
+   * 现在 store 自己记账，persist() 在事务里直接抛 PERSIST_IN_TRANSACTION。
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'd11');
+    fs.mkdirSync(dir, { recursive: true });
+    await store.init(dir);
+    store.save({ collection: 'sqls', data: { name: 'D11 事务外' }, tags: [] });
+
+    check(
+      'D11：store 暴露事务原语（withTransaction / inTransaction）',
+      typeof store.withTransaction === 'function' && typeof store.inTransaction === 'function'
+    );
+    check('D11：事务外 inTransaction() = false', store.inTransaction() === false);
+
+    let inTxFlag = null;
+    let persistErr = null;
+    try {
+      store.withTransaction(() => {
+        inTxFlag = store.inTransaction();
+        // 事务里先做一次真实写入：它必须跟着回滚一起消失
+        store.save({ collection: 'sqls', data: { name: '事务里写的（应回滚）' }, tags: [] });
+        store.persist(); // ← 这一行就是 D11 要钉住的语义
+      });
+    } catch (e) {
+      persistErr = e;
+    }
+
+    check('D11：事务里 inTransaction() = true', inTxFlag === true, inTxFlag);
+    check(
+      'D11：事务里调 persist() → 抛 PERSIST_IN_TRANSACTION（带 code）',
+      !!persistErr && persistErr.code === 'PERSIST_IN_TRANSACTION',
+      persistErr && (persistErr.code || String(persistErr.message))
+    );
+    check(
+      'D11：错误文案说清「不能在事务里导出整库」',
+      !!persistErr && /persist\(\)/.test(String(persistErr.message)) && /事务/.test(String(persistErr.message)),
+      persistErr && persistErr.message
+    );
+    check(
+      'D11：被拒后整笔事务回滚（事务里那条没落库）',
+      !store.list('sqls').some((r) => r.data.name === '事务里写的（应回滚）'),
+      store.list('sqls').map((r) => r.data.name)
+    );
+    check('D11：回滚后 inTransaction() 回到 false（账本没漏）', store.inTransaction() === false);
+    check(
+      'D11：这次拒绝没有污染写盘状态（不是磁盘故障，不该报「写盘失败」）',
+      store.getPersistState().lastError === '' || store.getPersistState().ok === true,
+      store.getPersistState()
+    );
+
+    let persistOk = true;
+    try {
+      store.persist();
+    } catch (e) {
+      persistOk = false;
+    }
+    check('D11：事务外 persist 照常能写盘（没把写盘弄坏）', persistOk);
+
+    store.withTransaction(() => store.save({ collection: 'sqls', data: { name: 'D11 事务提交' }, tags: [] }));
+    check('D11：正常事务提交后数据在（事务不是假动作）', store.list('sqls').some((r) => r.data.name === 'D11 事务提交'));
+
+    // 嵌套事务：内层跟随外层，不该抛「cannot start a transaction within a transaction」
+    let nestErr = null;
+    try {
+      store.withTransaction(() => {
+        store.withTransaction(() => store.save({ collection: 'sqls', data: { name: '嵌套事务' }, tags: [] }));
+        store.persist(); // 内层出来了但外层还没提交 → 仍然要拒
+      });
+    } catch (e) {
+      nestErr = e;
+    }
+    check('D11：嵌套事务不炸（内层跟随外层），但里层出来仍不许 persist', !!nestErr && nestErr.code === 'PERSIST_IN_TRANSACTION', nestErr && nestErr.code);
+    check('D11：嵌套事务回滚后那条也没落库', !store.list('sqls').some((r) => r.data.name === '嵌套事务'));
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 16. data:import 的失败路径（评审报告 §3.3 P2）
+   *
+   * 原来的问题：读文件没有 try/catch、没有大小上限、坏 JSON 只说「不合法」。
+   * 现在三条都要给**带 code 的中文失败结果**，并且超限时指出上限与替代做法。
+   * 这里直接接 ipc-records 的 handler（桩 dialog 给文件路径），不启动 main.js。
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'import');
+    fs.mkdirSync(dir, { recursive: true });
+    await store.init(dir);
+
+    const ipcRecords = require(path.join(proj, 'electron', 'ipc', 'ipc-records.js'));
+    const LIMIT = ipcRecords.IMPORT_MAX_BYTES;
+    check('data:import：上限写成常量并导出（64 MB，测试与界面共用同一个数）', LIMIT === 64 * 1024 * 1024, LIMIT);
+
+    const importHandlers = {};
+    const picked = { file: '' };
+    ipcRecords.register({
+      handle: (ch, fn) => {
+        importHandlers[ch] = fn;
+      },
+      dialog: {
+        showOpenDialog: async () => ({ canceled: false, filePaths: [picked.file] }),
+        showSaveDialog: async () => ({ canceled: true })
+      },
+      shell: { openPath: async () => '' },
+      app: { getPath: () => dir },
+      store,
+      path,
+      fs,
+      getWindow: () => null,
+      getSettings: () => ({}),
+      loadSettings: () => {},
+      publicSettings: () => ({}),
+      assertUnlocked: () => {},
+      assertPathIn: () => null,
+      rememberPicked: () => {},
+      isLocked: () => false
+    });
+    const importFile = (f) => {
+      picked.file = f;
+      return importHandlers['data:import']({}, { collection: null });
+    };
+    const beforeTotal = store.listPage('sqls').total;
+
+    /* ---- ① 文件不存在 ---- */
+    const missing = await importFile(path.join(dir, '没有这个文件-' + Date.now() + '.json'));
+    check('data:import：文件不存在 → {ok:false, code:IMPORT_READ_FAILED}（不再裸抛）', !!(missing && missing.ok === false && missing.code === 'IMPORT_READ_FAILED'), missing);
+    check('data:import：读不到时的文案是中文且点了原因', /读不到/.test(String(missing && missing.message)) && /移动|删除/.test(String(missing && missing.message)), missing && missing.message);
+
+    /* ---- ② 超过 64 MB ---- */
+    const big = path.join(dir, '超大.json');
+    fs.writeFileSync(big, '');
+    // 稀疏文件：体积确实超限，又不真的占 64 MB 磁盘
+    fs.truncateSync(big, LIMIT + 1);
+    const tooBig = await importFile(big);
+    check('data:import：超过 64 MB → code=IMPORT_TOO_LARGE', !!(tooBig && tooBig.ok === false && tooBig.code === 'IMPORT_TOO_LARGE'), tooBig && tooBig.code);
+    check(
+      'data:import：超限文案给出中文原因 + 上限数字',
+      /超过导入上限 64 MB/.test(String(tooBig && tooBig.message)) && /内存/.test(String(tooBig && tooBig.message)),
+      tooBig && tooBig.message
+    );
+    check('data:import：超限时没读没写（库里一条都没多）', store.listPage('sqls').total === beforeTotal, store.listPage('sqls').total);
+
+    /* ---- ③ 坏 JSON（要能指到大致位置）---- */
+    const badJson = path.join(dir, '坏JSON.json');
+    fs.writeFileSync(badJson, '{\n  "records": [\n    {"collection": "sqls",}\n  ]\n}', 'utf8');
+    const bad = await importFile(badJson);
+    check('data:import：坏 JSON → code=IMPORT_BAD_JSON', !!(bad && bad.ok === false && bad.code === 'IMPORT_BAD_JSON'), bad && bad.code);
+    check(
+      'data:import：坏 JSON 指出大致位置（第 3 行）',
+      /第 3 行第 \d+ 列/.test(String(bad && bad.message)),
+      bad && bad.message
+    );
+    check('data:import：坏 JSON 的文案带一段出错位置的原文', /原文：/.test(String(bad && bad.message)), bad && bad.message);
+    check('data:import：坏 JSON 没有往库里写半份数据', store.listPage('sqls').total === beforeTotal, store.listPage('sqls').total);
+
+    /* ---- ④ 加固不能把正常路径拦死 ---- */
+    const good = path.join(dir, '正常.json');
+    fs.writeFileSync(
+      good,
+      JSON.stringify({ records: [{ collection: 'sqls', data: { name: '导入正常甲', sql: 'select 1' } }] }),
+      'utf8'
+    );
+    const goodRes = await importFile(good);
+    check('data:import：正常小文件照样导入成功（加固没把功能拦死）', !!(goodRes && goodRes.ok === true && goodRes.imported === 1), goodRes);
+    check('data:import：正常路径确实写进了库', store.listPage('sqls').total === beforeTotal + 1, store.listPage('sqls').total);
+
+    /* ---- ⑤ 位置解析的纯函数自检（老 Node 只给 position 时也要能算行列）---- */
+    check(
+      'data:import：jsonErrorPosition 能把 position 翻成行列',
+      /第 1 行第 8 列/.test(ipcRecords.jsonErrorPosition(new Error('Expected property name in JSON at position 7'), '{"a":1,}')),
+      ipcRecords.jsonErrorPosition(new Error('Expected property name in JSON at position 7'), '{"a":1,}')
+    );
+    check(
+      'data:import：定位不到时不编造位置（返回空串）',
+      ipcRecords.jsonErrorPosition(new Error('Unexpected end of JSON input'), '{"a"') === '',
+      ipcRecords.jsonErrorPosition(new Error('Unexpected end of JSON input'), '{"a"')
+    );
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 17. 收尾：把库重新开到可用状态（前面的失败用例会把 db 置空）
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'final');
+    fs.mkdirSync(dir, { recursive: true });
+    const info = await store.init(dir);
+    check('收尾：失败用例之后仍能正常 init（db 没被弄坏）', !!info && !!store.listPage('sqls'));
+    store.close();
   }
 
   /* ---- 汇总 ---- */

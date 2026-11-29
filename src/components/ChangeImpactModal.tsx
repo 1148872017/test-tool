@@ -1,6 +1,7 @@
 import React from 'react';
 import { Modal, Button, Tag } from 'antd';
 import { FileTextOutlined } from '@ant-design/icons';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   data: any;
@@ -16,7 +17,21 @@ const fmtTime = (ms: number) => {
 };
 
 /**
- * 变更影响面：接口结构变了 → 哪些已关联的用例可能需要重跑。
+ * 可点击容器的键盘通道（Enter / Space 等同点击），和 Sidebar / CasePage 同一套配方。
+ *
+ * 不换 `<button>`：`.impact-case` 只按 div 写过样式（没有按钮复位），styles.css 也不归本文件改。
+ * 换 button 会多出浏览器默认灰底 + 边框；行内复位又会盖掉 `.impact-case:hover` 的背景。
+ * 这里只补「能聚焦 + 能用键盘激活」，语义与视觉都不动。
+ */
+function activateOnEnterSpace(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    // Space 不 preventDefault 会顺手滚动弹窗内容
+    e.preventDefault();
+    run();
+  }
+}
+
+/** 变更影响面：接口结构变了 → 哪些已关联的用例可能需要重跑。
  * 只给线索，不当工单：没有关联用例的接口就写「还没挂用例」，不催。
  */
 export default function ChangeImpactModal({ data, open, onClose, onOpenCase }: Props) {
@@ -27,7 +42,7 @@ export default function ChangeImpactModal({ data, open, onClose, onOpenCase }: P
     <Modal
       open={open}
       onCancel={onClose}
-      width={640}
+      width={DIALOG_W.md}
       title="接口变了，这些用例可能要重跑"
       footer={[
         <Button key="ok" type="primary" onClick={onClose}>
@@ -70,20 +85,27 @@ export default function ChangeImpactModal({ data, open, onClose, onOpenCase }: P
                 </div>
                 {c.cases && c.cases.length ? (
                   <div className="impact-cases">
-                    {c.cases.map((k: any) => (
-                      <div
-                        className="impact-case"
-                        key={k.filePath + '\u0001' + k.caseTitle}
-                        onClick={() => {
-                          if (onOpenCase) onOpenCase(k.filePath, k.caseTitle);
-                          onClose();
-                        }}
-                      >
-                        <FileTextOutlined className="impact-case-icon" />
-                        <span className="impact-case-title">{k.caseTitle}</span>
-                        <span className="impact-case-file muted mono">{k.filePath}</span>
-                      </div>
-                    ))}
+                    {c.cases.map((k: any) => {
+                      const openCase = () => {
+                        if (onOpenCase) onOpenCase(k.filePath, k.caseTitle);
+                        onClose();
+                      };
+                      return (
+                        <div
+                          className="impact-case"
+                          key={k.filePath + '\u0001' + k.caseTitle}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`打开用例：${k.caseTitle}`}
+                          onClick={openCase}
+                          onKeyDown={(e) => activateOnEnterSpace(e, openCase)}
+                        >
+                          <FileTextOutlined className="impact-case-icon" />
+                          <span className="impact-case-title">{k.caseTitle}</span>
+                          <span className="impact-case-file muted mono">{k.filePath}</span>
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="impact-empty muted">还没挂用例 —— 想管起来就去这条接口的详情里「关联用例」</div>

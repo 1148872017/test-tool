@@ -176,7 +176,75 @@ check('页面有快照/清理/还原', /snapshot/.test(pageSrc) && /cleanup/.tes
 const collections = require('../shared/collections.js');
 check('TOOLS 有脚本生成', collections.TOOLS.some((t) => t.key === 'scriptgen'), collections.TOOLS.map((t) => t.key));
 const appSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'App.tsx'), 'utf8');
-check('App 有 scriptgen 路由', /route\.key === 'scriptgen'/.test(appSrc), 'no route');
+
+/* ============================================================
+ * App.tsx 落点检查（评审 §4.6 S4）
+ *
+ * 旧断言：/route\.key === 'scriptgen'/ —— 守的约定是「侧栏点『脚本生成』，
+ * 主内容区真的渲染出页面」，不是「源码里必须写这个表达式」。
+ * 改造后路由是「判别联合 + 一处 switch + toolPages 映射表 + <PageMissing> 兜底」，
+ * 同一个 key 现在落在两处：TOOL_KEYS 里声明它是工具页、toolPages 里给出组件。
+ * 所以这里按「key → 落点」去读；以后再换渲染结构，只要这条约定还在，断言就还站得住。
+ * 反过来，**不能**为了让断言变绿去把 switch 改回三元表达式 —— 那是把改造退回去。
+ * ============================================================ */
+
+/** 从 head 之后第一个括号开始、括号配平的那一段（跳过字符串与注释）；用来读映射表 / 数组 */
+function balancedBlock(src, head) {
+  const at = src.indexOf(head);
+  if (at < 0) return '';
+  const rel = src.slice(at).search(/[[{]/);
+  if (rel < 0) return '';
+  const start = at + rel;
+  const stack = [];
+  for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      for (i++; i < src.length; i++) {
+        if (src[i] === '\\') {
+          i++;
+          continue;
+        }
+        if (src[i] === ch) break;
+      }
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      stack.push(ch === '[' ? ']' : '}');
+      continue;
+    }
+    if (ch === ']' || ch === '}') {
+      stack.pop();
+      if (!stack.length) return src.slice(start, i + 1);
+    }
+  }
+  return '';
+}
+
+/**
+ * 工具页落点：TOOL_KEYS 里有这个 key **且** toolPages 里有 `key: () => <页面/>`。
+ * 缺任何一半，运行期都会走到 <PageMissing>（评审 §3.6 A7 要挡的正是「点了空白」）。
+ */
+function appToolPageLanded(src, key) {
+  const keys = balancedBlock(src, 'const TOOL_KEYS');
+  const pages = balancedBlock(src, 'const toolPages');
+  const inKeys = new RegExp("'" + key + "'").test(keys);
+  const inPages = new RegExp('(^|[\\s{,])' + key + '\\s*:\\s*\\(\\s*\\)\\s*=>').test(pages);
+  return !!(keys && pages && inKeys && inPages);
+}
+
+check('App 有 scriptgen 落点（TOOL_KEYS + toolPages）', appToolPageLanded(appSrc, 'scriptgen'), { toolKeys: !!balancedBlock(appSrc, 'const TOOL_KEYS'), toolPages: !!balancedBlock(appSrc, 'const toolPages') });
 
 const failed = results.filter((r) => !r.ok);
 console.log('===== 脚本生成测试 =====');

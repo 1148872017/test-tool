@@ -109,7 +109,11 @@ export default function OptionEditor({ only }: Props = {}) {
    */
   const countUsage = async (collection: string, field: string, value: string) => {
     try {
-      const rows: any[] = (await api.records(collection)) || [];
+      const res: any = await api.records(collection);
+      // records:list 的回包已经从裸数组改成 { items, total, truncated }（见 platform/api.ts 的
+      // ListResult 说明），但全仓还在逐个文件收口：预览的 mock 与没升级的主进程仍可能回数组。
+      // 这里两种形状都认 —— 只数「有多少条还在用」，拿不到 items 就当 0，不让计数失败拖垮删选项。
+      const rows: any[] = Array.isArray(res) ? res : res && Array.isArray(res.items) ? res.items : [];
       let n = 0;
       for (const r of rows) {
         const data = (r && r.data) || {};

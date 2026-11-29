@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Select, Button, Input, Tag, Space, Segmented, Empty, Tooltip } from 'antd';
+import { Select, Button, Input, Tag, Space, Segmented, Tooltip } from 'antd';
 import {
   CodeOutlined,
   SaveOutlined,
@@ -10,6 +10,9 @@ import {
 } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
+import StateEmpty from '../components/states/StateEmpty';
+import StateError from '../components/states/StateError';
+import LoadingRows from '../components/states/LoadingRows';
 import {
   parseElements,
   LOCATOR_MODE_OPTIONS,
@@ -22,71 +25,130 @@ import {
   type PageElement
 } from '../components/PageElementsEditor';
 import { previewLocatorCode } from '../../shared/locatorModes';
+/**
+ * Java 包名规则（M5）：**和生成器 / uiStepGen 同一个模块**。
+ * 以前这里是一份手抄副本，靠断言逐项对账防漂；现在规则搬到了零依赖的
+ * shared/javaPackage.js（ejs 不在里面，渲染包不会因为 import 它而带上 fs）。
+ */
+import {
+  javaPackageOf,
+  JAVA_DEFAULT_PACKAGES
+} from '../../shared/javaPackage';
 import { takeFlowHandoff } from '../features/flows/handoff';
+/** 只借类型：`import type` 编译期就被抹掉，不会在桩环境里多出一条 require */
+import type { CodegenHandoff } from '../features/codegen/handoff';
 
-/**
- * 积木面板用「受保护的 require」加载，而不是写在顶部的静态 import。
+/* ============================================================
+ * 页面依赖：一律静态 import（评审 §3.6 A6）
+ * ============================================================
+ * 以前积木面板 / 代码块 / 页头 / 交接钩子全靠 7 处 `try { require(...) } catch {}` 兜着，
+ * 理由是 scripts/test-elements.cjs 白名单 require 桩没登记它们，静态 import 会让那个套件
+ * 在**载入阶段**崩掉。等于「为了让测试能加载页面，牺牲正常依赖关系」，代价是：
+ *   · 打包后万一模块真缺了，运行时静默吞掉，页面渲染出一块空白，谁也不报错；
+ *   · 「模块到底在不在」这件事在运行时变成了薛定谔的，排障只能靠猜。
+ * 依赖关系就该照实写：缺了在构建期 / 加载期直接炸，测试那边按需补桩
+ * （test-elements.cjs 的桩表已登记这 7 个模块，空桩只保证能加载、不验样子）。
  *
- * 原因：scripts/test-elements.cjs 会用一个白名单 require 桩现场加载本文件来验证
- * groupTargets —— 桩表里没有登记的模块一律抛错，静态 import 一个新模块会让那个
- * 套件在**载入阶段**就崩掉。真打包时 esbuild 不看 try/catch，照样把这棵模块打进
- * dist/app.js；测试环境拿不到时只是不渲染积木面板，生成目标分组等逻辑照旧可测。
+ * 注意 `CodeBlockLazy` / `ElementCountTipLazy` 名字里的 Lazy 是历史遗留（原先确实是
+ * 懒加载），现在只是普通静态导入。改名会让别处的源码级断言（test-code-highlight /
+ * test-bricks-save 按这两个名字匹配）变红，所以先留名字，语义以这一行说明为准。
  */
-let BricksPanelLazy: any = null;
-try {
-  BricksPanelLazy = require('../components/ui-bricks/BricksPanel').default;
-} catch (e) {
-  BricksPanelLazy = null;
-}
+import BricksPanel from '../components/ui-bricks/BricksPanel';
+import ElementCountTipLazy from '../components/ui-bricks/ElementCountTip';
+import ApiBricksPanel from '../components/api-bricks/ApiBricksPanel';
+import CodeBlockLazy from '../components/CodeBlock';
+import PageHeader from '../components/PageHeader';
+import { TOOLS } from '../../shared/collections';
+import { useCodegenHandoff } from '../features/codegen/handoff';
 
-/**
- * 「（N 个元素）」hover 提示的包装组件，同样用受保护的 require：
- * 理由和上面一样 —— 测试里的白名单 require 桩没有登记它，静态 import 会让
- * 那些套件在载入阶段就崩；真打包时 esbuild 照样把它打进 dist/app.js。
- */
-let ElementCountTipLazy: any = null;
-try {
-  ElementCountTipLazy = require('../components/ui-bricks/ElementCountTip').default;
-} catch (e) {
-  ElementCountTipLazy = null;
-}
-
-/**
- * 接口积木面板（「接口流程（积木）」视图），同样用受保护的 require。
- * 理由和上面两块一样：scripts/test-elements.cjs 的白名单 require 桩没登记它，
- * 静态 import 会让那个套件在载入阶段就崩；真打包时 esbuild 照样打进 dist/app.js。
- */
-let ApiBricksPanelLazy: any = null;
-try {
-  ApiBricksPanelLazy = require('../components/api-bricks/ApiBricksPanel').default;
-} catch (e) {
-  ApiBricksPanelLazy = null;
-}
-
-/**
- * 统一代码块（语法高亮 + 行号）。
- *
- * 同样走「受保护的 require」：scripts/test-elements.cjs / test-ui-bricks.cjs /
- * test-bricks-save.cjs 会用一个白名单 require 桩现场加载本文件（为了测 groupTargets
- * 之类的纯逻辑），桩表里没登记的模块一律抛错 —— 静态 import 会让那几个套件在
- * **载入阶段**就崩。真打包时 esbuild 不看 try/catch，照样把组件打进 dist/app.js。
- * 桩环境拿不到组件时退回原来的裸 <pre>（只影响测试，不影响用户看到的样子）。
- */
-let CodeBlockLazy: any = null;
-try {
-  CodeBlockLazy = require('../components/CodeBlock').default;
-} catch (e) {
-  CodeBlockLazy = null;
-}
-
-/** 渲染代码预览：有统一组件就用组件（高亮 + 行号），否则退回裸 <pre>（测试桩环境） */
+/** 渲染代码预览：统一组件（语法高亮 + 行号）；「复制」按钮在工具条上，这里不再出一个 */
 function renderCodePreview(text: string, lang: string) {
-  if (CodeBlockLazy) {
-    // copyable=false：「复制」按钮在工具条上已经有了，别出两个
-    return <CodeBlockLazy code={text} lang={lang} copyable={false} maxHeight="none" />;
-  }
-  return <pre className="codegen-code mono">{text}</pre>;
+  return <CodeBlockLazy code={text} lang={lang} copyable={false} maxHeight="none" />;
 }
+
+/* ==========================================================================
+ * Java 包名（M5 链路的最后一米）
+ * ==========================================================================
+ * 生成器（shared/codegen.js）从 v0.72 起真的接受 packageName：页面对象落
+ * `<pkg>.pages`、接口类 `.api`、POJO `.model`、基类 `.base`，留空就是四个老默认值。
+ * 但界面上得有个地方能填它 —— 否则这个能力等于够不着，M5 的原始症状
+ * （页面对象写 com.test.pages、积木产物 import `<你填的包>.pages`，同一个工程编译不过）
+ * 只是从「模板里写死」换成了「没人能填」。
+ *
+ * 以前这里抄了一份「默认包 + Java 关键字 + 落点」的副本，理由是 codegen.js 顶部
+ * `require('ejs')` → ejs 又 `require('fs')`，esbuild 带 `--platform=browser` 打包时
+ * 直接 `Could not resolve "fs"`，整个渲染包打不出来。
+ *
+ * 现在规则搬到了**零依赖**的 shared/javaPackage.js（只用内置正则和 Set）：
+ * 生成器、uiStepGen 的 pomPackageOf、本页 import 的是同一个模块对象，规则只有一份，
+ * 不存在「副本要跟真实现对齐」这回事 —— 谁改了规则，三处一起变。
+ * 下面只留一个界面形状的适配函数（留空=默认、把非法文案带出去），规则一律不重写。
+ */
+
+/**
+ * 界面输入 → { ok, base, message }。
+ *
+ * 判定规则全部来自 shared/javaPackage.js 的 javaPackageOf（校验与「末尾多一个点算合法」
+ * 都在那一层），这里只做两件界面独有的事：
+ *   · 留空 = 用该目标的老默认包（ok，base 是空串 → 请求里就不带这个键）；
+ *   · 削掉末尾多余的点再当 base（请求里带的是**基包**，子包由生成器叠加）。
+ * ok=false 时调用方一律不发请求：非法包名到不了生成器。
+ */
+/**
+ * javaPackageOf 的返回值是「成功带 pkg / 失败带 message」的判别联合。
+ * 这里的调用点在两个分支里各取一个字段，而 tsc 在 strict:false 下不会替我们收窄
+ * （javaPackage.js 是 JS，checkJs 关着，ok 只能被推成 boolean），
+ * 所以显式给一个「两个字段都可能不在」的视图 —— 比在每个调用点写 `as any` 干净，
+ * 也顺手把「拿到 undefined 就当空串」这个语义钉在这里。
+ */
+type JavaPackageResultView = { ok: boolean; pkg?: string; message?: string };
+
+/**
+ * 包名输入的界面判定（M5）。
+ *
+ * 规则**不在这里**：真实现是 shared/javaPackage.js 的 javaPackageOf()，
+ * 主进程生成器、积木生成器、这里三处 require 到的是同一个函数对象。
+ * 这一层只做两件界面独有的事：
+ *   · 留空 = 用该目标的老默认包（ok，base 是空串 → 请求里就不带这个键）；
+ *   · 削掉末尾多余的点再当 base（请求里带的是**基包**，子包由生成器叠加）。
+ * ok=false 时调用方一律不发请求：非法包名到不了生成器。
+ */
+export function checkJavaPackageInput(raw: string): { ok: boolean; base: string; message: string } {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!s) return { ok: true, base: '', message: '' };
+  // 校验这一层与 kind 无关（kind 只决定叠加哪个子包，四个目标的合法性是同一套），
+  // 传 'page' 只是为了拿到统一口径的「合法/不合法 + 提示文案」。
+  const res = javaPackageOf('page', s) as JavaPackageResultView;
+  if (!res.ok) return { ok: false, base: '', message: String(res.message || '') };
+  return { ok: true, base: s.replace(/\.+$/, ''), message: '' };
+}
+
+/** TOOLS 读不到时的兜底（和 shared/collections.js 里 codegen 那条逐字一致） */
+const CODEGEN_TOOL_FALLBACK = {
+  name: '代码生成',
+  desc: '接口 / JSON / 页面元素 → Java/Python 骨架'
+};
+
+/**
+ * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那几条就是它。
+ *
+ * 读不到就用上面那份兜底文案，不会出现空白标题。
+ * 这里不再需要「CJS 打包后可能是 { default: { TOOLS } }」那层形状判断了：
+ * 静态 import 由 esbuild 做 CJS→ESM 互操作，命名导出拿到的就是 TOOLS 本身。
+ */
+const CODEGEN_TOOL = (() => {
+  const list: any[] = Array.isArray(TOOLS) ? (TOOLS as any[]) : [];
+  const hit = list.find((t: any) => t && t.key === 'codegen');
+  return hit && hit.name ? { name: hit.name, desc: hit.desc || '' } : CODEGEN_TOOL_FALLBACK;
+})();
+
+/**
+ * 模块级常量，渲染之间引用不变（hook 顺序才能稳定）。
+ *
+ * 以前这里是 `useCodegenHandoffLazy || useCodegenHandoffNoop` —— 桩环境里降级成空钩子。
+ * 现在 useCodegenHandoff 是静态 import，真实现唯一，不再有「条件调用 hook」的风险。
+ */
+const useCodegenHandoffSafe = useCodegenHandoff;
 
 /**
  * 接口目标下的两个视图：单个接口（原有「接口测试类骨架」）/ 接口流程（积木）。
@@ -116,6 +178,19 @@ type Target = {
   kind: 'api' | 'page' | 'model' | 'base';
 };
 
+/**
+ * records:list 的返回形状。
+ *
+ * 主进程那边已经冻结成 `{ items, total, truncated }`（不再是裸数组），
+ * 但主进程 / 渲染层不是同一次改动落地的，两版同时在树上的时候界面不能因此白屏。
+ * 这里两种形状都认，读不到就退化成空数组（下面的空态会说明「没读到」，不会假装没数据）。
+ */
+function rowsOf(res: any): any[] {
+  if (Array.isArray(res)) return res;
+  if (res && Array.isArray(res.items)) return res.items;
+  return [];
+}
+
 /** 生成类型下拉的语言分组顺序（只有这两门语言，其他语言的组排后面） */
 const TARGET_LANG_ORDER = ['java', 'python'];
 const TARGET_LANG_LABEL: Record<string, string> = { java: 'Java', python: 'Python' };
@@ -144,7 +219,17 @@ export function groupTargets(list: Target[]): { label: string; options: { value:
   }));
 }
 
-export default function CodegenPage() {
+/**
+ * 可选导航出口。
+ *
+ * 本页的空态里写着「去接口记录里挑一条」这类下一步，但页面上原本没有任何出口
+ * （F7：死胡同）。这里声明 prop 让按钮真能跳；App.tsx 的接线由路由负责人在下一轮补，
+ * 所以类型写宽松的 `(route: any) => void`，并且允许不传 —— 不传时按钮给一句提示，
+ * 不会变成点了没反应的死按钮。
+ */
+export type CodegenPageProps = { onNavigate?: (route: any) => void };
+
+export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
   /**
    * v0.63：从「流程模板」编辑页点「去生成代码」跳过来的交接（只生效一次）。
    * 在 useState 初始化里取走 —— 早于任何 fetch，页面渲染时就知道该跳哪个视图。
@@ -199,6 +284,16 @@ export default function CodegenPage() {
   /** 当前聚焦的「定位值」行（-1 = 没聚焦）：只影响下面的代码预览行显不显示 */
   const [focusEl, setFocusEl] = useState<number>(-1);
   const [className, setClassName] = useState('');
+  /**
+   * 用户手填的 Java **基包名**（com.test.test 这种）。
+   *
+   * 空串 = 用该目标的老默认值（页面对象 com.test.pages / 接口 com.test.api /
+   * POJO com.test.model / 基类 com.test.base），也就是「不填和以前完全一样」。
+   * 只存一份：四个 Java 目标共用这一个值 —— 换目标不清空（用户手打的包名不该
+   * 被悄悄抹掉），空着就各自落各自的默认包。Python 目标没有包的概念，框不显示、
+   * 请求里也不带这个键。
+   */
+  const [pkgInput, setPkgInput] = useState('');
 
   // 输出
   const [code, setCode] = useState('');
@@ -272,48 +367,188 @@ export default function CodegenPage() {
   /** 生成类型下拉：按语言分组 */
   const targetOptions = useMemo(() => groupTargets(targets), [targets]);
 
+  /* ---------- Java 包名（M5）：默认值 / 校验 / 该不该显示 ---------- */
+  /**
+   * kind 是 'page' / 'model' 的 Python 目标也存在，所以**必须看 lang**：
+   * 只看 kind 的话 playwright-python 会拿到 com.test.pages，界面上就冒出一个
+   * 根本不起作用的「包名」框 —— 比不给更误导人。
+   */
+  const isJavaTarget = !!current && current.lang === 'java';
+  /** 这个目标的默认包（空串 = 这个目标没有包的概念，输入框整块不渲染） */
+  const pkgDefault = isJavaTarget ? JAVA_DEFAULT_PACKAGES[kind] || '' : '';
+  const supportsPackage = !!pkgDefault;
+  /**
+   * 这个框在**积木视图里也要显示**（M5 的最后一米）。
+   *
+   * 以前积木视图藏起来，让用户去面板自己的框里填 —— 结果是两份包名 state：
+   * 在上方填了 com.acme，切到积木还得再填一遍，漏填就回到原始症状
+   * （积木 `import com.acme.pages.LoginPage`，页面对象 `package com.test.pages`）。
+   * 现在反过来：**页面这一份是这个页面上唯一的包名来源**，通过 packageName prop
+   * 传给两个积木面板（面板在受控模式下不再渲染自己的框，只在文案里指回上方）。
+   */
+  const showPkgInput = supportsPackage;
+  /** 输入判定（含「留空 = 默认」与「末尾多一个点算合法」），规则来自 shared/javaPackage */
+  const pkgCheck = supportsPackage ? checkJavaPackageInput(pkgInput) : { ok: true, base: '', message: '' };
+  const pkgError = pkgCheck.message;
+  /** 合格时告诉用户「这个包名会落到哪个包」：不填空着说「是默认」，填了说清落点 */
+  const pkgEffective =
+    supportsPackage && pkgCheck.ok
+      ? String((javaPackageOf(kind, pkgCheck.base) as JavaPackageResultView).pkg || '')
+      : '';
+  /**
+   * 喂给两个积木面板的包名（M5：一份 state 喂三处）。
+   *
+   * 传的是**基包**（com.acme 这种），子包由各自生成器自己叠：
+   *   · BricksPanel → uiStepGen 的 pomPackageOf('page', …) → `com.acme.pages`，
+   *     和「页面对象类」那份文件里 `package com.acme.pages;` 是同一个函数算的；
+   *   · ApiBricksPanel → 接口积木文件的 package 行（字面值）。
+   * 空串照传：面板那边就是「不写 package 行 / 用默认包」，和以前不填时逐字一致；
+   * 非法时传原样 —— 界面这层已经拦住请求，面板只是照实显示用户打的东西。
+   */
+  const panelPackage = pkgCheck.ok ? pkgCheck.base : pkgInput;
+
+  /**
+   * 接口记录下拉的选项（F9）。
+   *
+   * 以前是渲染时现算 `apis.map(...)`：每敲一个字、每勾一条都会重建一个千级数组，
+   * antd 的 Select 拿到的 options 引用一变就要重新 diff 全部选项。
+   * 缓存到 apis 变化为止 —— 勾选是 apiIds 的事，不该影响选项。
+   */
+  const apiOptions = useMemo(
+    () =>
+      apis.map((a: any) => ({
+        value: a.id,
+        label: `${(a.data && a.data.method) || ''} ${(a.data && a.data.url) || ''} · ${a.title || ''}`
+      })),
+    [apis]
+  );
+
   /**
    * 读「流程模板」并按 kind 分给两块积木。
    *
    * UI 积木只该看到 ui 流程、接口积木只该看到 api 流程 —— 两边共用一个 flows 集合，
    * 靠这个字段分区；老记录没有 kind，兜底成 ui（v0.49 之前只有 UI 积木）。
    */
+  const applyFlows = (rows: any[]) => {
+    setFlows(rows.filter((f) => !flowIsApiKind(f)));
+    setApiFlows(rows.filter((f) => flowIsApiKind(f)));
+  };
+
   const refreshFlows = async () => {
-    const rows = await api.records('flows');
-    const list = rows || [];
-    setFlows(list.filter((f) => !flowIsApiKind(f)));
-    setApiFlows(list.filter((f) => flowIsApiKind(f)));
+    const rows = rowsOf(await api.records('flows'));
+    applyFlows(rows);
   };
 
   /* ---------- 初始化 ---------- */
+  /**
+   * 打开页面要读四样东西：生成目标 / 接口记录 / 页面元素 / 流程模板。
+   *
+   * 改造前是四条串行 await：四个 IPC 排队跑，最后一条回来页面才算活过来；
+   * 而且只有「生成目标」失败会 toast，另外三条是 `catch { /* ignore *\/ }` ——
+   * 读失败和「本来就没有」在界面上长得一模一样，用户会以为项目里一条接口都没有。
+   *
+   * 现在两件事一起改：
+   *   1. Promise.allSettled 并发，谁慢都不挡别人；
+   *   2. 失败分两档：生成目标读不到 → 整页没法工作 → 失败态 + 重试；
+   *      三份记录读不到 → 只影响对应数据源 → 顶部压一条错误条，其余功能照用。
+   */
+  const [initBusy, setInitBusy] = useState(true);
+  /** 致命：没有生成目标（页面无从下手） */
+  const [initError, setInitError] = useState('');
+  const [initDetail, setInitDetail] = useState('');
+  /** 非致命：某几份记录没读到（数据源变空，但生成页本身还能用） */
+  const [partialError, setPartialError] = useState('');
+
+  const loadInit = async () => {
+    setInitBusy(true);
+    setInitError('');
+    setInitDetail('');
+    setPartialError('');
+    const [tRes, aRes, pRes, fRes] = await Promise.allSettled([
+      api.codegenTargets(),
+      api.records('apis'),
+      api.records('pages'),
+      api.records('flows')
+    ]);
+
+    if (tRes.status === 'fulfilled') {
+      const list: Target[] = (tRes.value && tRes.value.targets) || [];
+      setTargets(list);
+      if (!list.length) setInitError('后端没有返回任何生成目标');
+    } else {
+      const e: any = tRes.reason;
+      setInitError('加载生成目标失败：' + (e && e.message ? e.message : e));
+      setInitDetail(String((e && (e.stack || e.message)) || e));
+    }
+
+    const failed: string[] = [];
+    if (aRes.status === 'fulfilled') setApis(rowsOf(aRes.value));
+    else failed.push('接口记录');
+    if (pRes.status === 'fulfilled') setPages(rowsOf(pRes.value));
+    else failed.push('页面元素');
+    if (fRes.status === 'fulfilled') applyFlows(rowsOf(fRes.value));
+    else failed.push('流程模板');
+    if (failed.length) {
+      setPartialError(failed.join(' / ') + '没读到：这几类数据源现在是空的，重新载入一次就好');
+    }
+
+    setInitBusy(false);
+  };
+
   useEffect(() => {
-    (async () => {
-      try {
-        const res = await api.codegenTargets();
-        setTargets(res.targets || []);
-      } catch (e: any) {
-        toast('加载生成目标失败：' + (e && e.message ? e.message : e), 'error');
-      }
-      try {
-        const rows = await api.records('apis');
-        setApis(rows || []);
-      } catch (e) {
-        /* ignore */
-      }
-      try {
-        const rows = await api.records('pages');
-        setPages(rows || []);
-      } catch (e) {
-        /* ignore */
-      }
-      try {
-        // 流程模板：两块积木的「载入流程」都用它；读不到就给空表（不能因此让页面白屏）
-        await refreshFlows();
-      } catch (e) {
-        /* ignore */
-      }
-    })();
+    void loadInit();
   }, []);
+
+  /* ==========================================================================
+   * S3：「接口记录 → 代码生成」交接的消费端
+   *
+   * 写入端在 RecordDetail.useForCodegen：先 setCodegenHandoff({apiId, apiName}) 再切页。
+   * 这里接住它，把那条接口**自动勾进**当前选择，省掉「复制 id → 切页 → 几百项里找回来」。
+   * ========================================================================== */
+
+  /**
+   * 交接值先落 state，等接口列表到位再消费。
+   *
+   * 为什么不能挂载就在 apis 上找：切页过来时 loadInit 刚开始跑，`apis` 还是空数组，
+   * 在空数组上找一遍必然找不到 —— 那就会把一条正常的交接当成「接口被删了」丢掉。
+   * 为什么用 state 不用 ref：消费要靠 effect 触发，ref 变了不会让 effect 重跑。
+   */
+  const [pendingApiHandoff, setPendingApiHandoff] = useState<CodegenHandoff | null>(null);
+  /** 只消费一次：之后点「重试」重新加载，不该把用户已经手选的接口覆盖回去 */
+  const apiHandoffDone = useRef(false);
+
+  useCodegenHandoffSafe((h) => setPendingApiHandoff(h));
+
+  useEffect(() => {
+    if (!pendingApiHandoff || apiHandoffDone.current) return;
+    // 首次加载还没结束：这时的 apis 是 []，不代表「没有这条接口」，再等一轮
+    if (initBusy) return;
+    apiHandoffDone.current = true;
+    const want = String(pendingApiHandoff.apiId == null ? '' : pendingApiHandoff.apiId);
+    // 两边都 String()：写入端给的是 String(record.id)，真库 id 是整数、mock 里是字符串，
+    // 直接用 === 比裸值会出现「明明点了却匹配不到」
+    const hit = apis.find((a: any) => String(a && a.id) === want);
+    const name = String(pendingApiHandoff.apiName || want);
+    setPendingApiHandoff(null);
+    if (!hit) {
+      // 空态里「找不到就什么都不做」比报错更糟：用户会以为按钮没生效，反复点
+      toast('这条接口已经不在了（可能被删了）：' + name, 'warning');
+      return;
+    }
+    // 交接来的一定是「记录」，顺手把数据源切回 record ——
+    // 否则上一次停在「OpenAPI 文件」模式时，勾了记录也不参与生成
+    setApiSource('record');
+    // 用命中的那条记录的原始 id，不用交接里的字符串：下拉的 options 是 a.id，
+    // 值对不上就只显示 id、不显示标题
+    setApiIds([hit.id]);
+    toast('已选中接口：' + String(hit.title || name));
+  }, [pendingApiHandoff, initBusy, apis]);
+
+  /** 空态里的出口：有 onNavigate 就真跳，没有就说清去哪儿（别做成死按钮） */
+  const goTo = (route: any, hint: string) => {
+    if (onNavigate) onNavigate(route);
+    else toast(hint, 'warning');
+  };
 
   /* ---------- 选并解析 OpenAPI 文件 ---------- */
   const doPickOpenapi = async () => {
@@ -366,12 +601,31 @@ export default function CodegenPage() {
     pageId ? 'id:' + pageId : 'text:' + String(pageName || '') + '|' + String(pageUrl || '');
 
   /* ---------- 生成预览 ---------- */
+  /**
+   * 「这次请求要不要带包名、带什么」。
+   *
+   * 两条规矩：
+   *   1. 只有 Java 目标才带这个键 —— Python 那三条生成器压根不看包名，发了是脏数据；
+   *   2. 非法包名**一个请求都不发**。以前（主进程那层）也拦得住，但界面会先弹一次
+   *      「生成失败」，用户以为是模板坏了，实际是自己少打了一段。这种纯输入类的错，
+   *      界面本来就能先判。
+   */
+  const packageForPayload = () => (supportsPackage ? pkgCheck : { ok: true, base: '', message: '' });
+
   const doPreview = async () => {
+    // 包名先判：不合格就地停下（不受 busy/select 影响，纯同步判断）
+    const pkg = packageForPayload();
+    if (!pkg.ok) {
+      toast(pkg.message, 'error');
+      return;
+    }
     // 生成前就取 key：await 之后 pageId 可能已经被用户改掉了
     const key = pomKeyOf();
     setBusy(true);
     try {
       const payload: any = { targetKey, className };
+      // M5：包名跟着请求走（空串 = 用该目标的老默认值，产物与旧版逐字一致）
+      if (supportsPackage) payload.packageName = pkg.base;
       if (kind === 'api') {
         if (apiSource === 'file') {
           const d = currentApiData();
@@ -439,9 +693,19 @@ export default function CodegenPage() {
       toast('先生成预览', 'warning');
       return;
     }
+    // 和 doPreview 同一条规矩：非法包名连保存请求都不发（否则会在磁盘上留一份
+    // package 行写错的 .java，编译报错还找不到是谁写进去的）
+    const pkg = packageForPayload();
+    if (!pkg.ok) {
+      toast(pkg.message, 'error');
+      return;
+    }
     setBusy(true);
     try {
       const payload: any = { targetKey, className };
+      // M5：重新生成那一路也要带包名，否则「预览是 com.test.test.pages、落盘是
+      // com.test.pages」—— 预览与实际文件对不上，比不填更坑
+      if (supportsPackage) payload.packageName = pkg.base;
       if (kind === 'api') {
         if (apiSource === 'file') payload.apiData = currentApiData();
         else payload.apiIds = apiIds;
@@ -499,6 +763,15 @@ export default function CodegenPage() {
 
     setBusy(true);
     try {
+      /**
+       * 这里**故意不带 packageName**。
+       *
+       * 走这条路的文本是积木面板拼出来的「完整文件」，`package` 行已经在文本里了
+       * （面板自己的「包名」输入框写进去的，见 BricksPanel/ApiBricksPanel 的 wrapAsFile）。
+       * 再按本页的包名去改，等于拿另一份包名覆盖用户眼前已经看到的 package ——
+       * 写进磁盘的文件必须和面板里显示的一字不差，所以以文本为准、不发这个键。
+       * （主进程那条 inline 分支同样不看 packageName，两边口径一致。）
+       */
       const res = await api.codegenSave({ targetKey, code: body, filename });
       if (res && res.canceled) return;
       if (!res || !res.ok) {
@@ -538,12 +811,16 @@ export default function CodegenPage() {
    */
   const doSaveFlow = async (data: any) => {
     try {
-      await api.saveRecord({
-        collection: 'flows',
-        title: String((data && data.name) || '').trim(),
-        data,
-        tags: []
+      /**
+       * 记录标题不再单独传 title：`records:save` 的入参已经冻结成
+       * `{id?, collection, data, tags?, favorite?, baseUpdatedAt?, allowCreate?}`（见 src/platform/api.ts 的 SaveInput），
+       * 标题由主进程按集合的 titleField 从 data 里取（flows 的 titleField = name）。
+       * 所以这里把 name 补进 data —— 名字空着就存成「(未命名)」，用户事后找不回来。
+       */
+      const payload = Object.assign({}, data || {}, {
+        name: String((data && data.name) || '').trim() || '未命名流程'
       });
+      await api.saveRecord({ collection: 'flows', data: payload, tags: [] });
       try {
         // 列表刷一遍：保存完立刻能从「载入流程」里看到（按 kind 归到对应那块积木）
         await refreshFlows();
@@ -611,8 +888,57 @@ export default function CodegenPage() {
     });
   };
 
+  /*
+   * 初始化两态在工具条之前拦下：
+   *   · loading → 骨架行（不渲染空下拉，否则用户以为「数据没了」）
+   *   · 失败   → 失败态 + 重试（空的下拉 + 空预览会让人以为是项目里没数据）
+   * 这里在所有 hook 之后，早返回不会破坏 hook 顺序。
+   *
+   * 页头（U1）三态共用同一个元素：加载中和失败态也要有标题，
+   * 否则标题会「数据到了才出现」，比一开始就没有更晃眼。
+   */
+  const pageHead: React.ReactNode = <PageHeader title={CODEGEN_TOOL.name} desc={CODEGEN_TOOL.desc} />;
+
+  if (initBusy) {
+    return (
+      <div className="codegen-page">
+        {pageHead}
+        <LoadingRows rows={8} bordered={false} label="正在加载生成目标与数据源" />
+      </div>
+    );
+  }
+  if (initError) {
+    return (
+      <div className="codegen-page">
+        {pageHead}
+        <StateEmpty
+          size="page"
+          kind="failed"
+          object="生成目标"
+          title="生成目标没读出来，没法生成代码"
+          desc={initError + '：没有它就不知道「生成什么」。重试一次；还不行去「设置」看看数据目录是否正常'}
+          detail={initDetail || undefined}
+          action={{ label: '重试', onClick: () => void loadInit() }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="codegen-page">
+      {pageHead}
+      {/*
+        部分数据源没读到：不挡生成（文本模式 / OpenAPI 文件模式照样能用），
+        但要明说「刚刚不是没数据，是没读到」，并给一次「重新载入」。
+      */}
+      {partialError ? (
+        <StateError
+          message={partialError}
+          onRetry={() => void loadInit()}
+          retryLabel="重新载入"
+          style={{ marginBottom: 8 }}
+        />
+      ) : null}
       {/* 顶部：生成目标 */}
       <div className="codegen-bar">
         <Space size={8} wrap>
@@ -625,6 +951,9 @@ export default function CodegenPage() {
               setCode('');
               // 换目标 = 之前的警告不再适用（比如 Java 换 Python 会新出现跨语言警告）
               setWarnings([]);
+              // 注意：**不动 pkgInput**。用户手打的包名不该被悄悄清掉 ——
+              // 四个 Java 目标共用这一个基包名；切到 Python 只是这个框不显示了，
+              // 值还在，切回来照样是原来那串。
             }}
             style={{ width: 240 }}
             placeholder="选一个生成目标"
@@ -640,6 +969,31 @@ export default function CodegenPage() {
             onChange={(e) => setClassName(e.target.value)}
           />
           {/*
+            Java 包名（M5）。四个要点：
+              · 只在**有包名概念的 Java 目标**下出现（Python 三条不显示 —— 那边生成器
+                也不看这个值，摆出来只会让人以为设了有用）；
+              · 占位符就是该目标的老默认包，留空 = 不发这个键 = 产物与旧版逐字一致；
+              · 非法就地变红并**拦住请求**（doPreview / doSave 里再判一次，空态按钮那条
+                路径也走同一道闸）；
+              · 积木视图里**也显示**：它是这个页面上唯一的包名来源，值通过 packageName
+                prop 传给两个积木面板（面板那边不再出第二个框）。详见 showPkgInput 的注释。
+          */}
+          {showPkgInput ? (
+            <>
+              <span className="muted">包名</span>
+              <Input
+                size="small"
+                style={{ width: 180 }}
+                className="mono"
+                value={pkgInput}
+                placeholder={pkgDefault}
+                allowClear
+                status={pkgError ? 'error' : undefined}
+                onChange={(e) => setPkgInput(e.target.value)}
+              />
+            </>
+          ) : null}
+          {/*
             积木视图下这三个按钮是「页面对象类」/「接口测试类骨架」视图的操作
             （生成/保存的是整份骨架文件），留在这儿点了没反应，会让人以为坏了 ——
             直接不渲染，切回对应视图就有。
@@ -652,10 +1006,17 @@ export default function CodegenPage() {
                 icon={<CodeOutlined />}
                 onClick={doPreview}
                 loading={busy}
+                // 包名非法时按钮先灰掉：点下去只会再弹一次同样的错，不如直接不可点
+                disabled={!!pkgError}
               >
                 生成预览
               </Button>
-              <Button size="small" icon={<SaveOutlined />} onClick={doSave} disabled={!code}>
+              <Button
+                size="small"
+                icon={<SaveOutlined />}
+                onClick={doSave}
+                disabled={!code || !!pkgError}
+              >
                 保存到文件
               </Button>
               <Button size="small" icon={<CopyOutlined />} onClick={doCopy} disabled={!code}>
@@ -665,6 +1026,33 @@ export default function CodegenPage() {
           )}
         </Space>
       </div>
+
+      {/*
+        包名这一行两态：
+          · 非法 → 红字说明哪里不对（这一行就是「就地提示」，不用点预览才知道）；
+          · 合格 → 灰字说明「留空 = 哪个包 / 填了会落到哪个包」。
+        放在工具条下面而不是塞进输入框的 tooltip：包名填错是"要改"的事，藏起来等于没有。
+      */}
+      {showPkgInput ? (
+        <div
+          style={{
+            margin: '6px 0 0',
+            padding: pkgError ? '6px 9px' : 0,
+            background: pkgError ? 'var(--warn-bg, #fffbe6)' : 'transparent',
+            border: pkgError ? '1px solid var(--warn-line, #ffe58f)' : 'none',
+            borderRadius: 6,
+            fontSize: 12,
+            lineHeight: 1.6,
+            color: pkgError ? '#cf1322' : 'var(--text-3)'
+          }}
+        >
+          {pkgError
+            ? '⚠ ' + pkgError + '（填好之前不会生成，也不会写文件）'
+            : pkgCheck.ok && pkgInput.trim()
+              ? '这个包名会生成到 ' + pkgEffective + (pkgEffective === pkgDefault ? '（就是默认值）' : '')
+              : '留空 = 该目标的老默认包 ' + pkgDefault + '（和以前生成的文件完全一致）'}
+        </div>
+      ) : null}
 
       {current ? <div className="codegen-desc muted">{current.desc}</div> : null}
 
@@ -695,64 +1083,56 @@ export default function CodegenPage() {
       ) : null}
 
       {showBricks ? (
-        BricksPanelLazy ? (
-          <BricksPanelLazy
-            pages={pages}
-            pageId={pageId}
-            onSelectPage={doLoadPage}
-            pageName={pageName}
-            pageUrl={pageUrl}
-            className={className}
-            elements={filledElements()}
-            lang={previewLang}
-            onCopy={doCopyBricks}
-            /* v0.60：积木视图也能存文件（以前只有「复制」） */
-            onSave={doSaveBricks}
-            /* ---- 流程模板：保存 / 载入 ---- */
-            flows={flows}
-            openFlowId={handoffFlow && handoffFlow.kind !== 'api' ? handoffFlow.id : ''}
-            onSaveFlow={doSaveFlow}
-            onNotify={doNotifyBricks}
-            /* ---- 「用本页生成的」：这个页面的 POM 类生成了没 ---- */
-            pomReady={pomReadyKeys.indexOf(pomKeyOf()) >= 0}
-            onGoGeneratePom={doGoPom}
-            /* v0.63：「选择已有类」的选文件 —— 面板不碰 api，回调走这里 */
-            onPickClass={() => api.codegenPickClass()}
-            /* 切换视图会卸载面板：状态回传给页面，回来时原样恢复 */
-            initialState={bricksStateRef.current}
-            onStateChange={(s: any) => {
-              bricksStateRef.current = s;
-            }}
-          />
-        ) : (
-          <div className="muted" style={{ padding: 12 }}>
-            积木面板没有加载起来，刷新页面再试
-          </div>
-        )
+        <BricksPanel
+          pages={pages}
+          pageId={pageId}
+          onSelectPage={doLoadPage}
+          pageName={pageName}
+          pageUrl={pageUrl}
+          className={className}
+          elements={filledElements()}
+          lang={previewLang}
+          /* M5：包名只在本页填一次，受控喂给面板（面板不再出自己的框） */
+          packageName={panelPackage}
+          onCopy={doCopyBricks}
+          /* v0.60：积木视图也能存文件（以前只有「复制」） */
+          onSave={doSaveBricks}
+          /* ---- 流程模板：保存 / 载入 ---- */
+          flows={flows}
+          openFlowId={handoffFlow && handoffFlow.kind !== 'api' ? handoffFlow.id : ''}
+          onSaveFlow={doSaveFlow}
+          onNotify={doNotifyBricks}
+          /* ---- 「用本页生成的」：这个页面的 POM 类生成了没 ---- */
+          pomReady={pomReadyKeys.indexOf(pomKeyOf()) >= 0}
+          onGoGeneratePom={doGoPom}
+          /* v0.63：「选择已有类」的选文件 —— 面板不碰 api，回调走这里 */
+          onPickClass={() => api.codegenPickClass()}
+          /* 切换视图会卸载面板：状态回传给页面，回来时原样恢复 */
+          initialState={bricksStateRef.current}
+          onStateChange={(s: any) => {
+            bricksStateRef.current = s;
+          }}
+        />
       ) : showApiBricks ? (
-        ApiBricksPanelLazy ? (
-          <ApiBricksPanelLazy
-            /* 接口记录：apiRecord 参数的下拉从这里出（选中即抄快照） */
-            apis={apis}
-            lang={previewLang}
-            /* 只喂接口流程；UI 流程在 flows 里，两块面板不串台 */
-            flows={apiFlows}
-            openFlowId={handoffFlow && handoffFlow.kind === 'api' ? handoffFlow.id : ''}
-            onCopy={doCopyBricks}
-            onSave={doSaveBricks}
-            onSaveFlow={doSaveFlow}
-            onNotify={doNotifyBricks}
-            /* 切换视图会卸载面板：状态回传给页面，回来时原样恢复 */
-            initialState={apiBricksStateRef.current}
-            onStateChange={(s: any) => {
-              apiBricksStateRef.current = s;
-            }}
-          />
-        ) : (
-          <div className="muted" style={{ padding: 12 }}>
-            接口积木面板没有加载起来，刷新页面再试
-          </div>
-        )
+        <ApiBricksPanel
+          /* 接口记录：apiRecord 参数的下拉从这里出（选中即抄快照） */
+          apis={apis}
+          lang={previewLang}
+          /* M5：和 UI 积木/整份骨架共用上方那一个包名（受控模式，面板不出框） */
+          packageName={panelPackage}
+          /* 只喂接口流程；UI 流程在 flows 里，两块面板不串台 */
+          flows={apiFlows}
+          openFlowId={handoffFlow && handoffFlow.kind === 'api' ? handoffFlow.id : ''}
+          onCopy={doCopyBricks}
+          onSave={doSaveBricks}
+          onSaveFlow={doSaveFlow}
+          onNotify={doNotifyBricks}
+          /* 切换视图会卸载面板：状态回传给页面，回来时原样恢复 */
+          initialState={apiBricksStateRef.current}
+          onStateChange={(s: any) => {
+            apiBricksStateRef.current = s;
+          }}
+        />
       ) : (
         <div className="codegen-body">
         {/* 左侧：数据源 */}
@@ -794,10 +1174,12 @@ export default function CodegenPage() {
                     showSearch
                     optionFilterProp="label"
                     maxTagCount="responsive"
-                    options={apis.map((a) => ({
-                      value: a.id,
-                      label: `${a.data.method} ${a.data.url} · ${a.title}`
-                    }))}
+                    /*
+                      options 必须 memo（F9）：以前每次渲染都新建一个 1000 项的数组，
+                      连打字输入类名都会让 antd 重新 diff 整个下拉 —— 接口多的时候肉眼可见地卡。
+                      依赖只放 apis：勾选状态（apiIds）变了不影响选项本身。
+                    */
+                    options={apiOptions}
                   />
                   {apiIds.length ? (
                     <div className="codegen-api-info">
@@ -900,13 +1282,9 @@ export default function CodegenPage() {
               {pageHint ? (
                 <div style={{ marginTop: 6 }}>
                   {/* hover 到「（N 个元素）」上列出是哪几个元素（名称 · 定位方式） */}
-                  {ElementCountTipLazy ? (
-                    <ElementCountTipLazy elements={elements}>
-                      <Tag color="blue">{pageHint}</Tag>
-                    </ElementCountTipLazy>
-                  ) : (
+                  <ElementCountTipLazy elements={elements}>
                     <Tag color="blue">{pageHint}</Tag>
-                  )}
+                  </ElementCountTipLazy>
                 </div>
               ) : null}
 
@@ -1214,10 +1592,43 @@ export default function CodegenPage() {
           {code ? (
             renderCodePreview(code, previewLang)
           ) : (
+            /*
+              空态要给出路（U10）：原来是 antd <Empty> + 一句描述，用户看完不知道该点哪儿。
+              现在是 StateEmpty：主按钮永远是能真点的下一步（生成预览），
+              数据源为空时再补一个「去补数据」的跳转出口。
+            */
             <div className="codegen-empty">
-              <Empty
-                description={isBaseTarget ? '点「生成预览」就能拿到完整文件' : '选好数据源，点「生成预览」'}
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
+              <StateEmpty
+                kind="no-data"
+                object="代码预览"
+                title={isBaseTarget ? '还没生成：点「生成预览」就能拿到完整文件' : '还没生成：选好数据源，点「生成预览」'}
+                desc={
+                  isBaseTarget
+                    ? '自动化测试基类不需要数据源，生成的就是那一份基类文件'
+                    : kind === 'api'
+                      ? apiSource === 'file'
+                        ? '先「导入 OpenAPI 文件」，勾一个接口，再点「生成预览」'
+                        : '从「接口记录」勾一条（或几条）接口，再点「生成预览」'
+                      : kind === 'page'
+                        ? '从「页面元素」载入一页（或手填元素），再点「生成预览」'
+                        : '填一段 JSON 响应体或 CREATE TABLE 语句，再点「生成预览」'
+                }
+                action={{ label: '生成预览', onClick: () => void doPreview() }}
+                secondary={
+                  kind === 'api' && apiSource === 'record' && !apis.length
+                    ? {
+                        label: '去接口记录里挑一条',
+                        onClick: () => goTo({ type: 'collection', key: 'apis' }, '从左侧「接口记录」里新增一条')
+                      }
+                    : kind === 'page' && !pages.length
+                      ? {
+                          label: '去页面元素里挑一页',
+                          onClick: () => goTo({ type: 'collection', key: 'pages' }, '从左侧「页面元素」里新增一页')
+                        }
+                      : kind === 'api' && apiSource === 'record'
+                        ? { label: '换成连 OpenAPI 文件', onClick: () => setApiSource('file') }
+                        : undefined
+                }
               />
             </div>
           )}

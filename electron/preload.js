@@ -2,7 +2,40 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-const invoke = (channel, payload) => ipcRenderer.invoke(channel, payload);
+/**
+ * D9：把主进程抛过来的错误还原成「带 code 的 Error」。
+ *
+ * 为什么需要这一步：Electron 过 IPC 只序列化 Error.message，`err.code` 一定丢。
+ * 主进程侧（electron/ipc/ipc-records.js 的 encodeIpcError）在 message 前面加了
+ * `[CODE] ` 标记，这里把它剥掉、把 code 放回 Error 上 —— 渲染层于是能写
+ *
+ *     try { await api.saveRecord(x) } catch (e) { if (e.code === 'COLLECTION_MISMATCH') … }
+ *
+ * 而**不需要**去 match 中文文案。跨进程只有这一种传 code 的办法，别改回字符串判断。
+ *
+ * 注意：本文件在 sandbox:true 下运行，只能 require('electron')，
+ * 所以这段解析必须自带（不能 require 主进程那边的 helper）。
+ */
+const IPC_ERR_RE = /^(?:Error invoking remote method '[^']*':\s*)?(?:Error:\s*)?\[([A-Z][A-Z0-9_]{2,})\]\s?([\s\S]*)$/;
+
+function decodeIpcError(err) {
+  const raw = String((err && err.message) || err || '');
+  const m = IPC_ERR_RE.exec(raw);
+  const out = new Error(m ? m[2] || raw : raw);
+  // 默认码：主进程没标记时也别让 code 是 undefined（界面好判断）
+  out.code = m ? m[1] : (err && err.code) || 'IPC_FAILED';
+  if (err && err.stack) out.stack = err.stack;
+  return out;
+}
+
+/**
+ * 统一的调用口。所有通道都走它，于是「失败一定 reject 一个带 code 的 Error」。
+ * 预期的失败（比如路径越界）仍然走结果对象 `{ok:false,code,message}`，那是正常分支。
+ */
+const invoke = (channel, payload) =>
+  ipcRenderer.invoke(channel, payload).catch((err) => {
+    throw decodeIpcError(err);
+  });
 
 contextBridge.exposeInMainWorld('api', {
   init: () => invoke('app:init'),
@@ -14,10 +47,32 @@ contextBridge.exposeInMainWorld('api', {
   settings: () => invoke('settings:get'),
   saveSettings: (patch) => invoke('settings:set', patch),
 
+  /**
+   * D3 契约变更：records(...) 现在回 `{items, total, truncated}`，**不再是数组**。
+   *   items      本次返回的记录（默认最多 5000 条）
+   *   total      同过滤条件下的真实条数（不受 LIMIT 影响，页头要用它）
+   *   truncated  items 是不是被截断了（true 时界面写「显示 5000 / 共 N 条」）
+   * 为什么改：裸数组把「只给了 5000 条」和「一共 5000 条」说成同一件事，
+   * 覆盖率分母、去重计数、页头条数全错。
+   */
   records: (collection, opts) => invoke('records:list', Object.assign({ collection }, opts)),
   record: (id) => invoke('records:get', { id }),
+  /**
+   * D10：saveRecord 支持可选 baseUpdatedAt（乐观锁）。撞锁时**不抛错**，
+   * 回 `{conflict:true, current}`（current = 库里当前那条），由界面决定覆盖还是放弃。
+   * D2：正常回包里多了 persisted / persistState，语义见下面的 persistState()。
+   */
   saveRecord: (record) => invoke('records:save', record),
   removeRecord: (id) => invoke('records:remove', { id }),
+
+  /**
+   * D2：写盘状态（只读）。
+   * 返回 { ok, lastOkAt, failedAt, attempts, failures, lastError, pending }：
+   *   ok=false     上次写盘失败（界面红色横幅 + lastError）
+   *   pending=true 有未落盘改动（400ms 防抖还没跑 / 正在重试）
+   * 保存接口返回的 persisted=false 只是「还没落盘」，要判断真失败请看这里的 ok。
+   */
+  persistState: () => invoke('data:persistState'),
 
   // ---- 回收站（软删除，30 天自动清理）----
   trashList: () => invoke('records:trash-list'),
@@ -90,6 +145,16 @@ contextBridge.exposeInMainWorld('api', {
   allureFlaky: (dirs) => invoke('allure:flaky', { dirs }),
   // 归档到「测试执行」：写一条 runs 记录，reportDir 是「关联报告」的锚点
   allureArchive: (payload) => invoke('allure:archive', payload),
+  /**
+   * 一次执行里的用例明细（评审报告 §3.2，只读）。
+   *
+   * 返回**裸数组**（已冻结，见 src/platform/api.ts 的 RunCase）：
+   *   [{ case_id, case_name, status, duration_ms, message, stack, source }]
+   * 空 runId / 未知 runId 一律回 []，**不 reject** —— 详情页拿到空列表就是
+   * 「这次执行没有明细」，这个状态不该变成一个报错弹窗。
+   * 数据来自归档时写进 run_cases 表的用例明细（v8）。
+   */
+  runsCases: (runId) => invoke('runs:cases', { runId }),
 
   // ---- 代码扫描 ----
   codescanRules: () => invoke('codescan:rules'),
@@ -193,3 +258,9 @@ contextBridge.exposeInMainWorld('api', {
 
   info: () => invoke('app:info')
 });
+
+/**
+ * 只给测试用（沙箱里 module.exports 是本地对象，不会暴露到渲染进程的 window 上）：
+ * scripts/test-security.cjs 用它验证「[CODE] 标记 → err.code」这条跨进程约定。
+ */
+module.exports = { decodeIpcError };

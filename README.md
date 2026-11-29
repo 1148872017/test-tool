@@ -10,8 +10,8 @@
 
 | 项 | 值 |
 |---|---|
-| 当前版本 | **v0.72.0** |
-| 测试基线 | **69 个套件 / 5396 项**（unit 65 + env 4） |
+| 当前版本 | **v0.73.0** |
+| 测试基线 | **69 个套件**（unit 64 + env 5）；unit 档 5569 项判定 / 5 项显式跳过，本机实测 74.1s |
 | 运行环境 | Windows 10/11（x64），安装包约 120 MB |
 | 数据位置 | `%APPDATA%\测试工作台\` |
 
@@ -1162,7 +1162,7 @@ v0.56 修的就是这个：以前平台用「启动的进程是否还活着」�
 | 前端 | React 18.3 + antd 5.29 + TypeScript（esbuild 转译，不跑 tsc） |
 | 数据 | sql.js（WASM SQLite）→ `data.db`，整库重写 + tmp/fsync/rename |
 | 打包 | electron-builder（NSIS） |
-| 测试 | 自研轻量脚本，**69 套件 / 5396 项**，分 unit / env 两档 |
+| 测试 | 自研轻量脚本，**69 套件**，分 unit（64）/ env（5）两档 |
 
 ### 常用命令
 
@@ -1173,19 +1173,20 @@ npm install
 node scripts/build.mjs        # 生产构建
 node scripts/build.mjs -- --preview   # 预览构建（含 mock，浏览器可开）
 
-npm test                      # unit 档 65 套件 / 5253 项（自检先跑）
-npm run test:env              # env 档 4 套件 / 127 项（需设 4 个目录变量）
-npm run test:all              # 全量 69 套件 / 5396 项
-npm run test:gui              # 只跑 GUI 冒烟（19 路由 + 5 类交互，约 26 秒）
+npm test                      # unit 档 64 套件（自检先跑）
+npm run test:env              # env 档 5 套件（需设 4 个目录变量，含 GUI 冒烟）
+npm run test:all              # 全量 69 套件
+npm run test:one -- test-gui-smoke.cjs   # 只跑一个套件（19 路由 + 5 类交互）
 npm run check                 # 只跑提交前自检
-npm run dist:installer        # 打 NSIS 安装包
+npm run dist:installer        # 打 NSIS 安装包（先跑 npm test，打完自动 verify:asar）
 ```
 
 **验证安装包**（打完必做，比时间戳可靠）：
 
 ```powershell
-$env:ELECTRON_RUN_AS_NODE="1"
-& ".\node_modules\electron\dist\electron.exe" scripts\verify-asar.cjs
+npm run verify:asar
+# 等价于下面这行（npm run 会自己拉起 Electron，不用手设环境变量）：
+#   $env:ELECTRON_RUN_AS_NODE="1"; & ".\node_modules\electron\dist\electron.exe" scripts\verify-asar.cjs
 # 退出码：0 = PASS / 1 = FAIL / 2 = 无法验证（缺 release\win-unpacked，别当成功）
 ```
 
@@ -1209,7 +1210,7 @@ shared/              前后端共用（零 Node 依赖的才能进前端）
 src/                 前端（pages / components / mockApi.ts）
 src/assets/brand.ts  侧栏品牌图标的**内联 base64**（换图要同时改 build/brand.png）
 build/               打包资源：icon.ico（窗口/安装包）、tray.png（托盘）、brand.png
-scripts/             62 个测试套件（+2 个工具脚本）+ 构建脚本
+scripts/             69 个测试套件（unit 64 + env 5，+2 个工具脚本）+ 构建脚本
 docs/                接续指南（开发者必读）
 ```
 

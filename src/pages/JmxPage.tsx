@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Table, Input, Button, Tag, Drawer, Segmented, Tooltip, Alert, Modal } from 'antd';
 import {
   ReloadOutlined,
@@ -63,6 +63,22 @@ const fmtSize = (n: number) => {
 
 /** 数值展示：null / 空串统一显示「—」（jmx 里没配的项就是空串） */
 const showNum = (v: any, suffix = '') => (v === null || v === undefined || v === '' ? '—' : String(v) + suffix);
+
+/**
+ * 可点击容器的键盘通道（Enter / Space 等同点击），和 Sidebar / CasePage / NotesPage 同一套配方。
+ *
+ * 侧栏目录行用的是 `.tag-item`，这条规则只按 div 写过样式（没有按钮复位），
+ * 而 styles.css 不归本文件改：换成 <button> 会多出浏览器默认灰底 + 2px 边框，
+ * 行内样式复位又会盖掉 `:hover` / `.active` 的背景（行内永远赢过类）。
+ * 所以补「能聚焦 + 能用键盘激活」，语义和视觉都不动。
+ */
+function activateOnEnterSpace(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    // Space 不 preventDefault 会顺手滚一格侧栏，像是「点了但没选中」
+    e.preventDefault();
+    run();
+  }
+}
 
 /* ============================================================
  * L2 局部编辑（会写回文件）
@@ -312,6 +328,16 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
   const [info, setInfo] = useState<any>(null);
   const [infoError, setInfoError] = useState('');
   const [infoLoading, setInfoLoading] = useState(false);
+  /**
+   * 详情请求序号（评审报告 §3.4 F2）。
+   *
+   * 抽屉的标题来自行数据 `detail`（点击即生效），内容却来自异步的 `info`。
+   * 两个来源不同步时：快速连点 A、B 两个脚本，A 的详情晚于 B 返回，
+   * 就会变成「标题写着 B、内容是 A」—— 用户在错位的数据上做写回决策。
+   * 只接受「最后一次发出的请求」的结果，早先的响应一律丢弃。
+   * 关抽屉 / 切到别的文件都要把序号推进一步，让在途请求自然失效。
+   */
+  const infoSeq = useRef(0);
   const [launching, setLaunching] = useState(false);
   const [tplOpen, setTplOpen] = useState(false);
   /** 局部编辑：默认折叠（只读优先），展开后才显示输入框 */
@@ -476,20 +502,39 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
    *
    * 每次成功都清空编辑草稿：editable 里的 stamp 和字段值就是新基线，
    * 留着旧草稿会显示「已改 N 项」，但那些改动其实已经写进文件了。
+   *
+   * 竞态保护（F2）：只有「最后发出的那次请求」允许写 state。判定用两道闸：
+   *   1) 序号 —— 后来居上的请求会让先发的响应作废（切文件、连点、关抽屉都算）；
+   *   2) 载荷自证 —— 后端返回的 fullPath 必须就是这次要的文件
+   *      （序号万一被谁改错，也不会把 B 的内容塞进 A 的抽屉）。
    */
   const loadInfo = async (file: string) => {
+    const seq = ++infoSeq.current;
     setInfoLoading(true);
     setInfoError('');
     setEditDraft({});
     setEditFail(null);
+    const stale = () => seq !== infoSeq.current;
     try {
       const res = await api.jmxDetail(file);
-      if (res && res.ok) setInfo(res);
-      else setInfoError((res && (res.message || res.code)) || '解析详情失败');
+      if (stale()) return;
+      if (res && res.ok) {
+        // 载荷自证：detail 一定会回 fullPath，对不上说明这份内容不属于当前标题
+        const got = res.fullPath ? String(res.fullPath) : '';
+        if (got && file && got !== String(file)) {
+          setInfoError('详情返回的文件和当前打开的不一致（' + got + '），已丢弃这次结果，请重新点开');
+          return;
+        }
+        setInfo(res);
+      } else {
+        setInfoError((res && (res.message || res.code)) || '解析详情失败');
+      }
     } catch (e: any) {
+      if (stale()) return;
       setInfoError('读取详情失败：' + (e && e.message ? e.message : e));
     } finally {
-      setInfoLoading(false);
+      // 只有「还是最新那次」才收 loading：早先的请求不能把后发请求的转圈关掉
+      if (!stale()) setInfoLoading(false);
     }
   };
 
@@ -517,6 +562,9 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
   };
 
   const closeDetail = () => {
+    // 关抽屉也算「换文件」：推进序号，让在途的详情请求回来后直接作废，
+    // 否则关了又开另一个脚本，前一个的响应会把新抽屉的内容改掉
+    infoSeq.current += 1;
     setDetail(null);
     setInfo(null);
     setInfoError('');
@@ -952,7 +1000,15 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
             </span>
             <span className="tag-panel-count">{dirs.length}</span>
           </div>
-          <div className={'tag-item' + (dirFilter === '' ? ' active' : '')} onClick={() => setDirFilter('')}>
+          <div
+            className={'tag-item' + (dirFilter === '' ? ' active' : '')}
+            role="button"
+            tabIndex={0}
+            aria-pressed={dirFilter === ''}
+            aria-label={`全部目录，共 ${files.length} 个 jmx`}
+            onClick={() => setDirFilter('')}
+            onKeyDown={(e) => activateOnEnterSpace(e, () => setDirFilter(''))}
+          >
             <span className="tag-dot" />
             <span className="tag-name">全部</span>
             <span className="tag-count">{files.length}</span>
@@ -963,7 +1019,12 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
               key={name}
               className={'tag-item' + (dirFilter === name ? ' active' : '')}
               title={name}
+              role="button"
+              tabIndex={0}
+              aria-pressed={dirFilter === name}
+              aria-label={`${name}，共 ${count} 个 jmx`}
               onClick={() => setDirFilter(dirFilter === name ? '' : name)}
+              onKeyDown={(e) => activateOnEnterSpace(e, () => setDirFilter(dirFilter === name ? '' : name))}
             >
               <span className="tag-dot" />
               <span className="tag-name">{name}</span>

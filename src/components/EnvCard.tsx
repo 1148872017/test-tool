@@ -73,7 +73,7 @@ export default function EnvCard({ saveSettings, settings }: Props) {
     <div className="env-row">
       <div className="env-row-label">
         {ok ? (
-          <CheckCircleOutlined style={{ color: '#2e9e5b' }} />
+          <CheckCircleOutlined style={{ color: 'var(--success)' }} />
         ) : (
           <CloseCircleOutlined style={{ color: '#e5534b' }} />
         )}

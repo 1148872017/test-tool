@@ -3,6 +3,7 @@ import { Modal, Button, Table, Tag, Alert, Empty, Space } from 'antd';
 import { FolderOpenOutlined, ReloadOutlined, FileTextOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   open: boolean;
@@ -136,7 +137,7 @@ export default function ImportReportModal({ open, onClose, onImport }: Props) {
       open={open}
       title="导入压测报告"
       onCancel={onClose}
-      width={860}
+      width={DIALOG_W.xl}
       footer={
         <Space>
           <Button onClick={onClose}>取消</Button>

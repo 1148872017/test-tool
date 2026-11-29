@@ -360,7 +360,39 @@ const store = require(path.join(proj, 'electron', 'store'));
   check('彻底删除有二次确认文案', /不可撤销，也无法从回收站恢复/.test(trashPage), 'no confirm text');
   check('支持批量操作', /rowSelection/.test(trashPage) && /恢复所选/.test(trashPage), 'no batch');
   check('侧栏有回收站入口', /回收站/.test(readSrc('src/components/Sidebar.tsx')), 'no sidebar entry');
-  check('App 有 trash 路由', /route\.type === 'trash'/.test(readSrc('src/App.tsx')), 'no route');
+
+  /* ============================================================
+   * App.tsx 落点检查（评审 §4.6 S4）
+   *
+   * 旧断言：/route\.type === 'trash'/ —— 守的约定是「回收站能从路由进得去，
+   * 而且真的渲染出回收站页面」，不是「源码里必须写这个表达式」。
+   * 改造后路由是判别联合 + 一处 switch：
+   *   1) Route 联合里要有 type: 'trash' 这个成员（不然这个页面根本进不来）；
+   *   2) switch 里要有 case 'trash' 且落在一个组件上（不是 null / 空白）。
+   * 两处都读到才算接上 —— 只改一处会掉进 <PageMissing> 或者编译报错。
+   * ============================================================ */
+
+  /** 从 head 起的第一段连续正文（到空行为止）：类型联合没有括号收尾，用它截 */
+  function firstParagraph(src, head) {
+    const at = src.indexOf(head);
+    if (at < 0) return '';
+    const end = src.indexOf('\n\n', at);
+    return src.slice(at, end < 0 ? src.length : end);
+  }
+
+  /** 非工具页落点：Route 联合里有这个 type 成员 **且** switch 里有 case 落到组件 */
+  function appRouteCaseShipped(src, type) {
+    const union = firstParagraph(src, 'export type Route');
+    const inUnion = new RegExp("type:\\s*'" + type + "'").test(union);
+    const inSwitch = new RegExp("case\\s+'" + type + "'\\s*:([\\s\\S]{0,200}?)return\\s+<").test(src);
+    return !!(union && inUnion && inSwitch);
+  }
+
+  check(
+    "App 有 trash 落点（Route 联合的 type:'trash' + switch 的 case）",
+    appRouteCaseShipped(readSrc('src/App.tsx'), 'trash'),
+    'no route'
+  );
   check(
     '列表页删除文案改成「移入回收站」',
     /移入回收站/.test(readSrc('src/components/CollectionPage.tsx')) &&

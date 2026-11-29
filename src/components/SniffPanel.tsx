@@ -169,7 +169,7 @@ const CARD: React.CSSProperties = {
   width: 380,
   maxWidth: 'calc(100vw - 48px)',
   zIndex: 1200,
-  background: '#fff',
+  background: 'var(--surface)',
   border: '1px solid #d9d9d9',
   borderRadius: 10,
   boxShadow: '0 8px 24px rgba(0, 0, 0, 0.16)',
@@ -199,7 +199,7 @@ const ERROR: React.CSSProperties = {
   fontSize: 12,
   lineHeight: '18px',
   marginTop: 6,
-  color: '#cf1322',
+  color: 'var(--danger)',
   wordBreak: 'break-all'
 };
 const ROW: React.CSSProperties = {
@@ -283,7 +283,7 @@ export default function SniffPanel(props: SniffPanelProps) {
           {url}
         </div>
       ) : error ? null : (
-        <div style={{ ...MUTED, color: '#d46b08' }}>这条记录还没有页面地址（url），校验没有可用入口</div>
+        <div style={{ ...MUTED, color: 'var(--warning)' }}>这条记录还没有页面地址（url），校验没有可用入口</div>
       )}
 
       {currentName ? (
@@ -314,7 +314,7 @@ export default function SniffPanel(props: SniffPanelProps) {
           popupMatchSelectWidth={false}
         />
         {browserNotice ? (
-          <span style={{ fontSize: 11, lineHeight: '16px', color: '#d46b08' }}>{browserNotice}</span>
+          <span style={{ fontSize: 11, lineHeight: '16px', color: 'var(--warning)' }}>{browserNotice}</span>
         ) : null}
       </div>
 

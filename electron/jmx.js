@@ -873,7 +873,85 @@ function readDetail(filePath, opts) {
 
 /* ------------------------------------------------------------------ *
  * 目录扫描
+ *
+ * F10（2026-11-29 评审）：「每次进 JmxPage 就把整个目录同步读一遍」。
+ * 老实现 scanJmx 用 readdirSync + statSync + readFileSync 全同步跑在主进程上，
+ * 几十上百个 jmx 就是几百毫秒的整 app 卡顿（主进程一停，所有 IPC / 窗口都停）。
+ *
+ * 现在分成两条路：
+ *   · scanJmx      —— 同步版，**保留**（scripts/test-jmx.cjs 等已有调用方，
+ *                     行为一字不改：返回结构完全一致）；
+ *   · scanJmxAsync —— 异步版，IPC（jmx:scan）走它：fs.promises + 解析缓存。
+ * 两条路共用同一份解析缓存，所以同步版顺带也快一点。
  * ------------------------------------------------------------------ */
+
+/**
+ * 解析缓存：绝对路径 → { mtimeMs, size, parsed }。
+ *
+ * 失效判定 = **一次 stat** 比对 mtimeMs + size。
+ * 为什么这样就够：写回走的是 tmp + fsync + rename（见 jmx-writeback.js），
+ * 换文件必然换 mtime；手工用 JMeter GUI 另存也一样。读文件 + 解析 XML
+ * 是毫秒级，stat 是微秒级 —— 这才是「别每次全读」的收益点。
+ *
+ * 上限 500 条（一个目录几千个 jmx 也不至于把主进程内存吃满），
+ * 超出按插入顺序丢最老的（Map 保序）。
+ */
+const SCAN_CACHE_MAX = 500;
+const scanCache = new Map();
+
+/** 清空解析缓存（测试用；正常场景靠 mtime/size 自动失效） */
+function clearScanCache() {
+  scanCache.clear();
+}
+
+function cachePut(key, stat, parsed) {
+  scanCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, parsed });
+  while (scanCache.size > SCAN_CACHE_MAX) {
+    const first = scanCache.keys().next();
+    if (first.done) break;
+    scanCache.delete(first.value);
+  }
+}
+
+/** 命中返回上一次的解析结果，没命中返回 null */
+function cacheHit(key, stat) {
+  const hit = scanCache.get(key);
+  if (!hit) return null;
+  if (hit.mtimeMs !== stat.mtimeMs || hit.size !== stat.size) {
+    scanCache.delete(key);
+    return null;
+  }
+  return hit.parsed;
+}
+
+/** 扫描时要跳过的目录（和同步版同一套规则） */
+function skipScanDir(name) {
+  return name.startsWith('.') || name === 'node_modules';
+}
+
+/** 这个 jmx 后缀要不要扫 */
+function isJmxFile(name) {
+  return /\.jmx$/i.test(name);
+}
+
+/**
+ * 给「解析结果」补上本次扫描的位置信息 + 健康检查。
+ *
+ * ⚠️ 返回的是**新对象**（浅拷贝）：缓存里那份会被多个根目录共用
+ * （同一个文件可能既是 jmxDir 的条目、又是子目录扫描的条目），
+ * relPath 不能互相覆盖。嵌套结构只读、不在这里改，浅拷贝就够。
+ */
+function decorateScanFile(parsedIn, stat, relPath, rel, jmeterVersion) {
+  const parsed = Object.assign({}, parsedIn);
+  parsed.relPath = relPath;
+  parsed.dir = rel || '';
+  parsed.mtime = stat.mtimeMs;
+  parsed.size = stat.size;
+  parsed.health = parsed.parseError
+    ? { level: 'error', issues: [{ level: 'error', code: 'parse', title: '解析失败', detail: parsed.parseError }] }
+    : checkHealth(parsed, { jmeterVersion });
+  return parsed;
+}
 
 function scanJmx(root, opts) {
   const options = opts || {};
@@ -899,22 +977,19 @@ function scanJmx(root, opts) {
       const full = path.join(dir, ent.name);
       const relPath = rel ? rel + '/' + ent.name : ent.name;
       if (ent.isDirectory()) {
-        if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+        if (skipScanDir(ent.name)) continue;
         walk(full, relPath);
         continue;
       }
-      if (!/\.jmx$/i.test(ent.name)) continue;
+      if (!isJmxFile(ent.name)) continue;
       try {
         const stat = fs.statSync(full);
-        const parsed = parseJmx(fs.readFileSync(full, 'utf8'), full);
-        parsed.relPath = relPath;
-        parsed.dir = rel || '';
-        parsed.mtime = stat.mtimeMs;
-        parsed.size = stat.size;
-        parsed.health = parsed.parseError
-          ? { level: 'error', issues: [{ level: 'error', code: 'parse', title: '解析失败', detail: parsed.parseError }] }
-          : checkHealth(parsed, { jmeterVersion: options.jmeterVersion });
-        out.files.push(parsed);
+        let parsed = cacheHit(full, stat);
+        if (!parsed) {
+          parsed = parseJmx(fs.readFileSync(full, 'utf8'), full);
+          cachePut(full, stat, parsed);
+        }
+        out.files.push(decorateScanFile(parsed, stat, relPath, rel, options.jmeterVersion));
       } catch (e) {
         out.errors.push({ file: relPath, message: String((e && e.message) || e) });
       }
@@ -926,10 +1001,82 @@ function scanJmx(root, opts) {
   return out;
 }
 
+/**
+ * 异步版扫描（IPC 用）：fs.promises 逐目录读，**解析结果按 mtime/size 缓存**。
+ *
+ * 和 scanJmx 的返回结构逐字段一致 —— 只是不再阻塞主进程。
+ * 顺序按目录深度优先、同级按 readdir 返回顺序，最后统一按 mtime 倒序，
+ * 和同步版结果同序（同一份目录内容）。
+ *
+ * @param {string} root
+ * @param {{jmeterVersion?: string, noCache?: boolean}} [opts]
+ * @returns {Promise<{root:string, files:object[], totalFiles:number, errors:object[], jmeterVersion:string, error?:string}>}
+ */
+async function scanJmxAsync(root, opts) {
+  const options = opts || {};
+  const out = { root: root || '', files: [], totalFiles: 0, errors: [], jmeterVersion: options.jmeterVersion || '' };
+  if (!root) {
+    out.error = '未配置 jmx 目录';
+    return out;
+  }
+
+  const fsp = fs.promises;
+  let rootStat = null;
+  try {
+    rootStat = await fsp.stat(root);
+  } catch (e) {
+    out.error = '目录不存在：' + root;
+    return out;
+  }
+  if (!rootStat.isDirectory()) {
+    out.error = '不是目录：' + root;
+    return out;
+  }
+
+  const walk = async (dir, rel) => {
+    let entries;
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      out.errors.push({ file: rel || '.', message: String((e && e.message) || e) });
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      const relPath = rel ? rel + '/' + ent.name : ent.name;
+      if (ent.isDirectory()) {
+        if (skipScanDir(ent.name)) continue;
+        await walk(full, relPath);
+        continue;
+      }
+      if (!isJmxFile(ent.name)) continue;
+      try {
+        const stat = await fsp.stat(full);
+        // 一次 stat 就能判定缓存是否还有效；命中就不读盘、不解析
+        let parsed = options.noCache ? null : cacheHit(full, stat);
+        if (!parsed) {
+          parsed = parseJmx(await fsp.readFile(full, 'utf8'), full);
+          cachePut(full, stat, parsed);
+        }
+        out.files.push(decorateScanFile(parsed, stat, relPath, rel, options.jmeterVersion));
+      } catch (e) {
+        out.errors.push({ file: relPath, message: String((e && e.message) || e) });
+      }
+    }
+  };
+
+  await walk(root, '');
+  out.files.sort((a, b) => b.mtime - a.mtime);
+  out.totalFiles = out.files.length;
+  return out;
+}
+
 module.exports = {
   parseJmx,
   checkHealth,
   scanJmx,
+  scanJmxAsync,
+  clearScanCache,
   buildDetail,
   readDetail,
   componentKind,

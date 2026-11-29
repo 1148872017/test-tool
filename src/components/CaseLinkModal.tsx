@@ -6,6 +6,7 @@ import { toast } from '../msg';
 import { caseKey, flattenCases, knownCaseKeys, loadCaseIndex } from '../caseIndex';
 import { suggestCases } from '../../shared/suggest';
 import { methodOf, riskTone } from '../utils';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   open: boolean;
@@ -119,7 +120,7 @@ export default function CaseLinkModal({ open, record, onClose, onSaved }: Props)
     <Modal
       open={open}
       onCancel={onClose}
-      width={860}
+      width={DIALOG_W.xl}
       title={record ? `关联用例 · ${record.title}` : '关联用例'}
       okText={saving ? '保存中…' : '保存'}
       cancelText="取消"
@@ -170,13 +171,23 @@ export default function CaseLinkModal({ open, record, onClose, onSaved }: Props)
           <span className="link-suggest-label">可能是</span>
           {suggestions.map((s: any) => (
             <Tooltip key={s.key} title={`命中：${s.hits.join('、')}｜${s.filePath}`}>
-              <span
+              {/*
+                这里用真 <button> 而不是 div + role：`.link-suggest-item` 自己把
+                background / border / 圆角全写死了（不是靠 :hover 才出现），所以浏览器默认的
+                灰底 + 2px 边框会被类盖掉，不需要行内复位，也就不会误伤 :hover。
+                唯一要补的是 fontFamily: 项目没引 antd 的 reset.css，button 不继承 body 字体，
+                不写就会在中文里变成浏览器的默认字体（旁边文字是雅黑）。
+              */}
+              <button
+                type="button"
                 className="link-suggest-item"
+                style={{ fontFamily: 'inherit' }}
+                aria-label={`把「${s.title}」勾上`}
                 onClick={() => setSelected((prev) => (prev.indexOf(s.key) >= 0 ? prev : prev.concat([s.key])))}
               >
                 {s.title}
                 <PlusOutlined className="link-suggest-plus" />
-              </span>
+              </button>
             </Tooltip>
           ))}
           <span className="link-suggest-note">按接口名称 / 模块 / 路径猜的，点了才勾上</span>

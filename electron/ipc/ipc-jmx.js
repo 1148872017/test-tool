@@ -34,6 +34,100 @@ function register(deps) {
    * ------------------------------------------------------ */
 
   /**
+   * 写一个 jmx 文件（同名覆盖前先留 .bak）。
+   *
+   * M1（2026-11-29 评审）：**覆盖前必须先问**，而且覆盖时先写
+   * `xxx.jmx.bak`（同目录、覆盖上一份 bak）。
+   * 为什么这么严：这个文件用户会用 JMeter GUI 手改（改线程数、加断言），
+   * 而「保存到文件」很可能被再点一次 —— 以前 writeFileSync 会无声地把他改的抹掉。
+   *
+   * @returns {{ok:true,file:string,filename:string,backup:string}|{ok:false,code:string,message:string}}
+   */
+  function writeJmxFile(dir, filename, xml) {
+    const targetFile = path.join(dir, filename);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      let backup = '';
+      if (fs.existsSync(targetFile)) {
+        // copyFileSync 保留原始字节（比 readFile+writeFile 更不容易出错），
+        // 目标已存在时默认覆盖 —— 「只留上一份 bak」正是要求的行为
+        backup = targetFile + '.bak';
+        fs.copyFileSync(targetFile, backup);
+      }
+      fs.writeFileSync(targetFile, xml, 'utf8');
+      return { ok: true, file: targetFile, filename, backup };
+    } catch (err) {
+      return { ok: false, code: 'WRITE_FAILED', message: '写文件失败：' + (err && err.message) };
+    }
+  }
+
+  /**
+   * 同名文件的「覆盖 / 另存为 / 取消」确认。
+   *
+   * 语义和 ipc-codegen.js 的 codegen:save 完全一致（按钮顺序、默认项、取消项都相同），
+   * 只是**主进程不一定要弹框**：渲染层能自己弹对话框，所以默认行为是
+   * 「回一个需要确认的结果」，由渲染层决定怎么问用户。
+   *
+   * 渲染层接线契约（另一个子代理负责界面）：
+   *   1. 调 jmxgen:save（不带 confirmOverwrite）→ 若同名文件已存在，返回
+   *      { ok:false, code:'EXISTS', needConfirm:true, file, filename, message }
+   *   2. 用户选「覆盖」   → 带上 confirmOverwrite:true 再调一次（主进程写 .bak 后覆盖）
+   *      用户选「另存为」 → 带上新的 dir 再调一次（等同新建）
+   *      用户选「取消」   → 什么都不做（原文件字节不变，不需要再调）
+   *   3. 老渲染层 / 自动化（不会弹框的）可以传 askOverwriteDialog:true，
+   *      主进程用原生三选弹框代问，行为与 codegen:save 一致。
+   *
+   * @returns {Promise<{action:'write',dir:string}|{action:'stop',result:object}>}
+   */
+  async function resolveOverwrite(payload, dir, filename) {
+    const full = path.join(dir, filename);
+
+    // 渲染层已确认「覆盖」
+    if (payload.confirmOverwrite === true) return { action: 'write', dir };
+
+    // 主进程代问（老渲染层 / 自动化）
+    if (payload.askOverwriteDialog === true && dialog && typeof dialog.showMessageBox === 'function') {
+      const answer = await dialog.showMessageBox(getWindow(), {
+        type: 'warning',
+        title: '文件已存在',
+        message: '这个目录里已经有 ' + filename + ' 了',
+        detail: full + '\n\n覆盖会丢掉你对这个文件做过的修改（比如用 JMeter GUI 改过线程数、加过断言）。\n会先把它备份成 ' + filename + '.bak。',
+        buttons: ['覆盖', '另存到别的目录', '取消'],
+        defaultId: 1,
+        cancelId: 2,
+        noLink: true
+      });
+      if (answer.response === 2) return { action: 'stop', result: { ok: false, canceled: true } };
+      if (answer.response === 1) {
+        const picked = await dialog.showOpenDialog(getWindow(), {
+          title: '另存为：选择目录',
+          properties: ['openDirectory']
+        });
+        if (picked.canceled || !picked.filePaths.length) return { action: 'stop', result: { ok: false, canceled: true } };
+        const otherDir = picked.filePaths[0];
+        // 用户明确选过的目录 → 本会话可信根
+        rememberPicked(otherDir);
+        return { action: 'write', dir: otherDir };
+      }
+      return { action: 'write', dir }; // response === 0：覆盖
+    }
+
+    // 默认：把「要不要覆盖」交回渲染层，主进程不替用户做决定
+    return {
+      action: 'stop',
+      result: {
+        ok: false,
+        code: 'EXISTS',
+        needConfirm: true,
+        file: full,
+        filename,
+        message:
+          '目录里已经有 ' + filename + ' 了，需要你确认：覆盖（会先备份成 ' + filename + '.bak）／另存到别的目录／取消'
+      }
+    };
+  }
+
+  /**
    * 生成 jmx（预览，不写文件）。
    *
    * payload:
@@ -136,14 +230,18 @@ function register(deps) {
       rememberPicked(dir);
     }
 
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      const full = path.join(dir, gen.filename);
-      fs.writeFileSync(full, gen.xml, 'utf8');
-      return { ok: true, file: full, filename: gen.filename };
-    } catch (err) {
-      return { ok: false, message: '写文件失败：' + (err && err.message) };
+    /**
+     * M1：同名文件已存在 → 先问（覆盖 / 另存为 / 取消），**绝不静默覆盖**。
+     * 契约见 resolveOverwrite 的注释（渲染层怎么接线写在那儿）。
+     */
+    const full = path.join(dir, gen.filename);
+    if (fs.existsSync(full)) {
+      const decided = await resolveOverwrite(payload, dir, gen.filename);
+      if (decided.action === 'stop') return decided.result;
+      return writeJmxFile(decided.dir, gen.filename, gen.xml);
     }
+
+    return writeJmxFile(dir, gen.filename, gen.xml);
   });
 
   // ---- JMeter jmx 索引（只读，文件为准） ----
@@ -156,7 +254,13 @@ function register(deps) {
     if (badSeed) return badSeed;
     const bat = detectJmeter();
     const version = bat ? jmeterVersionOf(bat) : '';
-    const res = jmxIndex.scanJmx(dir, { jmeterVersion: version });
+    /**
+     * F10：走异步扫描（fs.promises + 解析缓存）。
+     * 以前这里是 scanJmx 全同步跑（readdirSync + statSync + readFileSync 每个文件），
+     * 目录大一点就把主进程钉住几百毫秒 —— 主进程一停，所有 IPC 和窗口一起停。
+     * 返回结构和同步版逐字段一致，渲染层不用改。
+     */
+    const res = await jmxIndex.scanJmxAsync(dir, { jmeterVersion: version });
     res.jmeter = { path: bat, version, found: !!bat };
     return res;
   });
@@ -265,7 +369,9 @@ function register(deps) {
   /** 不带 jmx 直接启动 JMeter GUI（空工作台，用户自己 Open） */
   handle('jmx:launch', async () => {
     assertUnlocked();
-    return launchJmeter('');
+    // M6：deps.launchJmeter 是**异步版**（main.js 注入 shared-helpers.launchJmeterAsync）——
+    // 它等到子进程真的建起来才回 ok，spawn 的 ENOENT/EACCES 会被判成失败而不是成功。
+    return await launchJmeter('');
   });
 
   /** 用 JMeter GUI 打开某个 jmx（想法 1：一键启动并加载） */
@@ -275,7 +381,7 @@ function register(deps) {
     // 入参守卫：脚本必须在白名单目录内（launchJmeter 内部还会再校验一次路径字符）
     const bad = assertPathIn(String(file));
     if (bad) return bad;
-    return launchJmeter(String(file));
+    return await launchJmeter(String(file));
   });
 
   handle('jmx:pickDir', async () => {

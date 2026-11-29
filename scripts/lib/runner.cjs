@@ -9,7 +9,11 @@
  *
  * 汇总口径：
  *   - 每个套件自己打印 `X/Y passed`（老格式）或 `X passed, Y failed, Z skipped`（跳过感知格式）；
- *   - 这里解析最后一条作为该套件的断言统计，解析不到就记 0，但不影响退出码判定（以子进程退出码为准）。
+ *   - 老格式后面可能带尾缀「（其中 N 项…跳过）」—— 必须解析出来（T7）：
+ *       `60/60 passed（其中 30 项因本机缺 javac/python 跳过）`
+ *       意思是「分母 60、通过 60-N、跳过 N」，跳过不算通过；
+ *   - 解析不到统计，或者统计的分母是 0 —— 一律判 FAIL（T6）：
+ *       零断言的套件以前直接算通过，等于「什么都没测也叫绿」。
  */
 const { spawnSync } = require('child_process');
 const path = require('path');
@@ -20,10 +24,16 @@ const SUITE_TIMEOUT_MS = 10 * 60 * 1000;
 
 const TIER_LABEL = {
   unit: 'unit 档（纯函数 + 临时目录，不依赖本机真实资产）',
-  env: 'env 档（依赖本机真实资产，已过前置检查）'
+  env: 'env 档（依赖本机真实资产，已过前置检查）',
+  one: '单套件（npm run test:one）'
 };
 
-/** 从套件输出里解析断言统计；跳过感知格式优先 */
+/**
+ * 从套件输出里解析断言统计；跳过感知格式优先。
+ *
+ * @returns {{passed:number, failed:number, skipped:number, total:number}|null}
+ *   null = 输出里找不到任何可解析的统计（调用方必须判 FAIL，不许当 0 通过）
+ */
 function parseSummary(out) {
   const text = String(out || '');
   const skipAware = [...text.matchAll(/(\d+)\s+passed,\s*(\d+)\s+failed,\s*(\d+)\s+skipped/g)];
@@ -34,12 +44,22 @@ function parseSummary(out) {
     const skipped = Number(m[3]);
     return { passed, failed, skipped, total: passed + failed + skipped };
   }
-  const legacy = [...text.matchAll(/(\d+)\s*\/\s*(\d+)\s+passed/g)];
+  /*
+   * 老格式（可带「（其中 N 项…跳过）」尾缀）。
+   * 注意分子本身已经含跳过项：`60/60 passed（其中 30 项跳过）` = 通过 30、跳过 30、共 60。
+   * 以前这里只认「X/Y passed」，于是那几个带尾缀的套件在汇总里永远显示 skipped:0，
+   * 「60/60 全绿」其实是「30 项根本没跑」。
+   */
+  const legacy = [
+    ...text.matchAll(/(\d+)\s*\/\s*(\d+)\s+passed(?:[（(]\s*其中\s*(\d+)\s*项[^）)\n]*跳过[^）)\n]*[）)])?/g)
+  ];
   if (legacy.length) {
     const m = legacy[legacy.length - 1];
-    const passed = Number(m[1]);
+    const passedRaw = Number(m[1]);
     const total = Number(m[2]);
-    return { passed, failed: total - passed, skipped: 0, total };
+    const skipped = m[3] === undefined ? 0 : Number(m[3]);
+    const passed = Math.max(0, passedRaw - skipped);
+    return { passed, failed: Math.max(0, total - passedRaw), skipped, total };
   }
   return null;
 }
@@ -62,7 +82,7 @@ function indent(text, prefix) {
 
 /**
  * 逐个跑套件并汇总。
- * @param {'unit'|'env'} tier
+ * @param {'unit'|'env'|'one'} tier
  * @param {string[]} files scripts/ 下的文件名
  * @returns {number} 进程退出码：0 全通过，1 有失败
  */
@@ -85,47 +105,62 @@ function runTier(tier, files) {
     const out = String(r.stdout || '') + String(r.stderr || '');
     const summary = parseSummary(out);
     const skippedLines = extractSkips(out);
-    const crashed = r.error || r.status === null;
-    const ok = !crashed && r.status === 0 && (!summary || summary.failed === 0);
+
+    // 子进程没起来 / 被信号杀：这是 infra（环境问题），不是「有断言失败」
+    const crashed = !!r.error || r.status === null;
+    // 零断言：没打印统计，或分母是 0 —— 以前这两种都算 PASS，等于「什么都没测也是绿的」
+    const zeroAssertion = !summary || summary.total === 0;
+    const ok = !crashed && r.status === 0 && !zeroAssertion && summary.failed === 0;
 
     const head = `[${String(i + 1).padStart(2, '0')}/${files.length}] ${ok ? 'PASS' : 'FAIL'}  ${file}`;
-    const stat = summary ? `  ${summary.passed}/${summary.total}${summary.skipped ? `（跳过 ${summary.skipped}）` : ''}` : '';
+    const stat = summary
+      ? `  ${summary.passed}/${summary.total}${summary.skipped ? `（跳过 ${summary.skipped}）` : ''}`
+      : '';
     console.log(`\n${head}${stat}  ${ms}ms`);
 
     if (skippedLines.length) {
       for (const l of skippedLines) console.log('       ' + l);
     }
+    if (zeroAssertion && !crashed) {
+      console.log('  ! 零断言：套件没打印可解析的统计（既没 `X/Y passed` 也没 `X passed, Y failed, Z skipped`）');
+      console.log('  ! 这条以前会被算成通过 —— 现在一律判 FAIL，让「什么都没测」不再等于绿');
+    }
     if (!ok) {
-      if (r.error) {
-        console.log(`  ! 子进程异常：${r.error.code || ''} ${r.error.message || r.error}`);
+      if (crashed) {
+        console.log(`  ! infra 失败：子进程异常 ${r.error ? r.error.code || r.error.message : 'status=null（超时/被杀）'}`);
       } else {
         console.log(`  ! 退出码 ${r.status}${r.signal ? ' / 信号 ' + r.signal : ''}`);
       }
       if (out.trim()) console.log(indent(out, '  | '));
     }
 
-    rows.push({ file, ok, ms, summary, crashed });
+    rows.push({ file, ok, ms, summary, crashed, zeroAssertion });
   }
 
   const failed = rows.filter((r) => !r.ok);
+  const infraFailed = rows.filter((r) => !r.ok && r.crashed);
   const totalPassed = rows.reduce((s, r) => s + (r.summary ? r.summary.passed : 0), 0);
   const totalTotal = rows.reduce((s, r) => s + (r.summary ? r.summary.total : 0), 0);
   const totalSkipped = rows.reduce((s, r) => s + (r.summary ? r.summary.skipped : 0), 0);
 
   console.log(`\n===== ${tier} 档汇总 =====`);
   for (const r of rows) {
-    const stat = r.summary ? `${r.summary.passed}/${r.summary.total}` : '统计未解析';
-    console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.file.padEnd(26)} ${stat.padEnd(12)} ${r.ms}ms`);
+    // 跳过数在套件行也要出现：只在总汇总里露一次，很容易被忽略
+    const stat = r.summary
+      ? `${r.summary.passed}/${r.summary.total}${r.summary.skipped ? `（跳过 ${r.summary.skipped}）` : ''}`
+      : '统计未解析（零断言）';
+    console.log(`  ${r.ok ? 'PASS' : r.crashed ? 'INFRA' : 'FAIL'}  ${r.file.padEnd(26)} ${stat.padEnd(18)} ${r.ms}ms`);
   }
   const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
   const judged = totalTotal - totalSkipped;
   console.log(
     `\n套件 ${rows.length - failed.length}/${rows.length} 通过，判定 ${totalPassed}/${judged} 通过` +
       (totalSkipped ? `，${totalSkipped} 项显式跳过（共 ${totalTotal} 项）` : '') +
+      (infraFailed.length ? `，${infraFailed.length} 个套件 infra 失败（环境问题，不是产品问题）` : '') +
       `，耗时 ${secs}s`
   );
   if (totalSkipped) {
-    console.log('跳过项不算失败，但都在上面逐个列出来了（搜索 SKIP）。');
+    console.log('跳过项不算失败，也**不算通过**（判定分母里已扣掉），并且都在上面逐个列出来了（搜索 SKIP）。');
   }
   if (failed.length) {
     console.log('\n失败套件：' + failed.map((r) => r.file).join('、'));

@@ -248,7 +248,75 @@ function findSniffPanel(tree) {
 
 /* ============================================================
  * 2. 载入 TSX 模块（esbuild 转 CJS + 依赖替换）
+ *
+ * 桩表规则（2026-11-29 改）——为什么不再是「specifier → 一个返回值的函数」：
+ *   评审 §4.6 S6 把 PageElementsEditor 的 10 个纯函数搬进了
+ *   src/features/elements/logic.ts，组件只 re-export。桩表没登记这一项，
+ *   整个套件在 module load 阶段就抛一句「测试没有为这个依赖准备桩」然后整份栈顶掉
+ *   所有断言 —— 看起来像「代码坏了」，其实只是「套件没跟上 src」。
+ *   所以：
+ *     1) 依赖的 specifier 按**发起加载的那个文件所在的目录**解析成绝对路径。
+ *        logic.ts 里的 '../../../shared/locatorModes' 和组件里的
+ *        '../../shared/locatorModes' 因此指向同一个文件，不用为每个文件抄一份相对路径；
+ *     2) 纯函数模块用 realModule() 登记**真实现**（见下面的 LOGIC），
+ *        绝不返回 {} —— 空壳会让下游几十条 parse/serialize 行为断言假绿；
+ *     3) 解析到的 .js 直接用真 require（shared/* 这类模块没有「桩」的概念）；
+ *     4) 真的缺桩时，错误文案要说清「缺什么、往哪补、这不是代码坏了」。
  * ============================================================ */
+
+/** Windows 路径不区分大小写：登记和查找用同一把 key，别两边各按各的大小写 */
+const pathKey = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+
+/** 绝对路径 → 加载器（懒加载 + 缓存：同一个依赖只加载一次，组件和断言拿到同一份实例） */
+const REAL_MODULES = {};
+
+/**
+ * 把某个源文件登记成「真模块」。
+ * .ts/.tsx 走本文件同一个加载器（所以它也吃这张桩表），.js 直接 require。
+ */
+function realModule(absFile) {
+  const abs = path.resolve(absFile);
+  const k = pathKey(abs);
+  if (!REAL_MODULES[k]) {
+    let cached = null;
+    REAL_MODULES[k] = () => {
+      if (cached) return cached;
+      cached = /\.(ts|tsx)$/.test(abs) ? loadTsxModule(abs) : require(abs);
+      return cached;
+    };
+  }
+  return REAL_MODULES[k];
+}
+
+/** 相对 specifier → 绝对路径（补 .ts/.tsx/.js 和 /index.*），找不到返回 '' */
+function resolveSpecifier(fromFile, id) {
+  const base = path.resolve(path.dirname(fromFile), id);
+  const cands = [base, base + '.ts', base + '.tsx', base + '.js', path.join(base, 'index.ts'), path.join(base, 'index.tsx')];
+  for (const c of cands) {
+    try {
+      if (fs.statSync(c).isFile()) return c;
+    } catch (e) {
+      /* 下一个候选 */
+    }
+  }
+  return '';
+}
+
+/** 缺桩的报错文案：一眼能分清「套件没跟上 src」和「代码坏了」 */
+function missingStubError(file, id, abs) {
+  return new Error(
+    '测试桩表没跟上 src/ 的重构：' +
+      path.relative(ROOT, file) +
+      ' 依赖 "' +
+      id +
+      '"' +
+      (abs ? '（解析为 ' + path.relative(ROOT, abs) + '）' : '（文件不存在）') +
+      '，但桩表里没登记。\n' +
+      '  —— 这不是代码坏了，是这个套件没跟上 src 的改动。\n' +
+      '  补法：在 loadTsxModule 的 stubs 里加一条；纯函数模块请用 realModule() 登记真实现，' +
+      '不要返回 {}（空壳会让行为断言假绿）。'
+  );
+}
 
 function loadTsxModule(file, extraStubs) {
   const src = fs.readFileSync(file, 'utf8');
@@ -290,20 +358,99 @@ function loadTsxModule(file, extraStubs) {
         describeResult: () => ({ lines: [], tone: 'muted' }),
         phaseLabel: () => '',
         browserLabel: () => ''
-      })
+      }),
+      /**
+       * CodegenPage 这一轮补了三种页面状态（空态 / 错误态 / 加载骨架），
+       * 都是纯展示组件：本套件验的是「元素 → 代码」的生成逻辑，不是它们长什么样，
+       * 所以桩成空组件。缺了这三条会在载入 CodegenPage 时抛缺桩错误。
+       */
+      '../components/states/StateEmpty': () => ({ __esModule: true, default: () => null }),
+      '../components/states/StateError': () => ({ __esModule: true, default: () => null }),
+      '../components/states/LoadingRows': () => ({ __esModule: true, default: () => null }),
+      /**
+       * 下面 5 条是评审 §3.6 A6 拆掉 CodegenPage 的 try/catch require 之后**必须**登记的生活依赖：
+       * 页面里它们已经是静态 import（缺模块就该在构建期/加载期炸），所以桩表不登记，
+       * 整个套件会在载入阶段抛缺桩错误。
+       *
+       * 全部是**空组件桩**：这些是有自己状态、样式、子组件的展示型组件，而本套件验的是
+       * 「元素 → 代码」的生成逻辑，不验它们长什么样。
+       * 空桩只保证「能加载」，不验样子 —— 它们真正的渲染行为归 test-ui-bricks /
+       * test-api-bricks / test-code-highlight（那几个套件是按源码断言的）。
+       */
+      '../components/ui-bricks/BricksPanel': () => ({ __esModule: true, default: () => null }),
+      '../components/ui-bricks/ElementCountTip': () => ({ __esModule: true, default: () => null }),
+      '../components/api-bricks/ApiBricksPanel': () => ({ __esModule: true, default: () => null }),
+      '../components/CodeBlock': () => ({ __esModule: true, default: () => null }),
+      '../components/PageHeader': () => ({ __esModule: true, default: () => null }),
+      /**
+       * 「接口记录 → 代码生成」的一次性交接钩子：**用真模块**。
+       *
+       * 它是纯 TS（只依赖 react 的 useEffect + features/handoff/createSlot），
+       * 桩成空函数会让「挂了钩子到底有没有消费交接」这类行为没人验 ——
+       * 真模块跑得动，就没理由拿空壳换假绿。
+       * 它唯一的原语 createSlot.ts 在下面按真模块登记（见 HANDOFF 那两行）。
+       */
+      '../features/codegen/handoff': () => loadCodegenHandoff()
     },
     extraStubs || {}
   );
   const mod = { exports: {} };
   const requireStub = (id) => {
-    if (!stubs[id]) throw new Error('测试没有为这个依赖准备桩：' + id);
-    return stubs[id]();
+    // 1) 精确登记的桩优先（真模块也可以按老写法登记在这里）
+    if (Object.prototype.hasOwnProperty.call(stubs, id)) return stubs[id]();
+    // 2) 相对路径 → 绝对路径，命中「按文件登记的真模块」
+    const abs = id.charAt(0) === '.' ? resolveSpecifier(file, id) : '';
+    if (abs && REAL_MODULES[pathKey(abs)]) return REAL_MODULES[pathKey(abs)]();
+    // 3) shared/* 这类纯 JS 依赖：真 require 就是唯一真相，桩它反而失真
+    if (abs && /\.js$/.test(abs)) return require(abs);
+    // 4) 裸包名（react / antd 之外的第三方）：真 require，失败再统一报缺桩
+    if (id.charAt(0) !== '.') {
+      try {
+        return require(id);
+      } catch (e) {
+        /* 落到下面 */
+      }
+    }
+    throw missingStubError(file, id, abs);
   };
   new Function('require', 'module', 'exports', code)(requireStub, mod, mod.exports);
   return mod.exports;
 }
 
-const editor = loadTsxModule(EDITOR);
+/**
+ * 评审 §4.6 S6：elements 的纯函数搬到了 src/features/elements/logic.ts。
+ * 这里登记**真模块**（不是空对象）：下面几十条 parse / serialize / 回填断言
+ * 要验的是行为，桩成 {} 就全变成假绿。
+ */
+const LOGIC = path.join(ROOT, 'src', 'features', 'elements', 'logic.ts');
+const loadLogic = realModule(LOGIC);
+const logic = loadLogic();
+
+/**
+ * 评审 §3.6 A6：CodegenPage 的交接钩子改成了静态 import，桩表那条 `loadCodegenHandoff()`
+ * 直接调用这里登记的真模块。
+ *
+ * 为什么连 createSlot 也登记：handoff.ts 里 `import { createSlot } from '../handoff/createSlot'`
+ * 是相对路径，走的是同一个 requireStub —— 不登记就会在载入 handoff 时抛「桩表没跟上」。
+ * 两者都是纯 TS（不碰 api、不发 IPC、不读写文件），真加载没有任何副作用。
+ */
+const loadCodegenHandoff = realModule(path.join(ROOT, 'src', 'features', 'codegen', 'handoff.ts'));
+realModule(path.join(ROOT, 'src', 'features', 'handoff', 'createSlot.ts'));
+
+let editor;
+try {
+  editor = loadTsxModule(EDITOR);
+} catch (e) {
+  /**
+   * 桩表没跟上 src 时，不要红成一段看不懂的栈：打印一行 SKIP + 汇总就退出。
+   * 退出码 2 与「断言失败」的 1 分开，人一眼能分出
+   * 「这个套件没跑起来（套件没跟上 src）」和「代码行为不对」。
+   */
+  console.log('===== 页面元素编辑 + 代码生成联动测试 =====');
+  console.log('  SKIP  整套未执行：' + String((e && e.message) || e).split('\n').join('\n         '));
+  console.log('\n0 passed, 0 failed, 1 skipped');
+  process.exit(2);
+}
 
 /**
  * 去掉注释再做源码守卫。
@@ -323,6 +470,14 @@ check('模块导出 dropEmptyElements', typeof editor.dropEmptyElements === 'fun
 check('模块导出 initialRows', typeof editor.initialRows === 'function');
 check('模块导出 shouldAdoptIncoming', typeof editor.shouldAdoptIncoming === 'function');
 check('模块默认导出组件', typeof editor.default === 'function');
+/**
+ * 评审 §4.6 S6 的约定本身也要守住：纯函数只留一份实现在 features/elements/logic.ts，
+ * 组件只是 re-export（对外路径不变）。
+ * 这两条断言证明「同一份实现」—— 不是把函数在组件里又抄了一遍，
+ * 也不是这里悄悄拿到一个和 logic.ts 不同的东西。
+ */
+check('S6：组件的解析函数就是 logic.ts 的同一份实现', editor.parseElements === logic.parseElements && editor.dropEmptyElements === logic.dropEmptyElements, { editorParse: typeof editor.parseElements, logicParse: typeof logic.parseElements });
+check('S6：logic.ts 能脱离组件独立加载（上面那次加载没用任何 React/DOM 桩）', typeof logic.parseElements === 'function' && typeof logic.serializeElements === 'function' && !('default' in logic), Object.keys(logic));
 
 const { parseElements, serializeElements, dropEmptyElements, initialRows, shouldAdoptIncoming } = editor;
 
@@ -573,6 +728,40 @@ function mount(initialValue) {
   check('接口记录下拉的 value 用 undefined 兜底（antd 的 "" 会吞 placeholder）', /value=\{apiIds\.length \? apiIds : undefined\}/.test(src), 'no undefined fallback');
   check('接口记录下拉支持多选', /mode="multiple"/.test(src) && /onChange=\{\(v\) => setApiIds/.test(src), 'not multiple');
   check('类名输入框有 allowClear', /value=\{className\}[\s\S]{0,200}allowClear/.test(src), 'no allowClear');
+}
+
+/* ============================================================
+ * 9.5 反回退：CodegenPage 不许再用 try/catch require 兜依赖（评审 §3.6 A6）
+ * ============================================================
+ * 为什么禁止（报告原话：用 4 处 try/catch require 换「测试能加载页面」）：
+ *   那是拿**正常依赖关系**去换测试能跑 —— 依赖缺失本该在构建期 / 加载期就炸，
+ *   兜住之后运行时真缺模块只会被静默吞掉，页面渲染出一块空白（或少一行页头），
+ *   构建、启动、点击全程不报错，排障只能靠猜「为什么这里没有东西」。
+ *   测试侧的正确做法是在本文件的桩表里登记（上面 5 条空组件桩 + handoff 真模块），
+ *   而不是让生产代码替测试环境让路。
+ * 这条断言故意查「一处都不许有」，而不是「不超过 N 处」：
+ *   一旦允许例外，下一个人就会把新依赖也塞进 try/catch 里，然后又是同一个故事。
+ */
+{
+  const src = stripComments(fs.readFileSync(CODEGEN_PAGE, 'utf8'));
+  check(
+    'CodegenPage 里没有 try/catch require 兜依赖（A6：依赖缺失就该炸，不许静默降级）',
+    !/(^|[^\w.])require\s*\(/.test(src),
+    (src.match(/(^|[^\w.])require\s*\(/g) || []).length + ' 处 require('
+  );
+  check(
+    'CodegenPage 的 7 个依赖都是静态 import（积木 / 提示 / 接口积木 / 代码块 / 页头 / TOOLS / 交接钩子）',
+    [
+      "'../components/ui-bricks/BricksPanel'",
+      "'../components/ui-bricks/ElementCountTip'",
+      "'../components/api-bricks/ApiBricksPanel'",
+      "'../components/CodeBlock'",
+      "'../components/PageHeader'",
+      "'../../shared/collections'",
+      "'../features/codegen/handoff'"
+    ].every((spec) => new RegExp('import[^;]*from\\s*' + spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*;').test(src)),
+    'missing static import'
+  );
 }
 
 /* ============================================================

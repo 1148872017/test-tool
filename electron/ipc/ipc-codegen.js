@@ -164,11 +164,12 @@ function register(deps) {
    * 生成代码（预览，不写文件）。
    *
    * payload:
-   *   targetKey  生成目标（java-restassured / python-pytest / ...）
-   *   apiId      接口记录 id（kind=api 用）
-   *   page       页面信息（kind=page 用）
-   *   json       JSON 文本（kind=model 用）
-   *   className  类名（可选）
+   *   targetKey    生成目标（java-restassured / python-pytest / ...）
+   *   apiId        接口记录 id（kind=api 用）
+   *   page         页面信息（kind=page 用）
+   *   json         JSON 文本（kind=model 用）
+   *   className    类名（可选）
+   *   packageName  Java 基包名（可选，M5）：空 = 该目标的老默认值
    */
   handle('codegen:preview', async (e, payload = {}) => {
     assertUnlocked();
@@ -179,7 +180,20 @@ function register(deps) {
       className: String(payload.className || '').trim(),
       page: payload.page,
       json: payload.json,
-      sql: payload.sql
+      sql: payload.sql,
+      /**
+       * M5 链路的最后一米：界面填的「基包名」必须原样传到生成器。
+       *
+       * 少这一行，页面对象还是会写 com.test.pages，而积木产物写
+       * `<用户填的包>.pages` —— 同一个工程里两份文件必然编译不过，
+       * 而且 javac 把「import 一个不存在的包」当缺依赖放过，门禁也抓不到。
+       *
+       * 这里**只 trim、不校验**：包名的合法性只有 shared/codegen.js 的
+       * javaPackageOf 一份实现（非法时 generate 直接回 ok:false，界面照原样弹出来）。
+       * 在这里再写一遍规则就是第三种口径，迟早漂。
+       * 空串 / 没这个键 = 用该目标的老默认值（向后兼容已被断言钉住）。
+       */
+      packageName: String(payload.packageName || '').trim()
     };
 
     // 接口数据来源：优先 apiData（OpenAPI 文件解析结果），其次 apiIds（多接口）/ apiId（单接口，查库）
@@ -227,12 +241,23 @@ function register(deps) {
       className: String(payload.className || '').trim(),
       page: payload.page,
       json: payload.json,
-      sql: payload.sql
+      sql: payload.sql,
+      /** 同 codegen:preview：只 trim 不校验，合法性归 shared/codegen.js 的 javaPackageOf */
+      packageName: String(payload.packageName || '').trim()
     };
     const apiErr = attachApiInput(input, payload, store);
     if (apiErr) return apiErr;
 
-    // 有现成代码就直接写它；没有才按输入参数重新生成
+    /**
+     * 有现成代码就直接写它；没有才按输入参数重新生成。
+     *
+     * 为什么 inline 分支**不碰** packageName：
+     * 走这条路的 code 是积木面板拼出来的「完整文件」，`package` 行已经在文本里了
+     * （面板自己的包名输入框写进去的）。这时再按 input.packageName 去改，就是拿
+     * 界面上的另一份包名覆盖用户眼前已经看到的 package —— 写盘内容必须和用户
+     * 看到的一字不差，所以这个键在有 code 的情况下直接不用（也不报错，界面上
+     * doSaveBricks 本来就不发它）。
+     */
     const gen = inlineCode ? { ok: true, code: inlineCode, filename: inlineName } : codegen.generate(targetKey, input);
     if (!gen.ok) return gen;
 

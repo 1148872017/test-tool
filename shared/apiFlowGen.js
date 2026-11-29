@@ -647,6 +647,15 @@ function generateApiFlow(o) {
   const has = (id) => usedIds.indexOf(id) >= 0;
   const imports = [];
   if (lang === 'java') {
+    /**
+     * `@Test` 的类型必须自己 import（v0.74）。
+     *
+     * 和 uiStepGen 同一个病：方法体第一行就是 `@Test`，但 import 清单里只有 RestAssured/Hamcrest。
+     * 门禁那侧拿 CONTEXT_ANNOTATIONS 把「注解没 import」放过去了，产物本身编不过
+     * （`cannot find symbol: class Test`）。接口积木的产物同样是独立类、不继承基类，
+     * 注解类型只能自己带。
+     */
+    imports.push('org.testng.annotations.Test');
     // 这两条是「总是」：没有 Response 变量和 given() 什么都写不出来
     imports.push('io.restassured.response.Response');
     imports.push('static io.restassured.RestAssured.given');

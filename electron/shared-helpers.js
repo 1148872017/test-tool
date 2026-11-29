@@ -128,7 +128,7 @@ function jmeterVersionOf(batPath) {
 }
 
 /**
- * 启动 JMeter。
+ * 启动 JMeter —— 校验 + 探测（同步，纯参数活，不碰子进程）。
  *
  * Windows 上**不能直接 spawn 一个 .bat**：Node 从 CVE-2024-27980 修复后
  * 禁止直接执行批处理文件，会抛 EINVAL。必须经 cmd.exe。
@@ -137,8 +137,10 @@ function jmeterVersionOf(batPath) {
  * 一个字符串，`x.jmx & calc` 就是两条命令。现在用
  * `cmd.exe /d /s /c ""jmeter.bat" "-t" "x.jmx""`，每个参数单独加引号，
  * 并且先校验脚本路径里没有会被 cmd 解释的字符（见 shared/shell-safety.js）。
+ *
+ * @returns {{ok:false,code:string,message:string} | {ok:true,bat:string,args:string[],cwd:string,command:string}}
  */
-function launchJmeter(settings, saveSettings, jmxFile) {
+function prepareLaunch(settings, saveSettings, jmxFile) {
   /**
    * 先校验入参，再探 JMeter：
    * 非法脚本路径属于「输入错误」，不管本机装没装 JMeter 都该直接拒绝，
@@ -171,37 +173,145 @@ function launchJmeter(settings, saveSettings, jmxFile) {
   // 只用于界面展示与排查（"命令到底是什么"），实际执行走 argv
   const command = [quoteForDisplay(bat)].concat(args.map(quoteForDisplay)).join(' ');
 
-  try {
-    const child =
-      process.platform === 'win32'
-        ? (() => {
-            const inv = buildCmdExeInvocation(bat, args);
-            return spawn(inv.file, inv.args, {
-              cwd: path.dirname(bat),
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: false,
-              windowsVerbatimArguments: true
-            });
-          })()
-        : spawn(bat, args, { cwd: path.dirname(bat), detached: true, stdio: 'ignore' });
-    child.on('error', (err) => {
-      console.error('[jmeter] spawn error', err);
-    });
-    child.unref();
-    return { ok: true, jmeter: bat, version: jmeterVersionOf(bat), command };
-  } catch (err) {
-    const code = (err && err.code) || '';
-    let message = (err && err.message) || '启动 JMeter 失败';
-    if (code === 'EINVAL') {
-      message = '启动失败（EINVAL）：Windows 不允许直接执行 .bat，已改用 cmd.exe 方式；如果仍失败请检查路径是否含特殊字符';
-    } else if (code === 'ENOENT') {
-      message = '启动失败：找不到 ' + bat + '，请到设置里重新指定';
-    } else if (code === 'EACCES') {
-      message = '启动失败：没有执行权限，' + bat;
-    }
-    return { ok: false, code, message };
+  return { ok: true, bat, args, cwd: path.dirname(bat), command };
+}
+
+/**
+ * spawn 的 error → 能直接展示的失败结果（M6）。
+ *
+ * 为什么单独一段：spawn 的 ENOENT / EACCES **不会同步抛出**，
+ * 只会异步 emit('error')。老实现用 try/catch 接它，那两个分支是永远走不到的死代码 ——
+ * 启动失败会被报成「启动成功」，用户看着空桌面等 JMeter。
+ */
+function spawnFailResult(err, bat) {
+  const code = (err && err.code) || '';
+  let message = (err && err.message) || '启动 JMeter 失败';
+  if (code === 'EINVAL') {
+    message = '启动失败（EINVAL）：Windows 不允许直接执行 .bat，已改用 cmd.exe 方式；如果仍失败请检查路径是否含特殊字符';
+  } else if (code === 'ENOENT') {
+    message = '启动失败：找不到 ' + bat + '，请到设置里重新指定';
+  } else if (code === 'EACCES') {
+    message = '启动失败：没有执行权限，' + bat;
   }
+  return { ok: false, code, message };
+}
+
+/** 按平台真正 spawn（返回 child 或抛出同步异常） */
+function spawnJmeter(plan) {
+  if (process.platform === 'win32') {
+    const inv = buildCmdExeInvocation(plan.bat, plan.args);
+    return spawn(inv.file, inv.args, {
+      cwd: plan.cwd,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+      windowsVerbatimArguments: true
+    });
+  }
+  return spawn(plan.bat, plan.args, { cwd: plan.cwd, detached: true, stdio: 'ignore' });
+}
+
+/**
+ * 启动 JMeter（同步返回）—— **保留给「只关心入参校验」的调用方**。
+ *
+ * ⚠️ 它看不到异步失败：spawn 的 ENOENT / EACCES 在返回之后才到。
+ * 生产链路（IPC handler）请用下面的 launchJmeterAsync，那个会等到
+ * 子进程真的建起来（'spawn' 事件）才回 ok。
+ *
+ * @param {object} settings
+ * @param {Function} saveSettings
+ * @param {string} [jmxFile]
+ * @param {(result: {ok:false,code:string,message:string}) => void} [onFail] 异步失败回调
+ */
+function launchJmeter(settings, saveSettings, jmxFile, onFail) {
+  const plan = prepareLaunch(settings, saveSettings, jmxFile);
+  if (!plan.ok) return plan;
+
+  let child;
+  try {
+    child = spawnJmeter(plan);
+  } catch (err) {
+    return spawnFailResult(err, plan.bat);
+  }
+  // 异步失败：这里至少不能静默 —— 落日志 + 交给调用方决定怎么提示
+  child.on('error', (err) => {
+    console.error('[jmeter] spawn error', err);
+    if (typeof onFail === 'function') {
+      try {
+        onFail(spawnFailResult(err, plan.bat));
+      } catch (e) {
+        /* 回调自己炸了不能再连累启动流程 */
+      }
+    }
+  });
+  try {
+    child.unref();
+  } catch (e) {
+    /* ignore */
+  }
+  return { ok: true, jmeter: plan.bat, version: jmeterVersionOf(plan.bat), command: plan.command };
+}
+
+/**
+ * 启动 JMeter（异步，**生产链路用这个**）。
+ *
+ * 判成功的口径：Node 的 'spawn' 事件 —— 它代表子进程真的被创建了（execve 成功）。
+ * 失败口径：'error' 事件（ENOENT / EACCES / EINVAL …）。
+ * 这样「启动失败」再也不会被报成「启动成功」。
+ *
+ * 兜底：极少数环境下 spawn 事件迟迟不来（杀软拦截 / 网络盘上的 exe），
+ * 5 秒后就按「已发出启动」返回 —— 卡死不返回比如实汇报更糟。
+ *
+ * @returns {Promise<{ok: boolean, code?: string, message?: string, jmeter?: string, version?: string, command?: string}>}
+ */
+function launchJmeterAsync(settings, saveSettings, jmxFile) {
+  const plan = prepareLaunch(settings, saveSettings, jmxFile);
+  if (!plan.ok) return Promise.resolve(plan);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    const ok = () => done({ ok: true, jmeter: plan.bat, version: jmeterVersionOf(plan.bat), command: plan.command });
+
+    let child;
+    try {
+      child = spawnJmeter(plan);
+    } catch (err) {
+      done(spawnFailResult(err, plan.bat));
+      return;
+    }
+
+    child.once('spawn', () => {
+      // JMeter GUI 是用户要留着的独立窗口：detached + unref，主程序退出不连坐
+      try {
+        child.unref();
+      } catch (e) {
+        /* ignore */
+      }
+      ok();
+    });
+    child.once('error', (err) => {
+      console.error('[jmeter] spawn error', err);
+      done(spawnFailResult(err, plan.bat));
+    });
+
+    timer = setTimeout(() => {
+      console.warn('[jmeter] 等不到 spawn 事件，按已启动处理');
+      try {
+        child.unref();
+      } catch (e) {
+        /* ignore */
+      }
+      ok();
+    }, 5000);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
 }
 
 /** 展示用的引号（不做安全承诺，执行走 argv） */
@@ -552,7 +662,10 @@ module.exports = {
   publicSettings,
   detectJmeter,
   jmeterVersionOf,
+  prepareLaunch,
   launchJmeter,
+  launchJmeterAsync,
+  spawnFailResult,
   DIR_SETTING_KEYS,
   rememberPicked,
   rememberRoot,

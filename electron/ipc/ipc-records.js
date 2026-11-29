@@ -12,6 +12,124 @@ const faker = require('../../shared/faker');
 const { COLLECTION_MAP } = require('../../shared/collections');
 const { buildTemplate, templateFileName } = require('../../shared/importTemplate');
 
+/* ------------------------------------------------------------------ *
+ * D9：IPC 失败的**唯一约定**（这一批的边界改动，改之前先读这段）
+ *
+ * 以前同一个失败在界面上有三种形态：抛异常 / 返回 {ok:false} / 返回 {ok:false,code}，
+ * 而真正的机器可读信号 `err.code` 在 IPC 边界上**必然丢失** ——
+ * Electron 只把 Error.message 序列化过去（`Error invoking remote method 'x': Error: ...`），
+ * 于是 ipc-records.js 里 catch 完再 `return {ok:false, message}` 的地方（原来 275 行附近）
+ * 把 code 一起扔了，界面只能靠中文字符串猜是哪一类失败。
+ *
+ * 现在的约定（本批次起全 electron 侧一致）：
+ *   1. **业务上的「预期拒绝」返回结果对象**：`{ ok:false, code, message }`
+ *      （路径守卫越界、参数不合法、锁屏态……这些是正常分支，不该炸 Promise）；
+ *   2. **意外失败一律 throw**，并且 Error 上带 `code`；
+ *   3. 边界（本文件的 ipcWrap / ipc-app.js 的同名包装）把异常再包一层，
+ *      在 message 前面加 `[CODE] ` 标记 —— 这是**唯一能跨 Electron IPC 传 code 的办法**；
+ *   4. preload.js 的 decodeIpcError 把标记剥掉、把 code 还原到 Error 上，
+ *      所以渲染层拿到的永远是「一句干净的话 + err.code」。
+ *
+ * 结论：无论走哪条通道，渲染层都能靠 `err.code` / `res.code` 判断类型，不用读中文文案。
+ * ------------------------------------------------------------------ */
+
+/** 标记格式：`[CODE] 人话`。preload.js 里 keep in sync（decodeIpcError） */
+function encodeIpcError(code, message) {
+  return '[' + code + '] ' + String(message === undefined || message === null ? '' : message);
+}
+
+/**
+ * 把任意异常收成「带 code 的 Error」，message 里带可解析标记。
+ * 已经是规范化过的（带标记）就不再叠一层。
+ */
+function toIpcError(err, fallbackCode) {
+  const code = String((err && err.code) || fallbackCode || 'IPC_FAILED');
+  const raw = String((err && err.message) || err || '未知错误');
+  const err2 = new Error(raw.indexOf('[' + code + ']') === 0 ? raw : encodeIpcError(code, raw));
+  err2.code = code;
+  if (err && err.stack) err2.stack = err.stack;
+  return err2;
+}
+
+/**
+ * handler 包装：意外失败统一成带 code 的异常。
+ *
+ * LOCKED 原样抛出（不加工）：ipc-guard 的解锁守卫就是靠 code='LOCKED' 被上层识别的，
+ * 这一层不该动它的语义，也不该把它变成结果对象。
+ */
+function ipcWrap(fn) {
+  return async function wrapped(event, ...args) {
+    try {
+      return await fn(event, ...args);
+    } catch (err) {
+      if (err && err.code === 'LOCKED') throw err;
+      throw toIpcError(err, 'IPC_FAILED');
+    }
+  };
+}
+
+/** 结果通道的失败对象：code 必须给（没给就按 fallback），message 给人看 */
+function fail(code, message, extra) {
+  return Object.assign({ ok: false, code: String(code || 'IPC_FAILED'), message: String(message || '') }, extra || {});
+}
+
+/* ------------------------------------------------------------------ *
+ * data:import 的护栏（评审报告 §3.3 P2：读文件无 try/catch、无大小上限）
+ *
+ * 64 MB 这个数的来由（不是随手拍的）：
+ *   导入这条路径是「整份读进内存 → JSON.parse → 逐条写库」，三步全在内存里：
+ *     ① fs.readFileSync 先把整份文本读成一个字符串（64 MB 文件 ≈ 64~128 MB 常驻）；
+ *     ② JSON.parse 得到的对象图一般是文本体积的 1.5~3 倍；
+ *     ③ store.importAll 还会对每行算内容哈希、建判重索引。
+ *   64 MB 已经能装下「两万条接口记录」这种量级的 JSON 导出，正常备份远到不了；
+ *   再大就不是这个程序该在内存里扛的了 —— 那种体量应该走 .db 整库备份那条路
+ *   （那是流式读文件 + 校验，不经过这里）。
+ * 超过上限**直接拒绝**，不去试「也许能读进来」：读进来也是卡死界面。
+ * ------------------------------------------------------------------ */
+const IMPORT_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * 把 JSON.parse 的报错翻译成「大概是哪一行哪一列」。
+ *
+ * 为什么要这个：原来的文案只有「不是合法的 JSON 文件」，用户拿着一个 3000 行的
+ * 导出文件根本不知道从哪找起。Node 18+ 的报错里带 position（20+ 还带 line/column），
+ * 这里把它们翻成人话，再截一段出错位置的原文 —— 比让人自己数行快得多。
+ *
+ * @param {Error} err JSON.parse 抛的错
+ * @param {string} text 被解析的原文
+ * @returns {string} 形如 `：第 3 行第 5 列附近（原文：…）`；定位不到时返回空串
+ */
+function jsonErrorPosition(err, text) {
+  const msg = String((err && err.message) || '');
+  const src = String(text || '');
+  const lcMatch = /line (\d+) column (\d+)/i.exec(msg);
+  const posMatch = /position (\d+)/i.exec(msg);
+  let line = lcMatch ? Number(lcMatch[1]) : 0;
+  let col = lcMatch ? Number(lcMatch[2]) : 0;
+  const idx = posMatch ? Math.max(0, Math.min(Number(posMatch[1]) || 0, src.length)) : -1;
+
+  let snippet = '';
+  if (idx >= 0) {
+    // 只在出错位置附近切一刀：split 整个文件在 64 MB 上会白白多吃一份内存
+    const from = src.lastIndexOf('\n', Math.max(0, idx - 1)) + 1;
+    const to = src.indexOf('\n', idx);
+    snippet = src.slice(from, to < 0 ? src.length : to).trim();
+    if (snippet.length > 60) snippet = snippet.slice(0, 60) + '…';
+  }
+  if (!line && idx >= 0) {
+    // 老 Node 只给 position、没有 line/column：自己数到出错位置为止的换行
+    const head = src.slice(0, idx);
+    let breaks = 0;
+    for (let i = 0; i < head.length; i++) {
+      if (head.charCodeAt(i) === 10) breaks++;
+    }
+    line = breaks + 1;
+    col = idx - head.lastIndexOf('\n');
+  }
+  if (!line) return ''; // 定位不到（例如 "Unexpected end of JSON input"），不编位置
+  return '：第 ' + line + ' 行第 ' + col + ' 列附近' + (snippet ? '（原文：' + snippet + '）' : '');
+}
+
 function register(deps) {
   const {
     handle,
@@ -31,31 +149,88 @@ function register(deps) {
     isLocked
   } = deps;
 
-  handle('records:list', async (e, payload) => {
+  /**
+   * 列表（D3：**返回形状变了，不再返回裸数组**）。
+   *
+   * 为什么不再返回裸数组：
+   *   1. store 那边有 `LIMIT 5000`，裸数组只有「前 5000 条」，
+   *      可下游（集合页页头、覆盖率、归档去重）一律把它当全集用，
+   *      于是「显示 5000 条」变成了「一共就 5000 条」，覆盖率分母直接错；
+   *   2. 「被截断」这件事在旧契约里**没有任何位置**能表达。
+   *
+   * 现在的契约（本批次对外契约变更，src 侧与 mock 同步改）：
+   *   { items, total, truncated }
+   *     items     这次返回的记录（默认最多 5000 条）
+   *     total     同过滤条件下的真实条数（COUNT(*)，不受 LIMIT 影响）
+   *     truncated items.length < total（false 才代表 items 就是全集）
+   * 界面文案应该按 total 写，并且 truncated 时说明「显示 5000 / 共 N 条」。
+   */
+  handle('records:list', ipcWrap(async (e, payload) => {
     assertUnlocked();
     const { collection, keyword, tag, favorite } = payload || {};
-    return store.list(collection, { keyword, tag, favorite });
-  });
+    return store.listPage(collection, { keyword, tag, favorite });
+  }));
 
-  handle('records:get', async (e, { id }) => {
+  handle('records:get', ipcWrap(async (e, { id }) => {
     assertUnlocked();
     return store.get(id);
-  });
+  }));
 
-  handle('records:save', async (e, record) => {
+  /**
+   * 保存。
+   *
+   * D2：返回值多了 `persisted` / `persistState`。
+   *   persisted = 「这次改动**已经**在磁盘上，且最近一次写盘没失败」
+   *   —— 注意语义：save 走的是 400ms 防抖持久化，所以刚保存完这个值通常是 false
+   *   （= 尚未落盘，不是出错）。界面要区分「还在等」和「真的失败」，请看 persistState：
+   *     ok=true & pending=true  → 正在写（正常，别报警）
+   *     ok=false                → 上次写盘失败（要报警 + 显示 lastError）
+   * 这里绝不谎报：只要磁盘上不是这份数据，就不回 true。
+   *
+   * D10：可选 baseUpdatedAt（乐观锁）。撞了返回 {conflict:true, current}，
+   * 不写库、不落盘，由界面决定覆盖还是放弃。不传则完全保持旧行为。
+   */
+  handle('records:save', ipcWrap(async (e, record) => {
     assertUnlocked();
-    return store.save(record);
-  });
+    const saved = store.save(record);
+    // 乐观锁冲突：直接把 current 给回去，别在它身上盖 persisted 之类的字段
+    if (saved && saved.conflict) return saved;
+    /**
+     * 理论上 save() 一定回记录（写完立刻 get 回来）。真要是 null，
+     * 就原样回 null —— 别把一个「看着像记录」的空对象交给界面，那比报错更难查。
+     */
+    if (!saved) return saved;
+    const state = store.getPersistState();
+    return Object.assign({}, saved, {
+      persisted: state.ok === true && state.pending === false,
+      persistState: state
+    });
+  }));
 
-  handle('records:remove', async (e, { id }) => {
+  /**
+   * 写盘状态（D2，只读通道）。
+   *
+   * 为什么单独开一条：写盘失败时界面必须在**任意时刻**都能问到「现在到底落盘了没有」，
+   * 不能只依赖保存动作的返回值（用户可能只是打开页面看看）。
+   */
+  handle('data:persistState', ipcWrap(async () => {
+    return store.getPersistState();
+  }));
+
+  /**
+   * 记录/回收站的增删改查一律走 ipcWrap（D9）：
+   * 这几条直接吃 store 的异常（库坏了、字段炸了），失败时渲染层要能拿到 code，
+   * 而不是一句「Error invoking remote method ...」。
+   */
+  handle('records:remove', ipcWrap(async (e, { id }) => {
     assertUnlocked();
     return store.remove(id);
-  });
+  }));
 
-  handle('records:counts', async () => {
+  handle('records:counts', ipcWrap(async () => {
     assertUnlocked();
     return store.counts();
-  });
+  }));
 
   /* ------------------------------------------------------------------ *
    * 回收站（软删除）
@@ -65,35 +240,48 @@ function register(deps) {
    * 保留天数是 store.TRASH_RETENTION_DAYS（30 天），界面文案也从那取。
    * ------------------------------------------------------------------ */
 
-  handle('records:trash-list', async () => {
+  handle('records:trash-list', ipcWrap(async () => {
     assertUnlocked();
     return store.listTrash();
-  });
+  }));
 
-  handle('records:trash-count', async () => {
+  handle('records:trash-count', ipcWrap(async () => {
     assertUnlocked();
     return store.countTrash();
-  });
+  }));
 
-  handle('records:trash-restore', async (e, { id } = {}) => {
+  handle('records:trash-restore', ipcWrap(async (e, { id } = {}) => {
     assertUnlocked();
     return store.restore(String(id || ''));
-  });
+  }));
 
-  handle('records:trash-purge', async (e, { id } = {}) => {
+  handle('records:trash-purge', ipcWrap(async (e, { id } = {}) => {
     assertUnlocked();
     return store.purge(String(id || ''));
-  });
+  }));
 
-  handle('records:trash-clear', async () => {
+  handle('records:trash-clear', ipcWrap(async () => {
     assertUnlocked();
     return store.clearTrash();
-  });
+  }));
 
-  handle('backup:now', async () => {
+  /**
+   * 立刻备份一份（D5）。
+   *
+   * 必须先 flushPersist()：store 的写盘有 400ms 防抖，
+   * 「保存 → 马上点备份」备份到的会是 400ms 前的快照 ——
+   * 用户以为刚改的那条进备份了，其实没有。备份完再落盘一次拿回防抖。
+   *
+   * 返回：
+   *   file      备份文件路径（'' = 备份失败）
+   *   flushed   备份前有没有把未决写入落盘成功
+   *   persistState 写盘状态快照（flushed=false 时界面可以说明原因）
+   */
+  handle('backup:now', ipcWrap(async () => {
+    const flushed = store.flushPersist();
     const file = store.backup();
-    return { file };
-  });
+    return { file, flushed: !!flushed.ok, persistState: store.getPersistState() };
+  }));
 
   handle('backup:list', async () => store.listBackups());
 
@@ -103,10 +291,10 @@ function register(deps) {
     return store.getOptions();
   });
 
-  handle('options:save', async (e, { key, items } = {}) => {
+  handle('options:save', ipcWrap(async (e, { key, items } = {}) => {
     assertUnlocked();
     return store.saveOptions(String(key || ''), items);
-  });
+  }));
 
   handle('data:openDir', async () => {
     const dir = path.dirname(store.dbPath);
@@ -117,8 +305,14 @@ function register(deps) {
   /**
    * 清除数据。target: 'backups' 只清备份文件；'local' 重置本地数据文件。
    * 破坏性操作，界面侧有 3 秒倒计时兜一层手滑。
+   *
+   * 语义（D6，说清楚免得两头理解不一致）：
+   *   backups → 清空**整个备份目录**：每日备份 data-YYYY-*、迁移/恢复前安全副本
+   *             data-before-*、隔离的坏库 data-corrupt-* 一起删。
+   *             返回里 daily / safety 分开计数，界面能说清删了什么。
+   *   local   → 删 data.db（含 .prev / .tmp）重建空库，备份目录不动。
    */
-  handle('data:clear', async (e, { target } = {}) => {
+  handle('data:clear', ipcWrap(async (e, { target } = {}) => {
     assertUnlocked();
     const what = String(target || '');
     if (what === 'backups') {
@@ -130,8 +324,8 @@ function register(deps) {
       loadSettings();
       return Object.assign({ ok: true, target: what }, res, { settings: publicSettings() });
     }
-    return { ok: false, target: what, message: '未知的清除目标' };
-  });
+    return fail('BAD_TARGET', '未知的清除目标：' + (what || '(空)'), { target: what });
+  }));
 
   handle('data:export', async (e, { includeSecrets, collection } = {}) => {
     const stamp = new Date().toISOString().slice(0, 10);
@@ -192,8 +386,12 @@ function register(deps) {
   /**
    * 导入：.json = 合并（留原 id，关联和选项一起带过来）
    *      .db   = 整库覆盖，破坏性操作，先回给界面确认，不在这里直接恢复
+   *
+   * D9：把这个 handler 包进 ipcWrap —— 读文件 / 解析 / importAll 都可能抛，
+   * 现在抛出去的 Error 带 code（IMPORT_FAILED / IMPORT_BAD_PAYLOAD / EACCES …），
+   * 渲染层不用再读中文文案猜。
    */
-  handle('data:import', async (e, { collection } = {}) => {
+  handle('data:import', ipcWrap(async (e, { collection } = {}) => {
     const conf = collection ? COLLECTION_MAP[collection] : null;
     // 按集合导入只认 JSON：.db 是整库覆盖，不能只导一个集合，
     // 所以过滤器里也不该出现它（否则用户选了才被告知不行）
@@ -217,12 +415,13 @@ function register(deps) {
     // 选了 .db：这是整库覆盖，不能悄悄执行，回给界面弹确认
     if (/\.db$/i.test(file)) {
       if (collection) {
-        return { ok: false, message: '数据库备份是整库覆盖，不能只导入某个集合' };
+        return fail('DB_IMPORT_NOT_SCOPED', '数据库备份是整库覆盖，不能只导入某个集合', { file });
       }
       try {
         const info = store.inspectDbFile(file);
         return {
           ok: false,
+          code: 'NEED_CONFIRM',
           needConfirm: true,
           mode: 'db',
           file,
@@ -230,17 +429,59 @@ function register(deps) {
           fromVersion: info.version
         };
       } catch (err) {
-        return { ok: false, message: (err && err.message) || '这个 .db 读不了' };
+        // D9：code 不再丢（DB_NOT_FOUND / DB_NOT_WORKBENCH / DB_SCHEMA_INVALID / DB_UNREADABLE）
+        return fail((err && err.code) || 'DB_UNREADABLE', (err && err.message) || '这个 .db 读不了', { file });
       }
     }
 
-    const raw = fs.readFileSync(file, 'utf8');
+    /**
+     * 读文件三步都要有护栏（§3.3 P2）：
+     *   ① 拿不到文件（已被移动/删除/被占用）→ 带 code 的失败结果，不再让异常裸奔到 ipcWrap
+     *      变成一句「Error invoking remote method ...」；
+     *   ② 体积超上限 → 当场拒绝并说清怎么办（64 MB 的理由见 IMPORT_MAX_BYTES 注释）；
+     *   ③ 坏 JSON → 指到「第几行第几列」并给出附近原文。
+     * 三条都走结果对象（{ok:false,code,message}），这是本仓库对「预期拒绝」的约定（D9）。
+     */
+    let fileStat = null;
+    try {
+      fileStat = fs.statSync(file);
+    } catch (err) {
+      return fail('IMPORT_READ_FAILED', '读不到这个文件，可能已经被移动或删除：' + ((err && err.message) || err), { file });
+    }
+    if (!fileStat.isFile()) {
+      return fail('IMPORT_NOT_A_FILE', '选中的不是文件：' + file, { file });
+    }
+    if (fileStat.size > IMPORT_MAX_BYTES) {
+      const mb = (fileStat.size / (1024 * 1024)).toFixed(1);
+      const limitMb = Math.round(IMPORT_MAX_BYTES / (1024 * 1024));
+      return fail(
+        'IMPORT_TOO_LARGE',
+        '这个文件 ' + mb + ' MB，超过导入上限 ' + limitMb + ' MB（导入要把整份 JSON 读进内存再解析，' +
+          '再大的文件会把界面卡死）。请拆成几个小文件分次导入；如果是整库备份，请用 .db 文件走「恢复备份」。',
+        { file, bytes: fileStat.size, limitBytes: IMPORT_MAX_BYTES }
+      );
+    }
+
+    let raw = '';
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      return fail('IMPORT_READ_FAILED', '读文件失败（被别的程序占用或没有读取权限）：' + ((err && err.message) || err), {
+        file
+      });
+    }
     let payload;
     try {
       payload = JSON.parse(raw);
     } catch (err) {
-      return { ok: false, message: '不是合法的 JSON 文件' };
+      // 位置信息能帮用户自己找到坏字符（3000 行的导出文件里数行号会疯）
+      return fail('IMPORT_BAD_JSON', '不是合法的 JSON 文件' + jsonErrorPosition(err, raw), { file });
     }
+    /**
+     * D12：整份导入现在是原子的（store.importAll 里 BEGIN/COMMIT），
+     * 失败会抛带 code 的 IMPORT_FAILED（库里不会留半份数据），
+     * 所以这里不再自己吞错 —— 由 ipcWrap 统一带上 code 抛给渲染层。
+     */
     const stat = store.importAll(payload, collection || null);
     return {
       ok: true,
@@ -248,15 +489,25 @@ function register(deps) {
       imported: stat.imported,
       skipped: stat.skipped,
       keptIds: stat.keptIds,
+      // 新增：本批次因「库里已有同集合同标题同内容」而没有新建的行数
+      duplicated: stat.duplicated || 0,
       links: stat.links
     };
-  });
+  }));
 
-  /** 用备份（或任意 .db）覆盖当前库；恢复前自动给当前库留安全备份 */
-  handle('backup:restore', async (e, { file } = {}) => {
+  /**
+   * 用备份（或任意 .db）覆盖当前库；恢复前自动给当前库留安全备份。
+   *
+   * D7：失败语义是「要么全成功，要么什么都没动」。
+   *   store.restoreFrom 现在先写盘再切内存库，所以内存与磁盘永远一致；
+   *   失败时这里回 `{ok:false, code, message}`，code 直接来自 store
+   *   （DB_VERSION_TOO_NEW / RESTORE_FAILED / RESTORE_PERSIST_FAILED / DB_CORRUPT …），
+   *   界面能靠 code 判成失败并给出对应的下一步，不用读中文。
+   */
+  handle('backup:restore', ipcWrap(async (e, { file } = {}) => {
     assertUnlocked();
     const name = String(file || '').trim();
-    if (!name) return { ok: false, message: '缺少备份文件' };
+    if (!name) return fail('BAD_PARAM', '缺少备份文件');
     // 只给文件名时按备份目录解析；给绝对路径则原样用（从别处拷来的 .db）
     const target = path.isAbsolute(name) ? name : path.join(store.backupDir, name);
     /**
@@ -272,9 +523,15 @@ function register(deps) {
       // 备份里可能带着锁屏密码：恢复后按备份里的设置走（有密码就重新上锁）
       return Object.assign({ ok: true, file: target, locked: isLocked(), settings: publicSettings() }, res);
     } catch (err) {
-      return { ok: false, message: (err && err.message) || '恢复失败' };
+      /**
+       * 这里是 D9 点名的那处：原来只回 message，code 被扔掉，
+       * 界面分不清「版本太新」「文件坏了」「写盘失败」。
+       */
+      const code = (err && err.code) || 'RESTORE_FAILED';
+      const message = (err && err.message) || '恢复失败';
+      return fail(code, message, { file: target, error: message });
     }
-  });
+  }));
 
   /** 导出整库 .db（备份到指定位置，可拿去别的机器覆盖用） */
   handle('data:exportDb', async () => {
@@ -401,4 +658,11 @@ function register(deps) {
   }
 }
 
-module.exports = { register };
+/**
+ * 导出 register 之外，还把 D9 的三个小工具导出（唯一事实源在这里）：
+ *   encodeIpcError / toIpcError / ipcWrap / fail
+ * 为什么放这里：本文件是数据域的 IPC 边界，也是 D9 点名要修的那一处；
+ * 其它域（ipc-app.js）直接 require 这三样，避免「一份约定两个副本」
+ * ——那正是评审报告 C 类问题（同一件事两处实现）的再来一次。
+ */
+module.exports = { register, ipcWrap, fail, toIpcError, encodeIpcError, IMPORT_MAX_BYTES, jsonErrorPosition };

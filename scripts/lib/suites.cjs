@@ -13,6 +13,12 @@
  * 新增 / 改名 scripts/test-*.cjs 时**必须**登记进这里：
  * runner 会校验「磁盘上有、表里没有」并直接报错，
  * 避免再出现「新写的套件根本没被 npm test 跑到，却以为全绿」。
+ *
+ * 数字口径（v0.73）：unit 64 套件 / env 5 套件 / 合计 69 套件。
+ * v0.73 把 test-gui-smoke.cjs 从 unit 挪到了 env（T11）：
+ *   它会起 HTTP 服务 + 无头 chromium，还要本机 ms-playwright 缓存，
+ *   而 unit 档的契约是「不设任何环境变量、换台干净机器也必须全绿」——
+ *   两者矛盾时，错的是分档不是套件。套件总数不变，只是换了个格子。
  */
 const fs = require('fs');
 const path = require('path');
@@ -29,7 +35,7 @@ const SCRIPTS_DIR = path.resolve(__dirname, '..');
  */
 const NOT_A_SUITE = ['test-preflight.cjs', 'test-selfcheck.cjs'];
 
-/** unit 档：纯函数 + 临时目录，任何机器都能跑（npm test 只跑这一档） */
+/** unit 档：纯函数 + 临时目录，任何机器都能跑（npm test 只跑这一档，64 个套件） */
 const unit = [
   'test-accounts.cjs',
   'test-api-bricks.cjs',
@@ -56,7 +62,6 @@ const unit = [
   'test-generated-syntax.cjs',
   'test-groovy-templates.cjs',
   'test-guard-paths.cjs',
-  'test-gui-smoke.cjs',
   'test-installer.cjs',
   'test-io-tooltip.cjs',
   'test-ipc-unique.cjs',
@@ -98,8 +103,12 @@ const unit = [
   'test-vars.cjs'
 ];
 
-/** env 档：依赖本机真实资产，必须先过前置检查（npm run test:env） */
-const env = ['test-jmx.cjs', 'test-jtl.cjs', 'test-knowledge.cjs', 'test-cases.cjs'];
+/**
+ * env 档：依赖本机真实资产，必须先过前置检查（npm run test:env），5 个套件。
+ * test-gui-smoke.cjs 也在这里：它要本机 chromium（ms-playwright 缓存）与构建产物，
+ * 干净机器上必然红 —— 那是环境缺件，不是产品坏，所以归 env。
+ */
+const env = ['test-jmx.cjs', 'test-jtl.cjs', 'test-knowledge.cjs', 'test-cases.cjs', 'test-gui-smoke.cjs'];
 
 /** 全量清单（先 unit 再 env） */
 const all = unit.concat(env);

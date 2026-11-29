@@ -24,9 +24,89 @@ const { OPTION_SETS, SECRET_KEYS } = require('../shared/collections');
 /**
  * 当前数据结构版本。
  *
- * v7：修复 v5 遗留的明文密码（见下面 migrateV7）。
+ * v8：新增用例级执行结果表 run_cases（评审报告 §3.2「建议的数据模型补充」）。
+ *
+ * ============================================================
+ * 2026-11-29 评审批（D1~D13）**没有涨版本**，这里记一下原因，免得下次有人以为漏了
+ * ============================================================
+ * 这一批改的全是「怎么写盘 / 怎么判定失败 / 怎么加锁」这一层：
+ *   · 写盘路径（D1/D2/D5）、备份轮转（D4/D6）、恢复原子性（D7）
+ *   · 启动版本保护（D8）、数据目录 pid 锁（D13）
+ *   · 乐观锁（D10 复用已有的 records.updated_at）、导入去重（D12 复用 collection+title+内容哈希）
+ * 一条都没动**表的形状**：records / meta / case_api_links 的列与索引一个字都没变，
+ * 老库照原样打开、老数据照原样读出。所以按本文件顶部的判据「只加字段 / 只改行为 → 不动版本」，
+ * 那一批当时把 SCHEMA_VERSION 保持在 7（v8 是后来为 run_cases 涨的，见下一段）。
+ *
+ * ------------------------------------------------------------
+ * v8 为什么必须涨版本（和上面那一批的区别）
+ * ------------------------------------------------------------
+ * v8 新增了一张**跟记录有关的表**（run_cases，用例级执行结果），正好命中本文件第一条判据
+ * 「新增一张跟记录有关的表」→ 7 涨到 8。上面那一批改的是写盘/加锁行为，一行 DDL 都没有。
+ *
+ * v8 的升级路径：
+ *   · v7（或更老）的库打开 → migrate() 按 to 升序跑到 v8 → CREATE TABLE IF NOT EXISTS
+ *     run_cases + 建索引 → setMeta('schemaVersion', 8) → persist()；
+ *   · v8 的迁移脚本**只建表**：不搬、不改、不删 records 里任何一行，所以「老库打开后
+ *     原数据不丢」是结构上保证的，不靠脚本小心；
+ *   · 新库（第一次安装）由 store.init 直接 db.run(RUN_CASES_DDL) 建好，不跑迁移；
+ *   · 向下兼容：v8 的库被 v7 程序打开时，store.assertNotDowngraded 会拦下启动
+ *     （DB_VERSION_TOO_NEW），不会出现「旧程序在新库上跑迁移」的破坏性场景。
+ *
+ * 升级路径（谁读这个数字）：
+ *   1. store.init → migrate()：`meta.schemaVersion < SCHEMA_VERSION` 就按 to 升序跑脚本，
+ *      跑之前先落一份 data-before-v{旧版本}-*.db（出事了能整库退回）；
+ *   2. store.init → assertNotDowngraded()：`meta.schemaVersion` 或 `PRAGMA user_version`
+ *      **大于** SCHEMA_VERSION 时抛 DB_VERSION_TOO_NEW，启动中止、磁盘不动
+ *      —— 这一条就是 D8，防的是「回滚安装包后用旧程序打开新库」（v5 那种带 DELETE 的
+ *      迁移脚本在新结构上跑一遍，用户的字段就真没了）。
+ *
+ * 为什么还要往 PRAGMA user_version 里写一份（store.syncUserVersion）：
+ *   meta 表可能被写坏 / 被别的工具删掉，SQLite 自带的 user_version 是最后一道便宜保险。
+ *   两处口径必须一起前进：**加迁移时只改 SCHEMA_VERSION 一个常量**，
+ *   meta 与 user_version 都由 store 自动同步，不要手写。
  */
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
+
+/**
+ * 用例级执行结果表 run_cases（唯一事实源，DDL 只写这一份）。
+ *
+ * 为什么要有这张表（评审报告 §3.2）：
+ *   runs 记录里只有「这次跑了 N 条、挂了 M 条」的汇总，用例明细在归档时被整体丢弃，
+ *   于是「这条用例上次通过吗」永远回答不了。ipc-allure 归档时手里**已经有**
+ *   parsed.tests（每条 name/status/duration/stack），落库只差这一张表。
+ *
+ * ============================================================
+ * 和报告里那段 SQL 的差异（重要，别再按报告改回去）
+ * ============================================================
+ * 报告写的是 `ALTER TABLE runs ADD COLUMN env_snapshot TEXT` —— 那是按
+ * 「有一个物理 runs 表」的假设写的。本库**没有 runs 表**：runs 只是 records 里
+ * collection='runs' 的一个集合，data 是加密后的 JSON 文本。给不存在的表 ALTER
+ * 会直接炸；而且「这次执行的环境」本来就该跟着那条记录走，再单开一张表就是两份事实。
+ *
+ * 所以环境快照按本库实际模型落地：写进记录 data.envSnapshot（ipc-allure 归档时填），
+ * 不新增表、不新增列。它没写进 shared/collections.js 的 runs.fields，是因为
+ * 它是「归档那一刻冻结的事实」，不给表单编辑（表单里能改的只有 env 本身）。
+ *
+ * UNIQUE(run_id, case_id, case_name) 的边界：
+ *   同一个 run 重写不该翻倍。但 SQLite 里 NULL 互不相等，case_id 认不出来（存 NULL）
+ *   时这条唯一键**不生效**，所以写入端还必须先按 run_id 整体 DELETE 再插
+ *   （见 store.saveRunCases）。两条一起才叫幂等，少一条都会翻倍。
+ */
+const RUN_CASES_DDL = `
+CREATE TABLE IF NOT EXISTS run_cases (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id      TEXT NOT NULL,
+  case_id     TEXT,
+  case_name   TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  duration_ms INTEGER,
+  message     TEXT,
+  stack       TEXT,
+  source      TEXT,
+  UNIQUE(run_id, case_id, case_name)
+);
+CREATE INDEX IF NOT EXISTS idx_run_cases_run ON run_cases(run_id);
+`;
 
 /**
  * 用例 ↔ 接口关联表（唯一事实源，DDL 只写这一份）
@@ -348,6 +428,22 @@ const MIGRATIONS = [
       }
       if (fixed) console.log('[迁移 v7] 重新加密了 ' + fixed + ' 条记录里的明文密码');
     }
+  },
+  {
+    to: 8,
+    /**
+     * 用例级执行结果表（评审报告 §3.2）。
+     *
+     * 幂等：DDL 全是 IF NOT EXISTS，重跑一万次也只有一个结果。
+     * 不碰 records：v8 是纯新增，没有任何老数据要搬 —— 这也是「老库打开后原数据不丢」
+     * 的保证（迁移里唯一的写操作是建表）。
+     * 环境快照不走这里，见 RUN_CASES_DDL 顶部那段：本库没有 runs 表，
+     * 环境快照落在记录 data.envSnapshot 上。
+     */
+    note: '新增用例级执行结果表 run_cases（归档 Allure 报告时写入用例明细）',
+    run(api) {
+      api.sql(RUN_CASES_DDL);
+    }
   }
 ];
 
@@ -390,4 +486,4 @@ function isPlainSecretValue(v) {
   return !(s.startsWith('enc:') || s.startsWith('raw:'));
 }
 
-module.exports = { SCHEMA_VERSION, MIGRATIONS, LINK_DDL, TRASH_DDL, plainSecretPaths, isPlainSecretValue };
+module.exports = { SCHEMA_VERSION, MIGRATIONS, LINK_DDL, TRASH_DDL, RUN_CASES_DDL, plainSecretPaths, isPlainSecretValue };

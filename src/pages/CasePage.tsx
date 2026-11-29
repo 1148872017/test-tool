@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Table, Input, Button, Tag, Drawer, Segmented, Select, Empty, Tooltip } from 'antd';
 import {
   ReloadOutlined,
@@ -78,6 +78,32 @@ const fmtTime = (ms: number) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 
+/**
+ * `records:list` 的回包归一化。
+ *
+ * 契约已经改成 `{ items, total, truncated }`（total = 同过滤条件的全量条数）。
+ * 这里只要行，外加兜一层裸数组：预览模式的 mock / 尚未升级的主进程还会回数组。
+ */
+function listItems(res: any): any[] {
+  if (Array.isArray(res)) return res;
+  return res && Array.isArray(res.items) ? res.items : [];
+}
+
+/**
+ * 可点击容器的键盘通道（Enter / Space 等同点击），和 Sidebar 的 nav-item 同一套最小配方。
+ *
+ * 为什么不直接换 `<button>`：左侧目录树用的是 `.tag-item`，它的样式只按 div 写过
+ * （没有按钮复位），而 styles.css 不归本文件改 —— 换成 button 会多出浏览器默认的
+ * 灰底 + 2px 边框；用行内样式复位又会盖掉 `.tag-item:hover` 的背景（行内永远赢过类）。
+ * 另外目录行里还嵌着展开箭头，button 套 button 是非法结构。所以先补键盘通道。
+ */
+function activateOnEnterSpace(e: React.KeyboardEvent, run: () => void) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+    e.preventDefault();
+    run();
+  }
+}
+
 type Props = {
   onOpenApi?: (apiId: string) => void;
   /** 从「变更影响面」跳过来：按软键（文件 + 标题）直接打开这条用例 */
@@ -106,8 +132,45 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
   const [caseLinks, setCaseLinks] = useState<any[]>([]);
   const [apiMap, setApiMap] = useState<Record<string, any>>({});
   const [apiReady, setApiReady] = useState(false);
+  /**
+   * 接口记录的渲染进程缓存（F5）。
+   *
+   * 原来这里只有一句 `if (!apiReady) { api.records('apis') … }`，而 effect 的依赖
+   * 只有 detailKey、`alive` 又是这一轮的局部变量，于是：
+   *   点行 → 请求发出 → 还没回来就点了另一行 → 清理函数把 alive 置 false
+   *   → 回包被丢弃、apiReady 永远是 false → 下一次点行再拉一遍全量接口记录。
+   * 接口记录几千条时，每点一行就重拉一次全量，主进程和界面一起卡。
+   *
+   * 两个 ref 兜住：
+   *   apiMapRef     已经拿到的结果 —— 有就直接用，一个请求都不发
+   *   apiLoadingRef 正在飞 —— 在飞就不再发第二个（连点也不会并行查两次全量）
+   * 缓存是组件级的：切走页面就没了，不跨会话，也不会留别的集合的脏数据。
+   */
+  const apiMapRef = useRef<Record<string, any> | null>(null);
+  const apiLoadingRef = useRef(false);
   // 分页受控：换目录/改筛选要回到第 1 页，否则「需求 A 翻到第 2 页 → 切需求 B」会停在空白或错位的页
   const [page, setPage] = useState(1);
+
+  /** 首次进详情时才拉接口记录（进页就拉等于给不点行的人也付一次全量查询） */
+  const ensureApiMap = () => {
+    if (apiMapRef.current || apiLoadingRef.current) return;
+    apiLoadingRef.current = true;
+    api
+      .records('apis')
+      .then((res: any) => {
+        const map: Record<string, any> = {};
+        for (const r of listItems(res)) map[r.id] = r;
+        apiMapRef.current = map;
+        setApiMap(map);
+        setApiReady(true);
+      })
+      .catch(() => {
+        /* 接口记录读不到不影响用例列表：关联行照样显示标题，只是点不过去 */
+      })
+      .finally(() => {
+        apiLoadingRef.current = false;
+      });
+  };
 
   const load = async (force = false) => {
     setLoading(true);
@@ -173,18 +236,8 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
         if (alive) setCaseLinks(rows || []);
       })
       .catch(() => {});
-    if (!apiReady) {
-      api
-        .records('apis')
-        .then((rows: any[]) => {
-          if (!alive) return;
-          const map: Record<string, any> = {};
-          for (const r of rows || []) map[r.id] = r;
-          setApiMap(map);
-          setApiReady(true);
-        })
-        .catch(() => {});
-    }
+    // 接口记录走缓存闸门：只有真没缓存过才发请求（见 ensureApiMap 的注释）
+    ensureApiMap();
     return () => {
       alive = false;
     };
@@ -385,12 +438,29 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
             </span>
             <span className="tag-panel-count">{dirs.length}</span>
           </div>
+          {/*
+            目录树原来全是 `<div onClick>`：纯键盘用户连目录都展开不了（报告 U2 点名的两处）。
+            下面三处都补了 role + tabIndex + Enter/Space 激活（焦点环由 styles.css 的全局 :focus-visible 给）：
+              1) 「全部」
+              2) 目录行（点行 = 只看这个目录；行内的箭头单独可聚焦 = 展开/收起）
+              3) 目录下的用例文件行
+            为什么不用 `<button>`：见 activateOnEnterSpace 的注释（样式没做按钮复位 + 目录行里嵌着箭头）。
+          */}
           <div
             className={'tag-item' + (dirFilter === '' && !fileFilter ? ' active' : '')}
+            role="button"
+            tabIndex={0}
+            aria-pressed={dirFilter === '' && !fileFilter}
             onClick={() => {
               setDirFilter('');
               setFileFilter('');
             }}
+            onKeyDown={(e) =>
+              activateOnEnterSpace(e, () => {
+                setDirFilter('');
+                setFileFilter('');
+              })
+            }
           >
             <span className="tag-dot" />
             <span className="tag-name">全部</span>
@@ -399,22 +469,39 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
           <div className="tag-divider" />
           {dirs.map((d) => {
             const open = expanded.indexOf(d.name) >= 0;
+            const pickDir = () => {
+              setDirFilter(dirFilter === d.name && !fileFilter ? '' : d.name);
+              setFileFilter('');
+              setExpanded((prev) => (prev.indexOf(d.name) >= 0 ? prev : prev.concat([d.name])));
+            };
+            const toggleOpen = () =>
+              setExpanded((prev) => (prev.indexOf(d.name) >= 0 ? prev.filter((x) => x !== d.name) : prev.concat([d.name])));
             return (
               <div key={d.name}>
                 <div
                   className={'tag-item' + (dirFilter === d.name && !fileFilter ? ' active' : '')}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={dirFilter === d.name && !fileFilter}
+                  aria-expanded={open}
                   title={d.name}
-                  onClick={() => {
-                    setDirFilter(dirFilter === d.name && !fileFilter ? '' : d.name);
-                    setFileFilter('');
-                    setExpanded((prev) => (prev.indexOf(d.name) >= 0 ? prev : prev.concat([d.name])));
-                  }}
+                  onClick={pickDir}
+                  onKeyDown={(e) => activateOnEnterSpace(e, pickDir)}
                 >
+                  {/* 箭头自己也是个可聚焦的开关：不然键盘用户没地方「只展开不筛选」 */}
                   <span
                     className={'tag-caret' + (open ? ' open' : '')}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={open ? '收起目录 ' + d.name : '展开目录 ' + d.name}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setExpanded((prev) => (prev.indexOf(d.name) >= 0 ? prev.filter((x) => x !== d.name) : prev.concat([d.name])));
+                      toggleOpen();
+                    }}
+                    onKeyDown={(e) => {
+                      // 阻止冒泡：不然空格会同时触发行本身的筛选
+                      e.stopPropagation();
+                      activateOnEnterSpace(e, toggleOpen);
                     }}
                   >
                     <RightOutlined />
@@ -423,20 +510,27 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
                   <span className="tag-count">{d.count}</span>
                 </div>
                 {open
-                  ? d.files.map((f) => (
-                      <div
-                        key={f.relPath}
-                        className={'tag-item sub' + (fileFilter === f.relPath ? ' active' : '')}
-                        title={f.relPath}
-                        onClick={() => {
-                          setDirFilter(d.name);
-                          setFileFilter(fileFilter === f.relPath ? '' : f.relPath);
-                        }}
-                      >
-                        <span className="tag-name sub-name">{f.name}</span>
-                        <span className="tag-count">{f.count}</span>
-                      </div>
-                    ))
+                  ? d.files.map((f) => {
+                      const pickFile = () => {
+                        setDirFilter(d.name);
+                        setFileFilter(fileFilter === f.relPath ? '' : f.relPath);
+                      };
+                      return (
+                        <div
+                          key={f.relPath}
+                          className={'tag-item sub' + (fileFilter === f.relPath ? ' active' : '')}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={fileFilter === f.relPath}
+                          title={f.relPath}
+                          onClick={pickFile}
+                          onKeyDown={(e) => activateOnEnterSpace(e, pickFile)}
+                        >
+                          <span className="tag-name sub-name">{f.name}</span>
+                          <span className="tag-count">{f.count}</span>
+                        </div>
+                      );
+                    })
                   : null}
               </div>
             );
@@ -726,6 +820,21 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
                         key={l.id}
                         title="点开跳到这条接口记录"
                         onClick={() => rec && onOpenApi && onOpenApi(rec.id)}
+                        /*
+                          v0.73（评审报告 §3.5 U2）：这一行是可点击的 div，但没有键盘通道 ——
+                          纯键盘用户看得到「关联接口」却点不进去。补 role/tabIndex/Enter/Space。
+                          Space 要 preventDefault，否则会顺带把详情区滚一屏。
+                        */
+                        role={rec && onOpenApi ? 'button' : undefined}
+                        tabIndex={rec && onOpenApi ? 0 : undefined}
+                        aria-label={rec ? '打开接口记录：' + rec.title : undefined}
+                        onKeyDown={(e) => {
+                          if (!rec || !onOpenApi) return;
+                          if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                            e.preventDefault();
+                            onOpenApi(rec.id);
+                          }
+                        }}
                       >
                         <Tag color={m ? m.color : 'default'} className="api-method-tag">
                           {m ? m.label : 'API'}

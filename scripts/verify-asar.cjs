@@ -233,7 +233,16 @@ async function main() {
   };
   walk('electron');
   walk('shared');
+  /**
+   * dist 下有两类文件**故意不进安装包**，逐文件比对时必须跳过，
+   * 否则会得到「包里没有 → 不一致」这种假红：
+   *   · dist/preview/**      —— 预览 mock，v0.43 的坑，package.json 里 `!dist/preview/**`
+   *   · dist/meta.json       —— v0.73 起构建产出的体积明细，只给 test-bundle 定位用，
+   *                             package.json 里 `!dist/meta.json`（1.6 MB，装进包里纯浪费）
+   */
+  const DIST_SKIP = ['meta.json'];
   for (const f of fs.readdirSync(path.join(ROOT, 'dist'))) {
+    if (DIST_SKIP.indexOf(f) >= 0) continue;
     if (fs.statSync(path.join(ROOT, 'dist', f)).isFile()) manifest.push('dist/' + f);
   }
   /* package.json 不进逐字节比对：electron-builder 会剥掉 scripts / devDependencies / build，
@@ -285,9 +294,27 @@ async function main() {
   await check('antd 里没有假导出的 ReloadOutlined（v0.50 修过的重复 import）', () =>
     /from\s*["']antd["'][^;]{0,200}ReloadOutlined/.test(appText) ? '又出现「从 antd 导入 ReloadOutlined」' : true
   );
-  await check('dist/app.js 体积像样（> 3 MB，别是半截产物）', () =>
-    appJs.length > 3 * 1024 * 1024 ? true : appJs.length + ' 字节，太小了'
+  /**
+   * 体积下限（防「半截产物」）。
+   *
+   * 老口径是 `> 3 MB`，那是在**没有压缩**的年代定的（当时产物 4.19 MB）。
+   * v0.73 起正式包开 `--minify`，体积从 ~4.40 MB 降到 ~1.85 MB（-58%），
+   * 3 MB 这条线就变成了「只要压缩生效就必红」—— 红的是改进本身，不是坏产物。
+   *
+   * 现在的分工：
+   *   · **上限**交给 scripts/test-bundle.cjs 的体积预算（2.0 MB，超了要按 metafile 查是谁变大的）；
+   *   · **下限**留在这里，只负责抓「构建挂了 / 打了个空壳」：低于 1 MB 说明产物不完整。
+   * 顺手加一条压缩特征：压缩后平均行长会从几十字节涨到几千字节，
+   * 用「字节/行 > 200」判断压缩真的生效（和 test-bundle 那条同一口径）。
+   */
+  await check('dist/app.js 体积像样（> 1 MB，别是半截产物；v0.73 起压缩后约 1.85 MB）', () =>
+    appJs.length > 1024 * 1024 ? true : appJs.length + ' 字节，太小了'
   );
+  await check('dist/app.js 是压缩过的（字节/行 > 200，否则说明 --minify 没生效）', () => {
+    const lines = appText.split('\n').length;
+    const perLine = Math.round(appJs.length / Math.max(lines, 1));
+    return perLine > 200 ? true : '平均每行 ' + perLine + ' 字节，看着像没压缩';
+  });
 
   /* ---------- 4. 真实加载（只有这一步能证明「打包后能跑」）----------- */
   console.log('');

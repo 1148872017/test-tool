@@ -973,6 +973,27 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
     !!bricksNode && Array.isArray(bricksNode.props.pages) && bricksNode.props.lang === 'java',
     bricksNode && { lang: bricksNode.props.lang, pages: bricksNode.props.pages.length }
   );
+  /**
+   * M5 的最后一米：工具条上填的包名要**真的喂进积木面板**。
+   *
+   * 以前积木视图连这个框都不显示（面板自己另有一个），于是「整份骨架填 com.acme、
+   * 积木再填一遍」两步走，漏一步就回到原始症状（积木 import 一个包、页面对象在另一个包）。
+   * 这里不看源码字符串，直接读面板节点收到的 props。
+   */
+  {
+    const pkgInputNode = collect(tree).find(
+      (n) => n.type === rt.antd.Input && n.props && n.props.placeholder === 'com.test.pages'
+    );
+    check('积木视图下工具条里也有包名输入框（这一页唯一的包名来源）', !!pkgInputNode, 'no package input in bricks view');
+    if (pkgInputNode) pkgInputNode.props.onChange({ target: { value: 'com.acme' } });
+    tree = rt.render(pageMod.default, {});
+    const nodeAfter = collect(tree).find((n) => n.type === BricksPanel);
+    check(
+      '页面填 com.acme → 积木面板收到的 packageName 就是 com.acme（同一份 state，不隔层）',
+      !!nodeAfter && nodeAfter.props.packageName === 'com.acme',
+      nodeAfter && nodeAfter.props.packageName
+    );
+  }
   check(
     'Playwright 目标下有「动作拼装 / 页面对象类」视图切换',
     collect(tree).some(
@@ -1307,6 +1328,98 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
   radio4.props.onChange({ target: { value: 'generated' } });
   panel4 = rt4.render(bp4, props4);
   check('积木区显示的自动类名跟工具条「类名」一致', hasText(panel4, '自动类名：MyLoginPage'), 'wrong auto class');
+
+  /* ---------- 5.2.1 包名：受控 prop 与老行为（M5 的最后一米） ---------- */
+  {
+    /** 一步「点击元素」+ pomMode=generated → fileCode 里必然出现 LoginPage 的 import */
+    const POM_STEPS = [
+      {
+        key: 'k1',
+        actionId: 'click',
+        params: { el: 'usernameInput' },
+        elementMode: 'css',
+        elementSelector: '#username'
+      }
+    ];
+    const pkgProps = {
+      pages: PAGES,
+      pageId: 'p1',
+      onSelectPage: () => {},
+      pageName: '登录页',
+      pageUrl: '/login',
+      elements: ELEMENTS,
+      lang: 'java',
+      initialState: { steps: POM_STEPS, pomMode: 'generated', pomClass: '', pomVar: '' }
+    };
+    const markupOf = (p) => codeAreaOf(p).props.value || '';
+    const ownPkgInput = (r, p) =>
+      collect(p).some((n) => n.type === r.antd.Input && n.props.placeholder === '可选，如 com.test.test');
+    /**
+     * 渲染 + 点「复制」：拿到的就是 fileCode（带 package + import + class 的完整文件）。
+     * 代码区里显示的是**方法体**，包名要看完整文件 —— 所以走复制这条真实路径。
+     */
+    const renderAndCopy = (r, props) => {
+      let copied = '';
+      const renderProps = Object.assign({}, props, { onCopy: (t) => (copied = t) });
+      const panel = r.render(r.load(BRICKS).default, renderProps);
+      const btn = nodesOf(panel, r.antd.Button).find(
+        (n) => n.props.icon && n.props.icon.type === r.icons.CopyOutlined
+      );
+      if (btn) btn.props.onClick();
+      return { panel, file: copied };
+    };
+
+    // (a) 不传 packageName：老行为不变 —— 自己的输入框还在，空包名 = 不写 package 行
+    const rtKeep = createRuntime();
+    const keep = renderAndCopy(rtKeep, pkgProps);
+    check(
+      '包名（不传 prop）：面板仍然渲染自己的输入框（向后兼容，别的调用方不受影响）',
+      ownPkgInput(rtKeep, keep.panel),
+      'own package input gone'
+    );
+    check(
+      '包名（不传 prop）：POM import 仍是默认 com.test.pages，且不写 package 行（与改动前逐字一致）',
+      keep.file.indexOf('import com.test.pages.LoginPage;') >= 0 && !/(?:^|\n)package\s/.test(keep.file),
+      keep.file.split('\n').slice(0, 6).join(' | ')
+    );
+
+    // (b) 传 packageName='com.acme'：产物跟 prop 走，且不再出第二个输入框
+    const rtCtl = createRuntime();
+    const ctl = renderAndCopy(rtCtl, Object.assign({}, pkgProps, { packageName: 'com.acme' }));
+    check(
+      '包名（传 prop com.acme）：积木产物里是 import com.acme.pages.LoginPage;（与页面对象 package 同源）',
+      ctl.file.indexOf('import com.acme.pages.LoginPage;') >= 0,
+      ctl.file.split('\n').slice(0, 8).join(' | ')
+    );
+    check(
+      '包名（传 prop com.acme）：完整文件的 package 行是 com.acme（测试类自己落在基包）',
+      /(?:^|\n)package com\.acme;/.test(ctl.file),
+      ctl.file.split('\n').slice(0, 3).join(' | ')
+    );
+    check(
+      '包名（传 prop）：不再渲染自己的输入框，改成一行「包名在上方统一填」（同屏两个框会打架）',
+      !ownPkgInput(rtCtl, ctl.panel) && hasText(ctl.panel, '包名在上方统一填'),
+      'controlled mode still renders its own input'
+    );
+
+    // (c) 传已经带 .pages 的值：不叠第二层（和 javaPackageOf 同口径）
+    const rtPages = createRuntime();
+    const pagesFile = renderAndCopy(rtPages, Object.assign({}, pkgProps, { packageName: 'com.test.pages' })).file;
+    check(
+      '包名（传 prop com.test.pages）：import 是 com.test.pages.LoginPage；不会叠成 .pages.pages',
+      pagesFile.indexOf('import com.test.pages.LoginPage;') >= 0 && pagesFile.indexOf('com.test.pages.pages') < 0,
+      pagesFile.split('\n').slice(0, 8).join(' | ')
+    );
+
+    // (d) 传空串（CodegenPage 留空时就是这个）：等同「不传」，产物逐字一致
+    const rtEmpty = createRuntime();
+    const emptyFile = renderAndCopy(rtEmpty, Object.assign({}, pkgProps, { packageName: '' })).file;
+    check(
+      '包名（传空串）：走默认包且不写 package 行，产物与「不传」逐字相同',
+      emptyFile === keep.file && emptyFile.indexOf('import com.test.pages.LoginPage;') >= 0,
+      { empty: emptyFile.slice(0, 100), keep: keep.file.slice(0, 100) }
+    );
+  }
 
   /* ---------- 5.3 真实 React + antd 渲染（防 antd 用法写错） ---------- */
   function createRealLoader() {

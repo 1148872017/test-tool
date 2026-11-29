@@ -28,6 +28,15 @@ const {
   splitRoleSelector,
   previewLocatorCode
 } = require('./locatorModes');
+/**
+ * Java 包名规则：唯一实现在 shared/javaPackage.js。
+ *
+ * 为什么从这里搬走：本文件顶部 `require('ejs')` → ejs 又 require('fs')，
+ * 渲染层（src/**）import 不了，只好抄副本 —— 三份实现（生成器 / uiStepGen / 界面）
+ * 各自漂，M5 就是这么来的。搬到一个零依赖模块里，三处 require 的是同一个函数对象。
+ * 下面 module.exports 仍然原样导出这几个名字，别的调用方一个字都不用改。
+ */
+const { isSafeJavaPackage, javaPackageOf, JAVA_SUB_PACKAGE } = require('./javaPackage');
 
 /* ============================================================
  * 工具函数
@@ -100,6 +109,13 @@ function pageBaseName(page, override) {
   }
   return 'My';
 }
+
+/* ============================================================
+ * Java 包名（评审 §3.3 M5 / §3.6 A9 的遗留真 bug）
+ * ============================================================
+ * 规则本体已搬到 shared/javaPackage.js（零依赖，渲染层能直接 require），
+ * 见文件顶部那段说明。这里不保留任何副本 —— 留一份就等于留一个漂移点。
+ */
 
 /** 从 URL 猜方法名：POST /pet → createPet */
 function methodNameFromApi(method, url) {
@@ -202,7 +218,7 @@ function buildContext(api) {
  * ============================================================ */
 
 /** Java + REST Assured */
-const TPL_JAVA_RESTASSURED = `package com.test.api;
+const TPL_JAVA_RESTASSURED = `package <%= pkg %>;
 
 import io.restassured.RestAssured;
 import io.restassured.response.Response;
@@ -389,7 +405,7 @@ function collectPlaywrightImports(codes) {
 }
 
 /** Playwright Page Object（Java） */
-const TPL_PLAYWRIGHT_JAVA = `package com.test.pages;
+const TPL_PLAYWRIGHT_JAVA = `package <%= pkg %>;
 
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
@@ -462,7 +478,7 @@ class <%= className %>Page:
 `;
 
 /** Java POJO（带 Lombok） */
-const TPL_POJO_JAVA = `package com.test.model;
+const TPL_POJO_JAVA = `package <%= pkg %>;
 
 import lombok.Data;
 
@@ -518,7 +534,7 @@ class <%= className %>(BaseModel):
  *
  * 为什么不放积木：积木产物是一个方法体，而这是类级别的东西（字段 + 生命周期方法）。
  */
-const TPL_JAVA_PLAYWRIGHT_BASE = `package com.test.base;
+const TPL_JAVA_PLAYWRIGHT_BASE = `package <%= pkg %>;
 
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
@@ -707,7 +723,7 @@ const TARGETS = [
  * 这里是额外的一条模板 + 一个「方法片」，两者共用同一份 EJS 变量，
  * 不会出现「单接口改了一处、多接口没跟上」。
  */
-const TPL_JAVA_API_HEAD = `package com.test.api;
+const TPL_JAVA_API_HEAD = `package <%= pkg %>;
 
 import io.restassured.RestAssured;
 import io.restassured.response.Response;
@@ -902,11 +918,25 @@ function fieldsFromJson(jsonText) {
  *              mode 缺省 = css；语义化定位由 shared/locatorModes.js 生成 getByXXX 调用
  *   - json     JSON 文本（kind=model 用）
  *   - className 类名（可选，覆盖自动推断）
+ *   - packageName Java 基包名（可选）：留空 = 老默认 com.test.<子包>，填了就落它下面的子包。
+ *              非法时整个生成失败（宁可报错，也不要交一份编译不过的文件）。
+ *              理由和落点见上面 javaPackageOf（M5：包名漂移）。
  * @returns {{ok: boolean, code?: string, filename?: string, message?: string}}
  */
 function generate(targetKey, input = {}) {
   const target = TARGETS.find((t) => t.key === targetKey);
   if (!target) return { ok: false, message: '不认识的生成目标：' + targetKey };
+
+  /**
+   * 包名先算：它和「数据够不够生成」无关，越早报错越好 ——
+   * 用户填错包名时不该先看到一堆别的提示。Python 目标没有包的概念，跳过。
+   */
+  let javaPkg = '';
+  if (target.lang === 'java') {
+    const pkgRes = javaPackageOf(target.kind, input.packageName);
+    if (!pkgRes.ok) return { ok: false, message: pkgRes.message };
+    javaPkg = pkgRes.pkg;
+  }
 
   let ctx;
 
@@ -952,7 +982,9 @@ function generate(targetKey, input = {}) {
       const headCtx = Object.assign({}, ctxs[0], {
         className:
           input.className || (/^[A-Za-z][\w$]*$/.test(moduleClass) ? moduleClass : ctxs[0].className),
-        methods
+        methods,
+        // 多接口走另一份「类头」模板，包名同样要传进去（否则只有多接口这条链会漂）
+        pkg: javaPkg
       });
 
       let code;
@@ -1056,6 +1088,15 @@ function generate(targetKey, input = {}) {
   } else {
     return { ok: false, message: '未知的生成类型' };
   }
+
+  /**
+   * 包名塞进模板变量：模板第一行是 `package <%= pkg %>;`。
+   *
+   * 为什么不留在模板里写死：写死就是 M5 那个 bug 的根源 ——
+   * 模板认 com.test.pages，积木那边认 <用户填的包名>.pages，两边各说各话。
+   * Python 目标没有包的概念，pkg 留空不参与渲染。
+   */
+  if (ctx && target.lang === 'java') ctx.pkg = javaPkg;
 
   /**
    * v0.65：类名必须能当 Java/Python 标识符，也必须能当**文件名**。
@@ -1189,6 +1230,10 @@ function listTargets() {
 module.exports = {
   generate,
   isSafeIdent,
+  // Java 包名（M5）：真实现在 shared/javaPackage.js，这里原样 re-export，老调用方不用改
+  isSafeJavaPackage,
+  javaPackageOf,
+  JAVA_SUB_PACKAGE,
   listTargets,
   buildContext,
   fieldsFromJson,

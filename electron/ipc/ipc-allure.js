@@ -67,6 +67,84 @@ function nonNegativeInt(v) {
   return Math.round(n);
 }
 
+/**
+ * 取全部 runs 记录（D3）。
+ *
+ * 为什么不能直接用 `store.list('runs')`：它有 LIMIT 5000，
+ * 而「同一个报告目录归档过几次」这种计数必须看全量，否则就是假数。
+ * 退化路径：只实现了 list 的注入方（测试桩）就拿 list 的结果，至少不比以前差。
+ */
+function readAllRuns(store) {
+  if (store && typeof store.listPage === 'function') return store.listPage('runs', { limit: Infinity }).items || [];
+  return (store && typeof store.list === 'function' && store.list('runs')) || [];
+}
+
+/* ------------------------------------------------------------------ *
+ * 用例明细：Allure 解析结果 → run_cases（评审报告 §3.2）
+ *
+ * 为什么在这里做映射：归档时手里已经有 parsed.tests（每条 name/status/
+ * message/trace/duration/fullName），以前整体丢掉，于是「这条用例上次通过吗」
+ * 变成一个永远回答不了的问题。映射只做「字段改名 + 空值归一」，不改判定。
+ *
+ * 字段口径（和 src/platform/api.ts 里冻结的 RunCase 一一对应）：
+ *   case_id     ← tests[].id（Allure 的 uuid，没有 uuid 时是文件名）；认不出 = null
+ *   case_name   ← tests[].name（NOT NULL：没有名字的给「(未命名)」）
+ *   status      ← tests[].status（allure.js 已归一成 passed/failed/broken/skipped/unknown）
+ *   duration_ms ← stop - start；报告里没有 start/stop（或 stop 不大于 start）= null
+ *   message     ← tests[].message（statusDetails.message 的一行）
+ *   stack       ← tests[].trace（statusDetails.trace）
+ *   source      ← tests[].fullName（类#方法，用来「在项目中定位」）
+ * ------------------------------------------------------------------ */
+
+/** 单条用例 → run_cases 的一行（不做长度截断，截断在 store.saveRunCases 里统一做） */
+function toRunCase(t) {
+  const src = t || {};
+  const start = Number(src.start);
+  const stop = Number(src.stop);
+  // stop 必须大于 start 才算「报告给了耗时」：相等就是「跑了 0 毫秒」和「没给」分不开
+  const hasRange = Number.isFinite(start) && Number.isFinite(stop) && stop > start;
+  return {
+    case_id: String(src.id || '').trim() || null,
+    case_name: String(src.name || '').trim() || '(未命名)',
+    status: String(src.status || 'unknown').toLowerCase(),
+    duration_ms: hasRange ? stop - start : null,
+    message: String(src.message || '') || null,
+    stack: String(src.trace || '') || null,
+    source: String(src.fullName || '') || null
+  };
+}
+
+/** 整份报告的用例明细 */
+function toRunCases(tests) {
+  return (Array.isArray(tests) ? tests : []).map(toRunCase);
+}
+
+/**
+ * 环境快照（评审报告 §3.2 里写成 `ALTER TABLE runs ADD COLUMN env_snapshot`）。
+ *
+ * 本库没有 runs 表（runs 是 records 里的集合），所以快照落在记录 data.envSnapshot 上，
+ * 见 migrations.js 的 RUN_CASES_DDL 注释。这里只从**设置里真拿得到**的东西取值，
+ * 不编字段：本库设置里没有 baseUrl / 分支 / 镜像这三个来源，就先不写，
+ * 等哪天有来源了再往这个白名单里加 —— 空着比编一个假值强。
+ *
+ * 白名单是刻意的：settings 里还有锁屏密码哈希之类的东西，绝不能整包快照进记录。
+ */
+const ENV_SNAPSHOT_KEYS = ['projectDir', 'allureDir', 'javaHome', 'mvnPath', 'pythonPath', 'jmeterPath'];
+
+function buildEnvSnapshot(settings, env) {
+  const s = settings || {};
+  const out = {
+    // 归档那一刻的环境口径（记录上的 env 字段用户以后能改，快照不跟着变）
+    env: String(env || '').trim() || 'test',
+    capturedAt: Date.now()
+  };
+  for (const k of ENV_SNAPSHOT_KEYS) {
+    const v = String(s[k] === undefined || s[k] === null ? '' : s[k]).trim();
+    if (v) out[k] = v;
+  }
+  return out;
+}
+
 function register(deps) {
   const { handle, dialog, getWindow, getSettings, store, assertUnlocked, assertPathIn, rememberPicked } = deps;
 
@@ -246,18 +324,48 @@ function register(deps) {
       duration,
       // 关键锚点：测试执行列表靠它跳回「报告分析」
       reportDir: dir,
+      /**
+       * 环境快照（评审报告 §3.2 的 env_snapshot）。
+       * 报告那段 SQL 是 `ALTER TABLE runs ADD COLUMN env_snapshot` —— 本库没有 runs 表，
+       * 所以按本库实际模型落在记录 data 上（详见 migrations.js 的 RUN_CASES_DDL 注释）。
+       */
+      envSnapshot: buildEnvSnapshot(getSettings(), env),
       conclusion
     };
 
-    // 归档前先数一遍同一个目录已经归档过几次（只用于提示，不拦人）
+    /**
+     * 归档前先数一遍同一个目录已经归档过几次（只用于提示，不拦人）。
+     *
+     * D3：这里原来拿 `store.list('runs')` 的数组去 filter，而那个数组最多 5000 条，
+     * 归档记录一多，数出来的「已归档过几次」就是**偏小的假数**（报告里说「去重永远报 1」）。
+     * 现在走 listPage + limit:Infinity：要么拿全，要么退化（只实现了 list 的注入方）。
+     */
     const key = dirKey(dir);
-    const duplicates = (store.list('runs') || []).filter((r) => r && r.data && dirKey(r.data.reportDir) === key).length;
+    const runs = readAllRuns(store);
+    const duplicates = runs.filter((r) => r && r.data && dirKey(r.data.reportDir) === key).length;
 
+    /**
+     * 写记录 + 写用例明细放在**同一个事务**里（§3.2）：
+     *   以前只写记录，parsed.tests 整体丢掉，于是「这条用例上次通过吗」永远回答不了。
+     *   现在明细跟着记录一起落库 —— 要么都成，要么一条都不留，
+     *   不会出现「执行记录建好了、用例明细只写了一半」这种半份数据。
+     * 写盘仍然是事务提交后的一次防抖导出（store.saveRunCases 只 schedulePersist），
+     * 不是「记录一次整库导出 + 明细再一次」（D11 的成本按次数算）。
+     */
+    const runCaseRows = toRunCases(parsed.tests);
     let saved = null;
     try {
-      saved = store.save({ collection: 'runs', data, tags: [], favorite: false });
+      store.withTransaction(() => {
+        saved = store.save({ collection: 'runs', data, tags: [], favorite: false });
+        // 明细挂在刚拿到的 id 上；同一 run 重写是「先删后插」，不会翻倍
+        store.saveRunCases(saved.id, runCaseRows);
+      });
     } catch (err) {
-      return { ok: false, code: 'SAVE_FAILED', message: '写入执行记录失败：' + String((err && err.message) || err) };
+      return {
+        ok: false,
+        code: 'SAVE_FAILED',
+        message: '写入执行记录失败（已回滚，没有留下半份数据）：' + String((err && err.message) || err)
+      };
     }
     if (!saved || !saved.id) {
       return { ok: false, code: 'SAVE_FAILED', message: '写入执行记录失败：没有拿到记录 id' };
@@ -280,6 +388,29 @@ function register(deps) {
         duration
       }
     };
+  });
+
+  /**
+   * 一次执行的用例明细（评审报告 §3.2，通道 runs:cases）。
+   *
+   * 为什么返回**裸数组**而不是 `{ok:false,...}`：
+   *   这是详情页的只读列表，「没有明细」是正常状态而不是失败 ——
+   *   拿空数组就是「这条执行没有明细」，不该变成一个报错弹窗。
+   *   所以：空 runId → []，未知 runId → []，一律不抛。
+   *
+   * 契约（已冻结，见 src/platform/api.ts 的 RunCase）：
+   *   Array<{ case_id: string|null, case_name: string, status: string,
+   *           duration_ms: number|null, message: string|null,
+   *           stack: string|null, source: string|null }>
+   * preload 暴露的方法名是 runsCases(runId)。
+   *
+   * 数据来源是 v8 的 run_cases 表（归档时写入），不是每次现解析报告目录：
+   * 报告目录会被删、被移动、被下一次跑批覆盖，现解析等于「历史成绩单随磁盘消失」。
+   * 本版之前归档的老记录没有明细，这里就回 []（回填历史归档是另一件事，没做）。
+   */
+  handle('runs:cases', async (e, { runId } = {}) => {
+    assertUnlocked();
+    return store.runCases(String(runId === undefined || runId === null ? '' : runId).trim());
   });
 }
 

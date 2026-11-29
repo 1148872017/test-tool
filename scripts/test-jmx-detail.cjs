@@ -471,17 +471,212 @@ check('健康检查不再把「只有 JSR223 断言」误报成没有断言', ge
 
   const handoff = read('src/features/jmx/handoff.ts');
   check('handoff 模块提供 set / take 两个入口', /export function setJmxHandoff/.test(handoff) && /export function takeJmxHandoff/.test(handoff), 'missing api');
-  check('handoff 取出后清空（只生效一次）', /export function takeJmxHandoff[\s\S]{0,200}pending = null/.test(handoff), 'not cleared');
+  /**
+   * 「取出即清空」这条语义 2026-11-29 起收口到共用的 features/handoff/createSlot.ts
+   * （评审 §4.6 S1：2 套机制 × 4 份实现合一）。所以断言改成：
+   * 要么 handoff.ts 自己把槽位置空（老写法），要么它用了 createSlot 且那个原语
+   * 的 take() 里确实 clear() —— 意图不变，不再绑定某一种实现形式。
+   */
+  const slotPath = path.join(ROOT, 'src', 'features', 'handoff', 'createSlot.ts');
+  const slotSrc = fs.existsSync(slotPath) ? fs.readFileSync(slotPath, 'utf8') : '';
+  check(
+    'handoff 取出后清空（只生效一次）',
+    /export function takeJmxHandoff[\s\S]{0,200}pending = null/.test(handoff) ||
+      (/createSlot/.test(handoff) && /take\([\s\S]{0,200}clear\(\)/.test(slotSrc)),
+    'not cleared'
+  );
   check('handoff 会把 ${__P(host,x)} 还原成真实域名', /__P/.test(handoff) && /plainDomain/.test(handoff), 'no plainDomain');
+}
+
+/* ============================================================
+ * 九、jmxgen:save 同名覆盖防护（M1，2026-11-29 评审 P0）
+ *
+ * 场景：用户用 JMeter GUI 改过 xxx.jmx，回平台再点「保存到文件」。
+ * 以前是 writeFileSync 直接覆盖 —— 手改内容无声消失。
+ * 现在：已存在 → 回 needConfirm（不静默覆盖）；确认覆盖 → 先写 xxx.jmx.bak。
+ * ============================================================ */
+async function overwriteChecks() {
+  const sharedHelpers = require('../electron/shared-helpers.js');
+  const handlers = {};
+  const settings = { jmxDir: JMX_DIR, backupKeep: 10 };
+  /** dialog 被调到时记一笔：默认断言「不该弹框」，走弹框的用例自己改返回值 */
+  let dialogCalls = 0;
+  let dialogResponse = 2; // 2 = 取消
+
+  require('../electron/ipc/ipc-jmx.js').register({
+    handle: (ch, fn) => {
+      handlers[ch] = fn;
+    },
+    dialog: {
+      showOpenDialog: async () => {
+        dialogCalls++;
+        return { canceled: true };
+      },
+      showMessageBox: async () => {
+        dialogCalls++;
+        return { response: dialogResponse };
+      }
+    },
+    shell: { openPath: async () => '', showItemInFolder() {} },
+    store: {
+      get: (id) => ({
+        id,
+        data: { name: '登录接口', method: 'POST', url: 'http://test.example.com/api/login', body: '{}', bodyType: 'json' }
+      })
+    },
+    fs,
+    path,
+    getWindow: () => null,
+    getSettings: () => settings,
+    saveSettings: () => {},
+    assertUnlocked: () => {},
+    // 真实守卫 + 本用例的临时目录当可信根
+    assertPathIn: (t) => sharedHelpers.assertPathIn(t, [TMP_ROOT], settings),
+    rememberPicked: () => {},
+    detectJmeter: () => '',
+    jmeterVersionOf: () => '5.6.3',
+    launchJmeter: async () => ({ ok: true })
+  });
+
+  const save = handlers['jmxgen:save'];
+  check('jmxgen:save 已注册（覆盖防护是在真 handler 上验的）', typeof save === 'function', typeof save);
+  const DIR = path.join(TMP_ROOT, 'jmxgen-save');
+  fs.mkdirSync(DIR, { recursive: true });
+  const payload = { apiIds: ['api-1'], name: '覆盖测试', dir: DIR, threads: 5, rampUp: 1, loops: 2 };
+
+  // 1) 首次保存：正常写盘，不该有 bak
+  const first = await save({}, payload);
+  const target = path.join(DIR, '覆盖测试.jmx');
+  check('首次保存成功并落盘', !!(first && first.ok === true) && fs.existsSync(target), first);
+  check('首次保存不留 bak（没有旧文件要备份）', !!(first && !first.backup), first && first.backup);
+
+  // 2) 模拟「用户用 JMeter GUI 手改过这个文件」
+  const HAND_EDIT = fs.readFileSync(target, 'utf8') + '\n<!-- 用户手改：线程数改成 99 -->\n';
+  fs.writeFileSync(target, HAND_EDIT, 'utf8');
+
+  // 3) 再保存 → 必须回「需要确认」，且**原文件字节不变**
+  const beforeBytes = fs.readFileSync(target);
+  const second = await save({}, payload);
+  check('同名文件已存在 → 回 needConfirm（不静默覆盖）', !!(second && second.ok === false && second.code === 'EXISTS' && second.needConfirm === true), second);
+  check('needConfirm 里带 file/filename，渲染层能拿去弹确认框', !!(second && second.file === target && second.filename === '覆盖测试.jmx'), second);
+  check('needConfirm 的提示说明了「覆盖会先备份 .bak」', !!(second && /\.bak/.test(String(second.message))), second && second.message);
+  check('用户没确认时原文件字节完全不变', Buffer.compare(fs.readFileSync(target), beforeBytes) === 0, 'file changed');
+  check('用户没确认时不会偷偷生成 .bak', !fs.existsSync(target + '.bak'), 'bak created');
+  check('默认路径不弹框（确认的事交回渲染层）', dialogCalls === 0, dialogCalls);
+
+  // 4) 用户点「覆盖」→ 带 confirmOverwrite:true 再调：先写 bak，再写新内容
+  const third = await save({}, Object.assign({}, payload, { confirmOverwrite: true }));
+  check('确认覆盖后保存成功', !!(third && third.ok === true), third);
+  check('覆盖前先写了同名 .bak（同目录）', !!(third && third.backup === target + '.bak') && fs.existsSync(target + '.bak'), third && third.backup);
+  check('.bak 内容是用户手改过的那一版（逐字节）', fs.readFileSync(target + '.bak').equals(beforeBytes), 'bak mismatch');
+  check('目标文件已换成新生成的内容（不是手改版）', fs.readFileSync(target, 'utf8') !== HAND_EDIT, 'still hand-edited');
+
+  // 5) 再覆盖一次 → .bak 只留上一份（被新一份顶掉）
+  fs.writeFileSync(target, HAND_EDIT + '\n<!-- 第二次手改 -->\n', 'utf8');
+  const fourth = await save({}, Object.assign({}, payload, { confirmOverwrite: true }));
+  check('第二次覆盖也成功', !!(fourth && fourth.ok === true), fourth);
+  check('.bak 被上一份顶掉（只保留一份，不是无限堆）', fs.readFileSync(target + '.bak', 'utf8').indexOf('第二次手改') >= 0, 'bak not rotated');
+  check('目录里只有一个 .bak（没有 .bak.1 之类）', fs.readdirSync(DIR).filter((f) => f.indexOf('.bak') >= 0).length === 1, fs.readdirSync(DIR));
+
+  // 6) 老渲染层 / 自动化：askOverwriteDialog:true 由主进程弹三选，选「取消」→ 不写
+  dialogCalls = 0;
+  dialogResponse = 2;
+  const bytesBeforeCancel = fs.readFileSync(target);
+  const canceled = await save({}, Object.assign({}, payload, { askOverwriteDialog: true }));
+  check('主进程代问时确实弹了三选框', dialogCalls === 1, dialogCalls);
+  check('用户选「取消」→ 返回 canceled，且原文件字节不变', !!(canceled && canceled.ok === false && canceled.canceled === true) && fs.readFileSync(target).equals(bytesBeforeCancel), canceled);
+}
+
+/* ============================================================
+ * 十、目录扫描的异步版 + 解析缓存（F10，2026-11-29 评审）
+ *
+ * 老实现每次进 JmxPage 就 readdirSync + statSync + readFileSync 全量跑在主进程上。
+ * 现在：scanJmxAsync（fs.promises）+ 按 mtime/size 缓存。
+ * ============================================================ */
+async function scanChecks() {
+  const SCAN_DIR = path.join(TMP_ROOT, 'scan-async');
+  fs.mkdirSync(path.join(SCAN_DIR, 'sub'), { recursive: true });
+  fs.mkdirSync(path.join(SCAN_DIR, 'node_modules'), { recursive: true });
+  fs.writeFileSync(path.join(SCAN_DIR, 'a.jmx'), SAMPLE, 'utf8');
+  fs.writeFileSync(path.join(SCAN_DIR, 'sub', 'b.jmx'), SAMPLE, 'utf8');
+  fs.writeFileSync(path.join(SCAN_DIR, 'ignore.txt'), 'not a jmx', 'utf8');
+  fs.writeFileSync(path.join(SCAN_DIR, 'node_modules', 'x.jmx'), SAMPLE, 'utf8');
+
+  check('jmx 模块导出 scanJmxAsync', typeof jmx.scanJmxAsync === 'function', typeof jmx.scanJmxAsync);
+  check('jmx 模块仍导出同步 scanJmx（老调用方不受影响）', typeof jmx.scanJmx === 'function', typeof jmx.scanJmx);
+
+  jmx.clearScanCache();
+  const r1 = await jmx.scanJmxAsync(SCAN_DIR, { jmeterVersion: '5.6.3' });
+  check('异步扫描读到 2 个 jmx（跳过 node_modules）', r1.totalFiles === 2, r1.totalFiles);
+  check('异步扫描返回结构和同步版一致（root/files/totalFiles/errors/jmeterVersion）', ['root', 'files', 'totalFiles', 'errors', 'jmeterVersion'].every((k) => k in r1), Object.keys(r1));
+  check('子目录里的文件带 relPath 和 dir', r1.files.some((f) => f.relPath === 'sub/b.jmx' && f.dir === 'sub'), r1.files.map((f) => [f.relPath, f.dir]));
+  check('文件带 mtime/size/health（界面要用）', r1.files.every((f) => typeof f.mtime === 'number' && typeof f.size === 'number' && f.health), r1.files.map((f) => f.file));
+  check('异步扫描没有错误', r1.errors.length === 0, r1.errors);
+
+  const syncRes = jmx.scanJmx(SCAN_DIR, { jmeterVersion: '5.6.3' });
+  check(
+    '同一目录同步版与异步版结果一致（总数 + 文件名 + 顺序）',
+    syncRes.totalFiles === r1.totalFiles &&
+      syncRes.files.map((f) => f.relPath).join('|') === r1.files.map((f) => f.relPath).join('|'),
+    [syncRes.files.map((f) => f.relPath), r1.files.map((f) => f.relPath)]
+  );
+
+  /* ---- 缓存：文件没变就不该再读盘（这是「别每次全读」的核心）---- */
+  const origReadFile = fs.promises.readFile;
+  let reads = 0;
+  fs.promises.readFile = function (...args) {
+    reads++;
+    return origReadFile.apply(this, args);
+  };
+  let r2;
+  try {
+    r2 = await jmx.scanJmxAsync(SCAN_DIR, { jmeterVersion: '5.6.3' });
+  } finally {
+    fs.promises.readFile = origReadFile;
+  }
+  check('第二次扫描命中缓存：一次 readFile 都没有', reads === 0, reads);
+  check('缓存命中时结果照样完整（不是空壳）', r2.totalFiles === 2 && r2.files.every((f) => f.samplers.length > 0), r2.totalFiles);
+
+  /* ---- 失效：文件真的变了就必须重新解析 ---- */
+  const aFile = path.join(SCAN_DIR, 'a.jmx');
+  const changed = SAMPLE.replace('登录压测', '改过的压测计划');
+  fs.writeFileSync(aFile, changed, 'utf8');
+  await new Promise((r) => setTimeout(r, 20));
+  const r3 = await jmx.scanJmxAsync(SCAN_DIR, { jmeterVersion: '5.6.3' });
+  const a3 = r3.files.find((f) => f.relPath === 'a.jmx');
+  check('文件改动后缓存失效（读到新内容）', !!a3 && a3.testPlanName === '改过的压测计划', a3 && a3.testPlanName);
+
+  /* ---- IPC 走的是异步版 ---- */
+  const ipcSrc = read('electron/ipc/ipc-jmx.js');
+  const scanBlock = (() => {
+    const at = ipcSrc.indexOf("handle('jmx:scan'");
+    if (at < 0) return '';
+    const next = ipcSrc.indexOf('handle(', at + 10);
+    return next > 0 ? ipcSrc.slice(at, next) : ipcSrc.slice(at);
+  })();
+  check('jmx:scan 用的是 scanJmxAsync（不再阻塞主进程）', /scanJmxAsync\(/.test(scanBlock), scanBlock.slice(0, 200));
+  check('jmx:scan 仍然先过 acceptScanRoot（扫描根守卫没丢）', /acceptScanRoot\(/.test(scanBlock), 'guard lost');
+  check('jmx:scan 仍然回 jmeter 探测结果（渲染层契约不变）', /res\.jmeter\s*=/.test(scanBlock), 'no jmeter field');
 }
 
 /* ============================================================
  * 汇总
  * ============================================================ */
-fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+overwriteChecks()
+  .then(scanChecks)
+  .catch((e) => {
+    check('覆盖/扫描用例自身没崩', false, String((e && e.message) || e));
+  })
+  .then(() => {
+    try {
+      fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+    } catch (e) {
+      /* ignore */
+    }
 
-const failed = results.filter((r) => !r.ok);
-console.log('===== jmx 只读详情（L1）+ 两页互跳 =====');
-for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));
-console.log('\n' + (results.length - failed.length) + '/' + results.length + ' passed');
-process.exit(failed.length ? 1 : 0);
+    const failed = results.filter((r) => !r.ok);
+    console.log('===== jmx 只读详情（L1）+ 两页互跳 =====');
+    for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));
+    console.log('\n' + (results.length - failed.length) + '/' + results.length + ' passed');
+    process.exit(failed.length ? 1 : 0);
+  });

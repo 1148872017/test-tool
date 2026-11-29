@@ -327,7 +327,16 @@ function runProbe(opts) {
    * 3. 迁移：v5 走 serialize / v7 回扫重加密
    * ============================================================ */
   {
-    check('迁移：SCHEMA_VERSION = 7', migrations.SCHEMA_VERSION === 7, migrations.SCHEMA_VERSION);
+    /**
+     * 写死 `=== 7` 的老断言每涨一版就要改一次（v0.73 加 run_cases 表时又红了一回）。
+     * 这一段真正关心的是「v7 那版加密回扫迁移还在、且版本号已经被它覆盖到」，
+     * 不是「版本号恰好是 7」。所以判「≥ 7」并把真实值打出来。
+     */
+    check(
+      '迁移：SCHEMA_VERSION ≥ 7（v7 的回扫重加密已在链上，当前 ' + migrations.SCHEMA_VERSION + '）',
+      migrations.SCHEMA_VERSION >= 7,
+      migrations.SCHEMA_VERSION
+    );
     check('迁移：v7 存在', migrations.MIGRATIONS.some((m) => m.to === 7), migrations.MIGRATIONS.map((m) => m.to));
     check(
       '迁移：v5 新建「未归类账号」时走 api.serialize（不再裸 JSON.stringify）',
@@ -628,9 +637,95 @@ function runProbe(opts) {
   }
 
   /* ============================================================
-   * 6. 导航护栏
+   * 6. D9 IPC 错误通道：code 跨进程不丢
+   *
+   * 评审原话：同一个失败在界面上有「提示框 / toast / 字符串」三种形态，
+   * 而机器可读的 err.code 在 IPC 边界被丢掉（ipc-records.js:275 附近）。
+   * 现在的约定：意外失败 throw 带 code 的 Error，边界把 code 编进 message 标记，
+   * preload 剥掉标记还原到 err.code；预期拒绝走 {ok:false, code, message}。
+   * 这一节验两条通道都能拿到 code。
    * ============================================================ */
   {
+    const security = require(path.join(proj, 'electron', 'security.js'));
+
+    /* ---- 6.1 preload 的解码器：模拟 Electron 把 message 包了一层 ---- */
+    fakeElectron.contextBridge = { exposeInMainWorld() {} };
+    fakeElectron.ipcRenderer = { invoke: async () => ({}), on() {}, removeListener() {} };
+    const preload = require(path.join(proj, 'electron', 'preload.js'));
+    check('D9：preload 导出了 decodeIpcError（只给测试用）', typeof preload.decodeIpcError === 'function');
+
+    const wire = new Error("Error invoking remote method 'records:save': Error: [RECORD_NOT_FOUND] 记录不存在（id=r_x）");
+    const decoded = preload.decodeIpcError(wire);
+    check('D9：decode 把 [CODE] 还原成 err.code', decoded.code === 'RECORD_NOT_FOUND', decoded.code);
+    check('D9：decode 把标记从文案里剥掉（用户看不到 [CODE]）', decoded.message.indexOf('[') < 0 && decoded.message.indexOf('记录不存在') >= 0, decoded.message);
+    const plain = preload.decodeIpcError(new Error('随便一个没有标记的错'));
+    check('D9：没有标记时也给默认 code（界面判断不用判 undefined）', plain.code === 'IPC_FAILED', plain.code);
+
+    /* ---- 6.2 异常通道：真 handler 抛的错带 code，且能还原到渲染层 ---- */
+    let saveErr = null;
+    try {
+      // 传一个库里不存在的 id（M8 后必须抛 RECORD_NOT_FOUND）
+      await call('records:save', { id: 'r_not_exist_at_all', collection: 'sqls', data: { name: 'x' } });
+    } catch (e) {
+      saveErr = e;
+    }
+    check('D9：records:save 失败会 throw 而不是静默成功', !!saveErr, saveErr && saveErr.message);
+    check('D9：抛出的 Error 上带 code（RECORD_NOT_FOUND）', !!saveErr && saveErr.code === 'RECORD_NOT_FOUND', saveErr && saveErr.code);
+    const wireErr = new Error("Error invoking remote method 'records:save': Error: " + (saveErr && saveErr.message));
+    const decodedReal = preload.decodeIpcError(wireErr);
+    check('D9：走一遍 IPC 之后渲染层仍拿得到同一个 code', decodedReal.code === 'RECORD_NOT_FOUND', decodedReal.code);
+    check('D9：解码后的文案是干净的人话（不带机器标记）', decodedReal.message.indexOf('[RECORD_NOT_FOUND]') < 0 && decodedReal.message.length > 4, decodedReal.message);
+
+    /* ---- 6.3 结果通道：预期拒绝也带 code ---- */
+    const badTarget = await call('data:clear', { target: 'no-such-thing' });
+    check('D9：预期拒绝走 {ok:false, code, message}', badTarget && badTarget.ok === false && badTarget.code === 'BAD_TARGET', badTarget);
+    const noFile = await call('backup:restore', { file: '' });
+    check('D9：backup:restore 缺参也带 code', noFile && noFile.ok === false && noFile.code === 'BAD_PARAM', noFile);
+
+    /* ---- 6.4 D2/D3 契约：保存回 persisted，列表回对象 ---- */
+    const savedOk = await call('records:save', { collection: 'sqls', data: { name: '契约样本', sql: 'select 1' } });
+    check('D2：records:save 回 persisted 布尔值', savedOk && typeof savedOk.persisted === 'boolean', savedOk && savedOk.persisted);
+    check(
+      'D2：records:save 同时回 persistState 快照（ok/pending/attempts 都在）',
+      !!savedOk.persistState && typeof savedOk.persistState.ok === 'boolean' && typeof savedOk.persistState.pending === 'boolean' && typeof savedOk.persistState.attempts === 'number',
+      savedOk && savedOk.persistState
+    );
+    const stateOnly = await call('data:persistState');
+    check('D2：data:persistState 只读通道能问到写盘状态', stateOnly && typeof stateOnly.ok === 'boolean' && 'lastError' in stateOnly, stateOnly);
+    const page = await call('records:list', { collection: 'sqls' });
+    check(
+      'D3：records:list 回 {items,total,truncated}（不再是裸数组）',
+      page && Array.isArray(page.items) && typeof page.total === 'number' && typeof page.truncated === 'boolean' && page.length === undefined,
+      page && { total: page.total, truncated: page.truncated, items: (page.items || []).length }
+    );
+    check('D3：total 是真实条数（和 items 长度分开算）', page.total === page.items.length && page.truncated === false, { total: page.total, items: page.items.length });
+
+    /* ---- 6.5 M4：PIN 校验不再卡主线程 + 失败次数节流 ---- */
+    const pinPromise = security.verifyPin('1234', 'salt', 'deadbeef');
+    check('M4：verifyPin 返回 Promise（scrypt 异步，不卡主线程）', !!pinPromise && typeof pinPromise.then === 'function');
+    check('M4：verifyPin 解析出布尔值', (await pinPromise) === false);
+    const salt = 'ab'.repeat(8);
+    const hashed = await security.hashPin('4321', salt);
+    check('M4：hashPin 也是异步的，且 hash 能验过', typeof hashed.hash === 'string' && (await security.verifyPin('4321', hashed.salt, hashed.hash)) === true, hashed.salt);
+    check('M4：错 PIN 验不过是 false（不是抛错也不是 Promise 真值）', (await security.verifyPin('0000', hashed.salt, hashed.hash)) === false);
+
+    // 连续错 5 次 → 锁定；锁定期间连正确 PIN 也不放行（不泄露「这次对没对」）
+    const codes = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await call('app:unlock', { pin: '0000' });
+      codes.push(r && r.code);
+    }
+    check('M4：前 4 次报 PIN_WRONG', codes.slice(0, 4).every((c) => c === 'PIN_WRONG'), codes);
+    check('M4：第 5 次起变成 PIN_LOCKED（不再无限试）', codes[4] === 'PIN_LOCKED', codes);
+    const throttled = await call('app:unlock', { pin: '1234' });
+    check('M4：锁定期间**正确密码也**被拒（不泄露对错）', throttled && throttled.ok === false && throttled.code === 'PIN_LOCKED', throttled);
+    check('M4：锁定回包带 retryAfterMs（界面能说「N 秒后再试」）', throttled && throttled.retryAfterMs > 0, throttled && throttled.retryAfterMs);
+    check('M4：错误文案里没有「第几位」这类信息', throttled && String(throttled.message).indexOf('位') < 0, throttled && throttled.message);
+  }
+
+  /* ============================================================
+   * 7. 导航护栏
+   * ============================================================ */  {
     const distDir = path.join(proj, 'dist');
     const appUrl = 'file:///' + path.join(distDir, 'index.html').replace(/\\/g, '/');
     check('导航：app 自己的 file:// 页面放行', navGuard.isAppUrl(appUrl, distDir) === true, appUrl);

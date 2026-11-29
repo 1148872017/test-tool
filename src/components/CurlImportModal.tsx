@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Modal, Input, Button, Alert, Tag, Space } from 'antd';
 import { ImportOutlined, WarningOutlined } from '@ant-design/icons';
 import { parseCurl } from '../../shared/curl.js';
+import { DIALOG_W } from '../dialogWidth';
 
 type Props = {
   open: boolean;
@@ -57,7 +58,7 @@ export default function CurlImportModal({ open, onClose, onImport }: Props) {
       open={open}
       title="粘贴 cURL 导入"
       onCancel={onClose}
-      width={720}
+      width={DIALOG_W.lg}
       maskClosable={false}
       footer={
         <Space>
