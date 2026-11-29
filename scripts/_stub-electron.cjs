@@ -32,5 +32,19 @@ module.exports = {
       };
       return req;
     }
+  },
+  /**
+   * v0.73.2：updater 现在会在发请求前调 ensureProxy（走系统代理）。
+   * 这里给一个可观测的桩：默认 resolveProxy 报 DIRECT、setProxy 记录调用，
+   * 这样测试能断言「Electron 说是直连时，是否补设了注册表里的代理」。
+   */
+  session: {
+    defaultSession: {
+      _setProxyCalls: [],
+      resolveProxy: async () => 'DIRECT',
+      setProxy: async (opt) => {
+        module.exports.session.defaultSession._setProxyCalls.push(opt);
+      }
+    }
   }
 };

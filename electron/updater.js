@@ -38,8 +38,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 const yaml = require('js-yaml');
-const { shell, app, net } = require('electron');
+const { shell, app, net, session } = require('electron');
 
 const REPO = '1148872017/test-tool';
 const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`;
@@ -56,6 +57,83 @@ const ASSET_NAME_RE = /^test-tool-Setup-[\w.\-]+\.exe$/i;
 
 /** 最近一次「下载 + 校验通过」的安装包（install 只认它） */
 let pendingInstall = null;
+
+/* ============================================================
+ * v0.73.2：让更新请求跟随系统代理
+ * ============================================================
+ * 用户实测：浏览器能打开 GitHub Releases，平台内更新却报「没有拿到 sha512」。
+ *
+ * 实测定位（2026-11-29）：
+ *   直连 https://github.com/.../releases/download/v0.73.0/latest.yml  → ETIMEDOUT
+ *   走系统代理 127.0.0.1:7897（HKCU Internet Settings 里 ProxyEnable=1）→ HTTP 302 ✓
+ *
+ * 也就是说**系统有代理、浏览器走代理能通、Electron 的 net 没走**。
+ * 而 latest.yml 的地址会 302 到 release-assets.githubusercontent.com，
+ * 那个域名直连基本不可达 —— 于是「能检查到新版本（github.com 可能部分可达），
+ * 但取不到校验文件」。
+ *
+ * 做法：先问 Electron（resolveProxy），它说 DIRECT 但 Windows 注册表里配了代理时，
+ * 显式把 proxyRules 设上去。只影响网络代理，不碰任何数据。
+ */
+let proxySettled = null;
+
+/** 读 Windows 的系统代理（HKCU Internet Settings）；读不到返回空串 */
+function readWindowsProxy() {
+  if (process.platform !== 'win32') return '';
+  try {
+    const out = execFileSync(
+      'reg',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 4000, windowsHide: true }
+    );
+    const enable = (/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i.exec(out) || [])[1];
+    const server = (/ProxyServer\s+REG_SZ\s+(\S+)/i.exec(out) || [])[1];
+    if (!enable || parseInt(enable, 16) !== 1 || !server) return '';
+    // ProxyServer 可能形如 "http=127.0.0.1:7897;https=127.0.0.1:7897"，
+    // 取 https 那条（没有就用整串）
+    const m = /https=([^;\s]+)/i.exec(server);
+    const rule = (m ? m[1] : server).trim();
+    // Chromium 的 proxyRules 语法：`host:port` 会同时用于 http/https
+    return /^[\w.\-]+:\d+$/.test(rule) ? rule : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * 确保更新请求走系统代理（幂等，只做一次）。
+ * @returns {Promise<{mode: string, detail: string}>}
+ *   mode: electron（Electron 自己识别到了） / registry（从注册表补的） / none
+ */
+async function ensureProxy() {
+  if (proxySettled) return proxySettled;
+  try {
+    const ses = session.defaultSession;
+    let resolved = '';
+    try {
+      resolved = String(await ses.resolveProxy('https://github.com'));
+    } catch (e) {
+      resolved = '';
+    }
+    if (resolved && !/^DIRECT/i.test(resolved)) {
+      proxySettled = { mode: 'electron', detail: resolved };
+      return proxySettled;
+    }
+    // Electron 认为直连，但 Windows 上另有系统代理设置
+    const rule = readWindowsProxy();
+    if (rule) {
+      await ses.setProxy({ proxyRules: rule });
+      proxySettled = { mode: 'registry', detail: rule };
+      return proxySettled;
+    }
+    proxySettled = { mode: 'none', detail: resolved || 'DIRECT' };
+    return proxySettled;
+  } catch (e) {
+    proxySettled = { mode: 'none', detail: String((e && e.message) || e) };
+    return proxySettled;
+  }
+}
+
 
 /** 并发连接数 */
 const CONCURRENCY = 4;
@@ -163,7 +241,19 @@ async function fetchLatestManifest(tag) {
   try {
     res = await netGet(url);
   } catch (e) {
-    return { ok: false, message: '取 latest.yml 失败：' + String((e && e.message) || e) };
+    /**
+     * v0.73.2：网络类失败时把「代理状态」一并说出来。
+     *
+     * latest.yml 的地址会 302 到 release-assets.githubusercontent.com，
+     * 这个域名在需要代理的网络里直连基本不可达。而用户往往以为「浏览器能开
+     * GitHub，平台就该能下」—— 差别就在浏览器走系统代理、而这里要显式把它带上。
+     */
+    const px = proxySettled || { mode: 'none', detail: '' };
+    const hint =
+      px.mode === 'none'
+        ? '。（没有检测到系统代理。如果这台机器需要代理才能访问 GitHub，请先开代理再重试；也可以到 Releases 页面手动下载）'
+        : '（已使用代理 ' + px.detail + '，若仍失败请检查代理是否放行 release-assets.githubusercontent.com）';
+    return { ok: false, message: '取 latest.yml 失败：' + String((e && e.message) || e) + hint };
   }
   if (res.status !== 200) return { ok: false, message: '取 latest.yml 失败（HTTP ' + res.status + '）' };
 
@@ -218,33 +308,43 @@ function compareVersion(a, b) {
 function netGet(url, extraHeaders, redirectMode) {
   return new Promise((resolve, reject) => {
     let req;
-    try {
-      req = net.request({ method: 'GET', url, redirect: redirectMode || 'follow' });
-    } catch (e) {
-      return reject(e);
-    }
-    req.setHeader('User-Agent', 'test-tool-updater');
-    if (extraHeaders) {
-      for (const k of Object.keys(extraHeaders)) req.setHeader(k, extraHeaders[k]);
-    }
+    /**
+     * v0.73.2：所有更新请求先确保走系统代理。
+     *
+     * 放在 netGet 里而不是各个调用点，是因为这里有三个调用方
+     * （取 latest.yml / 解析 Release 页面 / GitHub API），
+     * 分散加容易漏一个 —— 而漏掉任何一个都会表现成「更新失败」。
+     * ensureProxy 自己是幂等的（只真正设置一次）。
+     */
+    Promise.resolve(ensureProxy())
+      .catch(() => null)
+      .then(() => {
+        try {
+          req = net.request({ method: 'GET', url, redirect: redirectMode || 'follow' });
+        } catch (e) {
+          return reject(e);
+        }
+        req.setHeader('User-Agent', 'test-tool-updater');
+        if (extraHeaders) {
+          for (const k of Object.keys(extraHeaders)) req.setHeader(k, extraHeaders[k]);
+        }
 
-    const chunks = [];
-    req.on('response', (res) => {
-      res.on('data', (c) => chunks.push(Buffer.from(c)));
-      res.on('end', () =>
-        resolve({
-          status: res.statusCode,
-          headers: res.headers,
-          body: Buffer.concat(chunks),
-          // 跟随重定向后的最终 URL（Electron 的 IncomingMessage 没有 url 属性，
-          // 但 response 事件里能拿到 headers，这里用 res.url 兜底）
-          url: res.url || ''
-        })
-      );
-      res.on('error', reject);
-    });
-    req.on('error', reject);
-    req.end();
+        const chunks = [];
+        req.on('response', (res) => {
+          res.on('data', (c) => chunks.push(Buffer.from(c)));
+          res.on('end', () =>
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              body: Buffer.concat(chunks),
+              url: res.url || ''
+            })
+          );
+          res.on('error', reject);
+        });
+        req.on('error', reject);
+        req.end();
+      });
   });
 }
 
@@ -736,5 +836,8 @@ module.exports = {
   isInsideDownloadDir,
   downloadDir,
   DOWNLOAD_PREFIX,
-  ASSET_NAME_RE
+  ASSET_NAME_RE,
+  // v0.73.2：代理探测（单测用；readWindowsProxy 只读注册表，不产生副作用）
+  ensureProxy,
+  readWindowsProxy
 };

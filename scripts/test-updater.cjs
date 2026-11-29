@@ -16,7 +16,7 @@ Module._resolveFilename = function (request, ...args) {
 const results = [];
 const check = (name, cond, extra) => results.push({ name, ok: !!cond, extra: cond ? '' : JSON.stringify(extra) });
 
-const { compareVersion, checkUpdate, download, cancel, cleanup } = require('../electron/updater.js');
+const { compareVersion, checkUpdate, download, cancel, cleanup, ensureProxy, readWindowsProxy } = require('../electron/updater.js');
 
 /* ---------- 1. 版本比较 ---------- */
 check('相同版本返回 0', compareVersion('0.25.0', '0.25.0') === 0);
@@ -49,6 +49,45 @@ check('非法值不崩', typeof compareVersion('abc', 'def') === 'number');
 
   const d2 = await download({ name: 'x.exe', size: 100, url: '' }, () => {});
   check('空 url 时下载报错', d2 && d2.ok === false, d2);
+
+  /* ---------- 5. v0.73.2：更新请求要走系统代理 ---------- */
+  /**
+   * 用户实测：浏览器能开 GitHub Release，平台内更新却报「没有拿到 sha512」。
+   * 定位结论：latest.yml 会 302 到 release-assets.githubusercontent.com，
+   * 直连不可达；浏览器走系统代理能通，而 Electron 的 net 没走。
+   * 所以这里守三件事：能读注册表、Electron 说 DIRECT 时会补设、只设一次。
+   */
+  const rule = readWindowsProxy();
+  check(
+    'readWindowsProxy 返回空或 host:port 形态（不返回奇形怪状的值）',
+    rule === '' || /^[\w.\-]+:\d+$/.test(rule),
+    rule
+  );
+
+  const px1 = await ensureProxy();
+  check(
+    'ensureProxy 有明确 mode（electron / registry / none）',
+    px1 && ['electron', 'registry', 'none'].indexOf(px1.mode) >= 0,
+    px1
+  );
+
+  // stub 里 resolveProxy 报 DIRECT；若本机注册表真有代理，应该走 registry 分支并补设
+  if (rule) {
+    check('Electron 说 DIRECT 但注册表有代理 → 补设到 session', px1.mode === 'registry', px1);
+    const stub = require(path.join(__dirname, '_stub-electron.cjs'));
+    const calls = stub.session.defaultSession._setProxyCalls || [];
+    check('setProxy 收到了 proxyRules', calls.length >= 1 && !!calls[0].proxyRules, calls);
+    check('设的规则和注册表一致', calls.length >= 1 && calls[0].proxyRules === rule, calls[0]);
+  } else {
+    check('本机没有系统代理 → mode 为 none（不去瞎设）', px1.mode === 'none', px1);
+  }
+
+  // 幂等：再调一次不应重复设置
+  const stub2 = require(path.join(__dirname, '_stub-electron.cjs'));
+  const before = (stub2.session.defaultSession._setProxyCalls || []).length;
+  await ensureProxy();
+  const after = (stub2.session.defaultSession._setProxyCalls || []).length;
+  check('ensureProxy 幂等（不会每次请求都重设代理）', after === before, { before, after });
 
   const failed = results.filter((r) => !r.ok);
   console.log('===== 更新模块测试 =====');
