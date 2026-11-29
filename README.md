@@ -11,7 +11,7 @@
 | 项 | 值 |
 |---|---|
 | 当前版本 | **v0.73.2** |
-| 测试基线 | **69 个套件**（unit 64 + env 5）；unit 档 5569 项判定 / 5 项显式跳过，本机实测 74.1s |
+| 测试基线 | **69 个套件**（unit 64 + env 5）；unit 档 5575 项判定 / 5 项显式跳过，本机实测约 74s |
 | 运行环境 | Windows 10/11（x64），安装包约 120 MB |
 | 数据位置 | `%APPDATA%\测试工作台\` |
 
@@ -1043,6 +1043,34 @@ JDK / Python / Maven / JMeter / Playwright 浏览器都是你自己装的，不�
 不会。数据在 `%APPDATA%`，安装包只覆盖程序文件。
 改了数据结构时会自动迁移，迁移前先备份（`data-before-vN-*.db`）。
 
+### Q：检查到新版本，但下载失败？
+
+先看你看到的**报错原文**，两种情况完全不同：
+
+| 报错 | 意思 | 怎么办 |
+|---|---|---|
+| 「取不到官方校验文件（latest.yml）」+ 具体网络错误 | **网络问题**（最常见）| 见下面 |
+| 「没有拿到 sha512」 | 0.73.1 之前的旧说法，真因同上 | 升级到 0.73.2 及以上，提示会准确 |
+
+**为什么网络会出问题**：`latest.yml` 的下载地址会跳转：
+
+```
+github.com  →  302  →  release-assets.githubusercontent.com
+```
+
+`github.com` 可能部分可达（所以你**能检查到新版本**），但
+`release-assets.githubusercontent.com` 在需要代理的网络里直连基本不通
+（所以你**取不到校验文件**）。
+
+**浏览器能打开 GitHub Releases，不代表平台能下** —— 浏览器走系统代理，
+而 Electron 的 `net` 默认不一定走。
+
+> **v0.73.2 起已修**：平台会读 Windows 系统代理（`HKCU Internet Settings`），
+> 当 Electron 自己判成「直连」时会显式补上。前提是你的系统代理是开着的。
+
+**还是不行怎么办**：到 Releases 页面用浏览器手动下载安装包，
+或者在代理软件里放行 `release-assets.githubusercontent.com`。
+
 ### Q：密码解不开了 / 打开一看密码是空的？
 
 **没坏，是设计。** 密码用 Windows DPAPI 加密，绑本机和当前 Windows 账户。
@@ -1250,7 +1278,11 @@ $env:ELECTRON_RUN_AS_NODE="1"
 #      test-tool-Setup-<ver>-x64.exe   （安装包）
 #      latest.yml                       （electron-builder 生成，含安装包 sha512）
 #      test-tool-docs-<ver>.zip         （文档包）
-#    ⚠️ 漏了 latest.yml，应用内「检查更新」能查到新版本，但下载会被完整性校验拒绝
+#    ⚠️ 漏了 latest.yml，"检查更新"能查到新版本但下载会被完整性校验拒绝。
+#       ⚠️ 但注意：**平台内更新失败最常见的原因不是漏文件，而是网络**——
+#       latest.yml 会 302 到 release-assets.githubusercontent.com，
+#       视频网络需要代理。v0.73.2 起平台会读系统代理，之前版本不会。
+#       排查顺序：先看报错原文（是「取不到」还是「没有 sha512」），别直接怀疑打包漏了文件。
 # 8. 清理旧产物，只留最新一版（先 --dry-run 看一眼再删）
 node scripts/clean-release.cjs --dry-run
 node scripts/clean-release.cjs
