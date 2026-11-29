@@ -317,6 +317,12 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
   // 立刻解构：下面 effect 的依赖数组在渲染期求值，晚声明会撞 TDZ
   const data = slot.data;
   const [loading, setLoading] = useState(false);
+  /**
+   * v0.73.3：骨架屏延迟显示（同 CollectionPage / CasePage）。
+   * 本地扫描常常几十毫秒返回，骨架闪现反而刺眼；超过 180ms 才露。
+   */
+  const [showSkeleton, setShowSkeleton] = useState(false);
+  const skeletonTimer = useRef<any>(null);
   const [keyword, setKeyword] = useState('');
   const [levelFilter, setLevelFilter] = useState('all');
   const [dirFilter, setDirFilter] = useState('');
@@ -349,6 +355,8 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
   const load = async () => {
     setLoading(true);
+    if (skeletonTimer.current) clearTimeout(skeletonTimer.current);
+    skeletonTimer.current = setTimeout(() => setShowSkeleton(true), 180);
     try {
       const res = await api.jmxScan();
       if (res && res.error) {
@@ -369,6 +377,11 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
       toast('扫描失败：' + msg, 'error');
     } finally {
       setLoading(false);
+      if (skeletonTimer.current) {
+        clearTimeout(skeletonTimer.current);
+        skeletonTimer.current = null;
+      }
+      setShowSkeleton(false);
     }
   };
 
@@ -1096,7 +1109,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
               }}
               locale={{
                 // 三态收口：加载 → 骨架行；读失败 → 带「重新扫描」；有筛选 → 无匹配；否则 → 没数据
-                emptyText: loading ? (
+                emptyText: showSkeleton ? (
                   <LoadingRows rows={6} bordered={false} label="正在扫描 jmx 目录" />
                 ) : slot.error ? (
                   <StateEmpty

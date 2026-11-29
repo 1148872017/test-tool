@@ -257,6 +257,21 @@ export default function CollectionPage({
   // 下面几十处 memo / 筛选都读 all，这里解构出来保持字面不变（data 引用变了才算新数据）
   const all = slot.data;
   const [loading, setLoading] = useState(false);
+  /**
+   * v0.73.3：骨架屏要「慢 180ms 才出现」。
+   *
+   * 用户反馈：切侧栏目录时有一闪而过的灰条（截图里是 5 行骨架）。
+   * 根因不是渲染错了，而是**加载太快**——数据在本地 sql.js 里，
+   * 一次 records 查询常常 10ms 内返回，于是：
+   *   骨架出现 → 立刻被数据/空态顶掉 → 屏幕闪一下
+   * 对毫秒级加载，显示加载态反而是负收益。
+   *
+   * 做法：loading 先置 true（拦并发、置灰按钮都用它），
+   * 但**只有它持续超过 180ms 才允许骨架上屏**。快的时候什么都不显示，
+   * 慢的时候（比如库被占用、首次冷启动）仍然有骨架。
+   */
+  const [showSkeleton, setShowSkeleton] = useState(false);
+
   const [keyword, setKeyword] = useState('');
   const [favOnly, setFavOnly] = useState(false);
   const [detail, setDetail] = useState<any>(null);
@@ -358,11 +373,32 @@ export default function CollectionPage({
    * 只认最后发出去那一次，过期的整包丢掉。
    */
   const loadSeq = useRef(0);
+  /** v0.73.3：骨架屏的延迟定时器（只有加载超过 180ms 才露，避免快速加载时闪一下） */
+  const skeletonTimer = useRef<any>(null);
+
+  // 卸载时清掉待触发的骨架定时器（组件已经没了，别让它再 setState）
+  useEffect(() => {
+    return () => {
+      if (skeletonTimer.current) {
+        clearTimeout(skeletonTimer.current);
+        skeletonTimer.current = null;
+      }
+    };
+  }, []);
 
   const loadAll = async () => {
     const seq = loadSeq.current + 1;
     loadSeq.current = seq;
     setLoading(true);
+    /**
+     * 只在「慢」的时候露骨架（v0.73.3，见 showSkeleton 的注释）。
+     * 定时器跟着这一次加载走：快就读秒失败、什么都不显示；
+     * 组件卸载或更新的一次加载开始时清掉，避免旧定时器把骨架又点亮。
+     */
+    if (skeletonTimer.current) clearTimeout(skeletonTimer.current);
+    skeletonTimer.current = setTimeout(() => {
+      if (seq === loadSeq.current) setShowSkeleton(true);
+    }, 180);
     try {
       const res = await api.records(conf.key);
       // 期间又发了一次：这份结果作废，别去覆盖新的一次
@@ -389,7 +425,15 @@ export default function CollectionPage({
       }));
       toast('加载失败：' + msg, 'error');
     } finally {
-      if (seq === loadSeq.current) setLoading(false);
+      if (seq === loadSeq.current) {
+        setLoading(false);
+        // 慢加载已经露过骨架，收尾时一并撤掉；快加载没露过，这里也是空操作
+        if (skeletonTimer.current) {
+          clearTimeout(skeletonTimer.current);
+          skeletonTimer.current = null;
+        }
+        setShowSkeleton(false);
+      }
     }
   };
 
@@ -1491,7 +1535,7 @@ export default function CollectionPage({
                 「筛不出东西」（筛选根本没跑在数据上），更不能说「还没有记录」
                 （那是 C1：用户会开始重复录入）。
               */
-              emptyText: loading ? (
+              emptyText: showSkeleton ? (
                 <LoadingRows rows={6} bordered={false} label={'正在加载' + conf.name} />
               ) : slot.error ? (
                 <StateEmpty

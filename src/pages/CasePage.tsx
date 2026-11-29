@@ -121,6 +121,15 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
   // 立刻解构出来：下面 effect 的依赖数组在渲染期求值，晚声明会撞上 TDZ
   const data = slot.data;
   const [loading, setLoading] = useState(false);
+  /**
+   * v0.73.3：骨架屏延迟显示（同 CollectionPage 的做法）。
+   *
+   * 本地扫描常常几十毫秒就返回，骨架出现→立刻被数据顶掉，屏幕闪一下；
+   * 对快加载，显示加载态反而是负收益。所以 loading 照常置 true（拦并发/置灰），
+   * 但只有它持续超过 180ms 才允许骨架上屏。
+   */
+  const [showSkeleton, setShowSkeleton] = useState(false);
+  const skeletonTimer = useRef<any>(null);
   const [keyword, setKeyword] = useState('');
   const [dirFilter, setDirFilter] = useState('');
   // 二级目录 = 单个用例文件（值存 relPath，唯一）；点了文件就只看这个文件
@@ -174,6 +183,8 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
   const load = async (force = false) => {
     setLoading(true);
+    if (skeletonTimer.current) clearTimeout(skeletonTimer.current);
+    skeletonTimer.current = setTimeout(() => setShowSkeleton(true), 180);
     try {
       const res = await loadCaseIndex(force);
       if (res && res.error) {
@@ -194,6 +205,11 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
       toast('扫描失败：' + msg, 'error');
     } finally {
       setLoading(false);
+      if (skeletonTimer.current) {
+        clearTimeout(skeletonTimer.current);
+        skeletonTimer.current = null;
+      }
+      setShowSkeleton(false);
     }
   };
 
@@ -619,7 +635,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
                 size: 'small'
               }}
               locale={{
-                emptyText: loading ? (
+                emptyText: showSkeleton ? (
                   <LoadingRows rows={6} bordered={false} label="正在扫描用例目录" />
                 ) : slot.error ? (
                   <StateEmpty

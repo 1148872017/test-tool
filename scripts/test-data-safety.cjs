@@ -1076,11 +1076,25 @@ function corruptDataRow(file, id, rawData) {
 
     /* ---- D10：乐观锁 ---- */
     const fresh = store.get(a.id);
+    /**
+     * 等一下再写（v0.73.3 修 flaky，位置很关键）。
+     *
+     * 乐观锁比的是 `updated_at`，而它是 **Date.now() 毫秒精度**。
+     * 必须保证「下一次写入的时间戳」严格晚于「刚读到的 updated_at」，
+     * 否则两者落在同一毫秒时：
+     *   base(T0) === existing.updated_at(T1)  → 判不出冲突
+     *   → 后面读 conflict.current 直接崩（或 3 条连锁断言全挂）
+     *
+     * ⚠️ 等待要放在 get() 之后、第一次 save() **之前**：
+     * 放中间（save 之后）没用 —— 第一次 save 可能已经和 get 同毫秒，
+     * 那 updated_at 根本没推进，基线仍然是它自己。
+     */
+    await new Promise((r) => setTimeout(r, 3));
     const first = store.save({ id: a.id, collection: 'sqls', data: { name: 'A2' }, tags: [], baseUpdatedAt: fresh.updated_at });
     check('D10：baseUpdatedAt 与库里一致 → 正常保存', !!first && first.data.name === 'A2', first && first.data);
     const conflict = store.save({ id: a.id, collection: 'sqls', data: { name: 'A3' }, tags: [], baseUpdatedAt: fresh.updated_at });
     check('D10：baseUpdatedAt 过期 → 返回 conflict:true + current', !!conflict && conflict.conflict === true && !!conflict.current, conflict && Object.keys(conflict));
-    check('D10：冲突时把库里当前的值给回去（界面能展示差异）', conflict.current.data.name === 'A2', conflict.current.data);
+    check('D10：冲突时把库里当前的值给回去（界面能展示差异）', !!conflict && !!conflict.current && conflict.current.data.name === 'A2', conflict && conflict.current && conflict.current.data);
     check('D10：冲突时没有写库', store.get(a.id).data.name === 'A2');
     const noBase = store.save({ id: a.id, collection: 'sqls', data: { name: 'A4' }, tags: [] });
     check('D10：不传 baseUpdatedAt = 保持旧行为（向后兼容）', !!noBase && noBase.data.name === 'A4', noBase && noBase.data);
