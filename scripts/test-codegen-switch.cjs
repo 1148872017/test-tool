@@ -222,6 +222,99 @@ const codeOnly = (text) =>
     );
   }
 
+  /* ============================================================
+   * 6. 生成目标元数据的单一事实源（v0.74.4）
+   * ============================================================
+   * 病历：同一个「有哪些生成目标」曾经在两处 —— codegen.js 的 TARGETS 和
+   * src/mockApi.ts 手写的一份。v0.74.1 加配置读取器时漏了，v0.74.4 加登陆辅助/
+   * DB 工具时又漏了。漏了不报错，只是**预览里看不到新目标**（真实环境正常），
+   * 是最难查的那种不一致。现在元数据只有 codegenTargetMeta.js 一份。
+   */
+  {
+    const meta = require(path.join(ROOT, 'shared', 'codegenTargetMeta.js'));
+    const live = cg.listTargets();
+
+    check(
+      '元数据文件与生成器目标数一致（' + live.length + ' 个）',
+      meta.TARGET_META.length === live.length,
+      { meta: meta.TARGET_META.length, live: live.length }
+    );
+
+    const metaKeys = meta.TARGET_META.map((t) => t.key).sort();
+    const liveKeys = live.map((t) => t.key).sort();
+    check('两边的 key 集合完全一致', metaKeys.join(',') === liveKeys.join(','), { metaKeys, liveKeys });
+
+    // 逐项比对 label/lang/kind —— 只比 key 会让「改了文案没同步」漏过去
+    let mismatch = [];
+    for (const m of meta.TARGET_META) {
+      const t = live.find((x) => x.key === m.key);
+      if (!t) continue;
+      if (t.label !== m.label || t.lang !== m.lang || t.kind !== m.kind || t.desc !== m.desc) {
+        mismatch.push(m.key);
+      }
+    }
+    check('label / lang / kind / desc 逐项一致', mismatch.length === 0, mismatch);
+
+    // mockApi 必须引用元数据，而不是再手写一份
+    const mockSrc = fs.readFileSync(path.join(ROOT, 'src', 'mockApi.ts'), 'utf8');
+    check(
+      'mockApi 从 codegenTargetMeta 读（不再手写一份列表）',
+      /from '\.\.\/shared\/codegenTargetMeta'/.test(mockSrc) && /targets: TARGET_META/.test(mockSrc),
+      ''
+    );
+    check(
+      'mockApi 里没有残留的手写目标数组（那种写法会再次漂）',
+      !/codegenTargets: async \(\) => \(\{\s*ok: true,\s*targets: \[\s*\{ key:/.test(mockSrc),
+      ''
+    );
+  }
+
+  /* ============================================================
+   * 7. P3/P4：四个新目标的关键产物特征
+   * ============================================================ */
+  {
+    const loginJava = cg.generate('java-login-helper', { className: 'LoginHelper', packageName: 'com.test' });
+    check('Java 登录辅助能生成', loginJava.ok === true, loginJava);
+    check('它有 login(Page) 与 login(Page,String) 两个入口', loginJava.ok && (loginJava.code.match(/public static void login\(/g) || []).length === 2, '');
+    check('它读 accounts.<label>.username', loginJava.ok && loginJava.code.indexOf('.username"') >= 0, '');
+    check('它读 login.userSelector 等三个选择器', loginJava.ok && ['login.userSelector', 'login.passwordSelector', 'login.submitSelector'].every((k) => loginJava.code.indexOf(k) >= 0), '');
+    check('找不到账号时明确报错（不是静默空值）', loginJava.ok && /throw new IllegalStateException/.test(loginJava.code), '');
+
+    const loginPy = cg.generate('python-login-helper', { className: 'login_helper' });
+    check('Python 登录辅助能生成', loginPy.ok === true, loginPy);
+    check('它有 def login(', loginPy.ok && /def login\(/.test(loginPy.code), '');
+    check('它 import config_loader', loginPy.ok && /from config_loader import/.test(loginPy.code), '');
+
+    const dbJava = cg.generate('java-db-helper', { className: 'DbHelper', packageName: 'com.test' });
+    check('Java DB 工具能生成', dbJava.ok === true, dbJava);
+    check('有 query / queryOne / update', dbJava.ok && ['query(', 'queryOne(', 'update('].every((k) => dbJava.code.indexOf(k) >= 0), '');
+    check('支持 mysql 与 sqlite 两种连接串', dbJava.ok && dbJava.code.indexOf('jdbc:mysql://') >= 0 && dbJava.code.indexOf('jdbc:sqlite:') >= 0, '');
+    check('implements AutoCloseable（连接不会漏）', dbJava.ok && /implements AutoCloseable/.test(dbJava.code), '');
+    check('参数化查询（不拼字符串，防注入）', dbJava.ok && /PreparedStatement/.test(dbJava.code), '');
+
+    const dbPy = cg.generate('python-db-helper', { className: 'db_helper' });
+    check('Python DB 工具能生成', dbPy.ok === true, dbPy);
+    check('有 query / query_one / execute', dbPy.ok && ['def query(', 'def query_one(', 'def execute('].every((k) => dbPy.code.indexOf(k) >= 0), '');
+    check('缺 pymysql 时给 pip 指引', dbPy.ok && /pip install pymysql/.test(dbPy.code), '');
+    check('execute 有 commit / rollback', dbPy.ok && /conn\.commit\(\)/.test(dbPy.code) && /conn\.rollback\(\)/.test(dbPy.code), '');
+  }
+
+  /* ============================================================
+   * 8. 配置驱动的辅助类在开关关闭时要警告
+   * ============================================================ */
+  {
+    for (const key of ['java-login-helper', 'python-login-helper', 'java-db-helper', 'python-db-helper']) {
+      const off = cg.generate(key, { className: 'X', packageName: 'com.test' });
+      check(
+        key + ' 在开关关闭时给出「依赖配置」警告',
+        off.ok && (off.warnings || []).some((w) => w.indexOf('依赖配置') >= 0),
+        off.warnings
+      );
+      const on = cg.generate(key, { className: 'X', packageName: 'com.test', useConfig: true });
+      check(key + ' 在开关打开时不再警告依赖', on.ok && (on.warnings || []).every((w) => w.indexOf('依赖配置') < 0), on.warnings);
+    }
+  }
+
   /* ---------- 汇总 ---------- */
   const failed = results.filter((r) => !r.ok);
   console.log('===== 代码生成「是否读配置」链路测试 =====');

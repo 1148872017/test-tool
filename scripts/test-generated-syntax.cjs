@@ -375,6 +375,36 @@ function symbolName(d) {
 /**
  * 单条诊断归类：'product' = 产物自己错了；'dep' = 用户项目缺 jar 的正常结果。
  */
+/**
+ * 同包兄弟类（v0.74.4）。
+ *
+ * 生成目标里有几个是**同包协作**的：`com.test.base` 下有
+ * Config / BaseTest / LoginHelper / DbHelper —— 它们互相引用时**不需要 import**（同包）。
+ * 而这道门禁是**单文件编译**，javac 看不到同包的另一个文件，于是报
+ * `cannot find symbol: Config`。
+ *
+ * 这类符号不是「产物缺 import」，而是「编译单元不全」——
+ * 真实工程里这些文件是一起放进 `com.test.base` 的。
+ *
+ * 边界（故意收得很紧，别扩大）：
+ *   1. 只认这张白名单里的类名，而且它们**全部由本项目生成器产出**；
+ *   2. 还要求源码里**确实没有** import 它 —— 同包才不需要 import，
+ *      真写了 import 反而说明包名算错了，那种情况走原判定报红。
+ */
+const SIBLING_CLASSES = ['Config', 'BaseTest', 'LoginHelper', 'DbHelper'];
+
+/** 源码里有没有针对某个简单类名的 import（用来区分「同包」和「漏 import」） */
+function hasImportFor(src, sym) {
+  if (!sym) return false;
+  for (const line of importLines(src)) {
+    const m = /^\s*import\s+(static\s+)?([\w.$]+?)(\.\*)?\s*;/.exec(line);
+    if (!m) continue;
+    const parts = m[2].split('.');
+    if (parts[parts.length - 1] === sym) return true;
+  }
+  return false;
+}
+
 function classifyDiagnostic(d, src) {
   const msg = d.message;
 
@@ -399,6 +429,13 @@ function classifyDiagnostic(d, src) {
     // v0.74：这里以前有两条豁免（用户基类字段 / 外部库注解），已删除。
     //   现在符号要么被 import 印证（缺 jar），要么就是产物没声明 —— 没有第三条路。
     if (importCorroborates(src, name)) return { kind: 'dep', why: '符号 ' + name + '（源码里有对应 import）' };
+    /*
+     * v0.74.4 唯一的第三条路：同包兄弟类。
+     * 只对白名单里的类名生效，且仅当源码**没有** import 它（那正是同包的特征）。
+     */
+    if (SIBLING_CLASSES.indexOf(name) >= 0 && !hasImportFor(src, name)) {
+      return { kind: 'dep', why: '同包兄弟类 ' + name + '（单文件编译看不到，真实工程里在同一个包里）' };
+    }
     return { kind: 'product', why: '符号 ' + name + ' 在源码里没有任何 import / 声明支撑' };
   }
 

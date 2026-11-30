@@ -991,6 +991,13 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
             style={{ width: 240 }}
             placeholder="选一个生成目标"
             options={targetOptions}
+            /*
+             * v0.74.4：目标增加到 13 个后，antd 默认的 256px 列表高度装不下，
+             * 会变成滚动 —— 分组（Java / Python）会被截断在可视区外，
+             * 用户看到「只有 8 项」会以为新目标没生成。
+             * 调到能一次看完 13 项的高度。
+             */
+            listHeight={480}
           />
           <span className="muted">类名</span>
           <Input

@@ -9,6 +9,17 @@
 
 import { COLLECTION_MAP } from '../shared/collections';
 import { buildTemplate, templateFileName } from '../shared/importTemplate';
+/**
+ * v0.74.4：生成目标的元数据从**唯一事实源**读，不再手写一份。
+ *
+ * 以前这里手写了 7 项，而真实目标有 13 项 —— v0.74.1 加配置读取器时漏了一次，
+ * v0.74.4 加登录辅助 / DB 工具时又漏了一次。漏了不报错，只是预览里看不到新目标
+ * （真实环境正常），是最难查的那种不一致。
+ *
+ * `codegenTargetMeta.js` 是零依赖纯数据，渲染层可以直接 import；
+ * 带模板的 `codegen.js` 不行（它 require ejs → fs，浏览器打包会炸）。
+ */
+import { TARGET_META } from '../shared/codegenTargetMeta';
 import type { RendererApi, RunCase } from './platform/api';
 
 const now = () => Date.now();
@@ -1168,16 +1179,14 @@ const isTrashed = (id: string) => {
 
     codegenTargets: async () => ({
       ok: true,
-      targets: [
-        { key: 'java-restassured', label: 'Java · REST Assured', desc: '接口测试类骨架', lang: 'java', ext: '.java', kind: 'api' },
-        { key: 'python-pytest', label: 'Python · pytest + requests', desc: '接口测试类骨架', lang: 'python', ext: '.py', kind: 'api' },
-        { key: 'playwright-java', label: 'Java · Playwright POM', desc: '页面对象类', lang: 'java', ext: '.java', kind: 'page' },
-        { key: 'playwright-python', label: 'Python · Playwright POM', desc: '页面对象类', lang: 'python', ext: '.py', kind: 'page' },
-        { key: 'pojo-java', label: 'Java · POJO（Lombok）', desc: '从 JSON 生成实体类', lang: 'java', ext: '.java', kind: 'model' },
-        { key: 'dataclass-python', label: 'Python · Pydantic 模型', desc: '从 JSON 生成数据模型', lang: 'python', ext: '.py', kind: 'model' },
-        // v0.64：预览里也要有，否则截图/自查看不到这个目标
-        { key: 'java-playwright-base', label: 'Java · Playwright 测试基类', desc: '浏览器生命周期 + 收尾（新建自动化项目先要这个）', lang: 'java', ext: '.java', kind: 'base' }
-      ]
+      /*
+       * v0.74.4：直接返回 TARGET_META —— 唯一事实源。
+       *
+       * 以前这里是手写的 7 项，真实目标 13 项 —— v0.74.1 和 v0.74.4 各漏过一次，
+       * 漏了不报错，只是预览里看不到新目标（真实环境正常）。
+       * 现在元数据在 shared/codegenTargetMeta.js，生成器和这里读的是同一份。
+       */
+      targets: TARGET_META.map((t) => Object.assign({}, t))
     }),
     codegenPreview: async () => ({
       ok: true,

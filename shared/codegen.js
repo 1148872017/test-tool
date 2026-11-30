@@ -37,6 +37,7 @@ const {
  * 下面 module.exports 仍然原样导出这几个名字，别的调用方一个字都不用改。
  */
 const { isSafeJavaPackage, javaPackageOf, JAVA_SUB_PACKAGE } = require('./javaPackage');
+const { TARGET_META } = require('./codegenTargetMeta');
 
 /* ============================================================
  * 工具函数
@@ -1093,109 +1094,420 @@ def get_bool(dotted: str, default: bool = False) -> bool:
     return default
 `;
 
-/** 可用的生成目标 */
-const TARGETS = [
-  {
-    key: 'java-restassured',
-    label: 'Java · REST Assured',
-    desc: '接口测试类骨架（TestNG + REST Assured）',
-    lang: 'java',
-    ext: '.java',
-    tpl: TPL_JAVA_RESTASSURED,
-    kind: 'api'
-  }
-,
-  {
-    key: 'pojo-java',
-    label: 'Java · POJO（Lombok）',
-    desc: '从 JSON 生成实体类',
-    lang: 'java',
-    ext: '.java',
-    tpl: TPL_POJO_JAVA,
-    kind: 'model'
-  }
-,
-  {
-    key: 'playwright-java',
-    label: 'Java · Playwright POM',
-    desc: '页面对象类（Page Object Model）',
-    lang: 'java',
-    ext: '.java',
-    tpl: TPL_PLAYWRIGHT_JAVA,
-    kind: 'page'
-  }
-,
-  {
+/**
+ * 登录辅助（v0.74.4，Java + Playwright）。
+ *
+ * 为什么单独生成一个类：登录几乎每个 UI 用例都要做，而「用哪个账号、
+ * 三个选择器是什么」全在 config.yaml 里 —— 每个测试类各抄一遍必然漂。
+ *
+ * 依赖（都在同工程里）：
+ *   · Config（「Java · 配置读取器」生成，同包 com.test.base）
+ *   · com.microsoft.playwright（Playwright Java）
+ */
+const TPL_JAVA_LOGIN_HELPER = `package <%= pkg %>;
+
+import com.microsoft.playwright.Page;
+
+/**
+ * 登录辅助：按 config.yaml 里的 login.* 选择器 + accounts.* 账号登录。
+ *
+ * 用法：
+ *   LoginHelper.login(page);                  // 用 config 里 login.defaultAccount 那个账号
+ *   LoginHelper.login(page, "云服务器");       // 或者显式指定「测试账号」里的用途名
+ *
+ * 配置依赖（config.yaml）：
+ *   env.baseUrl            根地址
+ *   login.loginPath        登录页路径（默认 /login）
+ *   login.userSelector     用户名输入框
+ *   login.passwordSelector 密码输入框
+ *   login.submitSelector   提交按钮
+ *   login.defaultAccount   默认用哪个账号（用途名）
+ *   login.successCheck     可选，登录成功的标志（URL 片段或选择器）
+ *   accounts.<用途>.username / .password
+ */
+public final class LoginHelper {
+
+    private LoginHelper() {
+    }
+
+    /** 用 login.defaultAccount 指定的账号登录 */
+    public static void login(Page page) {
+        login(page, "");
+    }
+
     /**
-     * v0.64：自动化测试基类。
-     * 不需要任何数据源 —— 它就是「新建一个自动化项目时的第一个文件」。
-     */
-    key: 'java-playwright-base',
-    label: 'Java · Playwright 测试基类',
-    desc: '浏览器生命周期 + 每个用例独立上下文（新建自动化项目先要这个）',
-    lang: 'java',
-    ext: '.java',
-    tpl: TPL_JAVA_PLAYWRIGHT_BASE,
-    kind: 'base'
-  }
-,
-  {
-    key: 'python-pytest',
-    label: 'Python · pytest + requests',
-    desc: '接口测试类骨架（pytest + requests）',
-    lang: 'python',
-    ext: '.py',
-    tpl: TPL_PYTHON_PYTEST,
-    kind: 'api'
-  }
-,
-  {
-    key: 'dataclass-python',
-    label: 'Python · Pydantic 模型',
-    desc: '从 JSON 生成数据模型',
-    lang: 'python',
-    ext: '.py',
-    tpl: TPL_DATACLASS_PYTHON,
-    kind: 'model'
-  }
-,
-  {
-    key: 'playwright-python',
-    label: 'Python · Playwright POM',
-    desc: '页面对象类（Page Object Model）',
-    lang: 'python',
-    ext: '.py',
-    tpl: TPL_PLAYWRIGHT_PYTHON,
-    kind: 'page'
-  }
-,
-  {
-    /**
-     * v0.74.1：配置读取器。
+     * 用指定用途名的账号登录。
      *
-     * 不需要数据源 —— 它是「新建自动化项目时的第 0 个文件」，
-     * 和 `java-playwright-base` 同一层级（那个管浏览器生命周期，这个管配置）。
-     * 生成的测试类会 import 它，所以**先有这个、后生成测试类**。
+     * @param page         已打开的页面
+     * @param accountLabel 「测试账号」里的用途名（如「管理员」）；空 = 用配置里的默认账号
      */
-    key: 'java-config',
-    label: 'Java · 配置读取器',
-    desc: '读取 config.yaml 的 Config 类（测试类靠它拿 baseUrl / 账号 / 超时）',
-    lang: 'java',
-    ext: '.java',
-    tpl: TPL_JAVA_CONFIG,
-    kind: 'base'
+    public static void login(Page page, String accountLabel) {
+        if (page == null) {
+            throw new IllegalArgumentException("登录：page 不能为空（先 BaseTest 里 createPage）");
+        }
+
+        String label = (accountLabel == null || accountLabel.trim().isEmpty())
+                ? Config.get("login.defaultAccount", "")
+                : accountLabel.trim();
+        if (label.isEmpty()) {
+            throw new IllegalStateException(
+                    "登录：没有指定账号。请在 config.yaml 的 login.defaultAccount 填一个用途名，"
+                            + " 或调用 login(page, \\"管理员\\")");
+        }
+
+        String user = Config.get("accounts." + label + ".username", "");
+        String pwd = Config.get("accounts." + label + ".password", "");
+        if (user.isEmpty()) {
+            throw new IllegalStateException(
+                    "登录：config.yaml 里找不到账号「" + label + "」的 username。"
+                            + " 检查 accounts." + label + " 这一段是否存在（注意 YAML 里中文用途名要原样写）");
+        }
+
+        String baseUrl = Config.get("env.baseUrl", "");
+        String loginPath = Config.get("login.loginPath", "/login");
+        page.navigate(baseUrl + loginPath);
+
+        page.fill(Config.get("login.userSelector", "#username"), user);
+        page.fill(Config.get("login.passwordSelector", "#password"), pwd);
+        page.click(Config.get("login.submitSelector", "button[type=submit]"));
+
+        // 登录成功的判定：配了就等它，没配就只等页面稳定（不能默认等太久，会拖慢每个用例）
+        String check = Config.get("login.successCheck", "");
+        if (!check.isEmpty()) {
+            if (check.startsWith("/") || check.startsWith("http")) {
+                page.waitForURL("**" + check + "**");
+            } else {
+                page.waitForSelector(check);
+            }
+        } else {
+            page.waitForLoadState();
+        }
+    }
+}
+`;
+
+/**
+ * 登录辅助（v0.74.4，Python + Playwright）。
+ *
+ * 依赖：config_loader（同目录）+ playwright。
+ */
+const TPL_PYTHON_LOGIN_HELPER = `# -*- coding: utf-8 -*-
+"""登录辅助：按 config.yaml 里的 login.* 选择器 + accounts.* 账号登录。
+
+用法：
+    from login_helper import login
+
+    login(page)                 # 用 config 里 login.defaultAccount 那个账号
+    login(page, "云服务器")      # 或显式指定「测试账号」里的用途名
+
+配置依赖（config.yaml）：
+    env.baseUrl            根地址
+    login.loginPath        登录页路径（默认 /login）
+    login.userSelector     用户名输入框
+    login.passwordSelector 密码输入框
+    login.submitSelector   提交按钮
+    login.defaultAccount   默认用哪个账号（用途名）
+    login.successCheck     可选，登录成功的标志（URL 片段或选择器）
+    accounts.<用途>.username / .password
+"""
+
+from config_loader import load as _load_config, get as _get
+
+
+def login(page, account_label: str = "") -> None:
+    """用指定用途名的账号登录；account_label 为空则用 login.defaultAccount。"""
+    if page is None:
+        raise ValueError("登录：page 不能为空（先在 fixture 里创建 page）")
+
+    _load_config()
+
+    label = (account_label or "").strip() or _get("login.defaultAccount", "")
+    if not label:
+        raise RuntimeError(
+            "登录：没有指定账号。请在 config.yaml 的 login.defaultAccount 填一个用途名，"
+            "或调用 login(page, '管理员')"
+        )
+
+    user = _get("accounts." + label + ".username", "")
+    pwd = _get("accounts." + label + ".password", "")
+    if not user:
+        raise RuntimeError(
+            "登录：config.yaml 里找不到账号「" + label + "」的 username。"
+            " 检查 accounts." + label + " 这一段是否存在"
+        )
+
+    base_url = _get("env.baseUrl", "")
+    login_path = _get("login.loginPath", "/login")
+    page.goto(base_url + login_path)
+
+    page.fill(_get("login.userSelector", "#username"), user)
+    page.fill(_get("login.passwordSelector", "#password"), pwd)
+    page.click(_get("login.submitSelector", 'button[type="submit"]'))
+
+    check = _get("login.successCheck", "")
+    if check:
+        if check.startswith("/") or check.startswith("http"):
+            page.wait_for_url("**" + check + "**")
+        else:
+            page.wait_for_selector(check)
+    else:
+        page.wait_for_load_state()
+`;
+
+/**
+ * DB 工具（v0.74.4，Java）。
+ *
+ * 为什么生成一个类而不是让用例各写各的 JDBC：
+ *   连接串拼法、参数绑定、ResultSet → Map 的搬运在三处以上重复就会漂；
+ *   而「连哪个库」全在 config.yaml 里，用例只需要 query/update。
+ *
+ * 依赖：
+ *   · Config（「Java · 配置读取器」生成，同包）
+ *   · MySQL 时：mysql-connector-java（com.mysql.cj.jdbc.Driver）
+ *   · SQLite 时：sqlite-jdbc（org.sqlite.JDBC）
+ *   两个都只在用得到时才需要，注释里给了 Maven 坐标。
+ */
+const TPL_JAVA_DB_HELPER = `package <%= pkg %>;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 数据库访问工具：连接参数全部来自 config.yaml 的 db.* 段。
+ *
+ * 用法（记得 try-with-resources，否则连接不释放）：
+ *   try (DbHelper db = new DbHelper()) {
+ *       List&lt;Map&lt;String, Object&gt;&gt; rows = db.query("select * from orders where id = ?", 42);
+ *       Map&lt;String, Object&gt; one = db.queryOne("select count(*) c from orders");
+ *       int n = db.update("update orders set status = ? where id = ?", "PAID", 42);
+ *   }
+ *
+ * 依赖坐标（只加你实际用的那个）：
+ *   MySQL：
+ *     &lt;dependency&gt;&lt;groupId&gt;com.mysql&lt;/groupId&gt;&lt;artifactId&gt;mysql-connector-j&lt;/artifactId&gt;
+ *     &lt;version&gt;8.4.0&lt;/version&gt;&lt;/dependency&gt;
+ *   SQLite：
+ *     &lt;dependency&gt;&lt;groupId&gt;org.xerial&lt;/groupId&gt;&lt;artifactId&gt;sqlite-jdbc&lt;/artifactId&gt;
+ *     &lt;version&gt;3.45.3.0&lt;/version&gt;&lt;/dependency&gt;
+ */
+public final class DbHelper implements AutoCloseable {
+
+    private final Connection conn;
+
+    public DbHelper() throws SQLException {
+        Config.load();
+        String driver = Config.get("db.driver", "mysql").trim().toLowerCase();
+        if ("sqlite".equals(driver)) {
+            // SQLite：文件路径就是 database，没有 host/port/user
+            String file = Config.get("db.database", "");
+            if (file.isEmpty()) {
+                throw new IllegalStateException("DB：db.database 为空（SQLite 时它应该是 .db 文件路径）");
+            }
+            conn = DriverManager.getConnection("jdbc:sqlite:" + file);
+        } else {
+            String host = Config.get("db.host", "127.0.0.1");
+            int port = Config.getInt("db.port", 3306);
+            String database = Config.get("db.database", "");
+            String charset = Config.get("db.charset", "utf8mb4");
+            String url = "jdbc:mysql://" + host + ":" + port + "/" + database
+                    + "?useUnicode=true&characterEncoding=" + charset
+                    + "&serverTimezone=Asia/Shanghai&useSSL=false";
+            conn = DriverManager.getConnection(url, Config.get("db.user", ""), Config.get("db.password", ""));
+        }
+    }
+
+    /** 查询多行，每行一个 列名 → 值 的 Map（保持列顺序） */
+    public List<Map<String, Object>> query(String sql, Object... params) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            bind(ps, params);
+            try (ResultSet rs = ps.executeQuery()) {
+                List<Map<String, Object>> rows = new ArrayList<>();
+                ResultSetMetaData meta = rs.getMetaData();
+                int cols = meta.getColumnCount();
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    for (int i = 1; i <= cols; i++) {
+                        row.put(meta.getColumnLabel(i), rs.getObject(i));
+                    }
+                    rows.add(row);
+                }
+                return rows;
+            }
+        }
+    }
+
+    /** 查询一行；没有结果返回 null（不抛异常，调用方自己判） */
+    public Map<String, Object> queryOne(String sql, Object... params) throws SQLException {
+        List<Map<String, Object>> rows = query(sql, params);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** 执行 insert/update/delete，返回影响行数 */
+    public int update(String sql, Object... params) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            bind(ps, params);
+            return ps.executeUpdate();
+        }
+    }
+
+    /** 真正执行 SQL 的那个连接（需要事务 / 批量时自己拿） */
+    public Connection connection() {
+        return conn;
+    }
+
+    private static void bind(PreparedStatement ps, Object... params) throws SQLException {
+        if (params == null) {
+            return;
+        }
+        for (int i = 0; i < params.length; i++) {
+            ps.setObject(i + 1, params[i]);
+        }
+    }
+
+    @Override
+    public void close() {
+        try {
+            if (conn != null) {
+                conn.close();
+            }
+        } catch (SQLException ignored) {
+            // 关闭失败不掩盖用例本身的错误
+        }
+    }
+}
+`;
+
+/**
+ * DB 工具（v0.74.4，Python）。
+ *
+ * MySQL 用 pymysql（pip install pymysql）；SQLite 用内置 sqlite3，零依赖。
+ */
+const TPL_PYTHON_DB_HELPER = `# -*- coding: utf-8 -*-
+"""数据库访问工具：连接参数全部来自 config.yaml 的 db.* 段。
+
+用法：
+    from db_helper import query, query_one, execute
+
+    rows = query("select * from orders where id = %s", (42,))
+    one = query_one("select count(*) as c from orders")
+    n = execute("update orders set status = %s where id = %s", ("PAID", 42))
+
+依赖：
+    MySQL  -> pip install pymysql
+    SQLite -> 内置 sqlite3，无需安装
+"""
+
+from typing import Any, Dict, List, Optional, Sequence
+
+from config_loader import load as _load_config, get as _get, get_int as _get_int
+
+
+def _connect():
+    """按 db.driver 建连接。每次调用新连接（用例之间不共享状态，避免脏事务串味）。"""
+    _load_config()
+    driver = (_get("db.driver", "mysql") or "mysql").strip().lower()
+
+    if driver == "sqlite":
+        import sqlite3  # 内置
+
+        file = _get("db.database", "")
+        if not file:
+            raise RuntimeError("DB：db.database 为空（SQLite 时它应该是 .db 文件路径）")
+        conn = sqlite3.connect(file)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # 默认 MySQL
+    try:
+        import pymysql
+    except ImportError as e:  # pragma: no cover
+        raise RuntimeError("DB：缺少依赖 pymysql，请先 pip install pymysql") from e
+
+    return pymysql.connect(
+        host=_get("db.host", "127.0.0.1"),
+        port=_get_int("db.port", 3306),
+        user=_get("db.user", ""),
+        password=_get("db.password", ""),
+        database=_get("db.database", ""),
+        charset=_get("db.charset", "utf8mb4"),
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=False,
+    )
+
+
+def query(sql: str, params: Sequence[Any] = ()) -> List[Dict[str, Any]]:
+    """查询多行，返回 [ {列名: 值}, ... ]"""
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, tuple(params))
+        rows = cur.fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def query_one(sql: str, params: Sequence[Any] = ()) -> Optional[Dict[str, Any]]:
+    """查询一行；没有结果返回 None（不抛异常）"""
+    rows = query(sql, params)
+    return rows[0] if rows else None
+
+
+def execute(sql: str, params: Sequence[Any] = ()) -> int:
+    """执行 insert/update/delete，返回影响行数（自动提交）"""
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        affected = cur.execute(sql, tuple(params))
+        conn.commit()
+        return int(affected)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+`;
+
+/** 可用的生成目标 */
+/**
+ * 生成目标：**元数据来自 codegenTargetMeta.js，本文件只提供模板**。
+ *
+ * 为什么拆开：同一个「有哪些目标」以前在两处（这里 + src/mockApi.ts 手写一份），
+ * 每次加目标都要记得改两处。v0.74.1 和 v0.74.4 各漏过一次，漏了不报错、
+ * 只是预览里看不到新目标。现在元数据只有一份，模板留在生成器内部。
+ */
+const TPL_BY_KEY = {
+  'java-restassured': TPL_JAVA_RESTASSURED,
+  'pojo-java': TPL_POJO_JAVA,
+  'playwright-java': TPL_PLAYWRIGHT_JAVA,
+  'java-playwright-base': TPL_JAVA_PLAYWRIGHT_BASE,
+  'python-pytest': TPL_PYTHON_PYTEST,
+  'dataclass-python': TPL_DATACLASS_PYTHON,
+  'playwright-python': TPL_PLAYWRIGHT_PYTHON,
+  'java-config': TPL_JAVA_CONFIG,
+  'python-config': TPL_PYTHON_CONFIG,
+  'java-login-helper': TPL_JAVA_LOGIN_HELPER,
+  'python-login-helper': TPL_PYTHON_LOGIN_HELPER,
+  'java-db-helper': TPL_JAVA_DB_HELPER,
+  'python-db-helper': TPL_PYTHON_DB_HELPER,
+};
+
+const TARGETS = TARGET_META.map((meta) => {
+  const tpl = TPL_BY_KEY[meta.key];
+  if (!tpl) {
+    // 元数据里有、模板里没有 = 有人只加了一半，直接抛而不是生成空文件
+    throw new Error('生成器缺模板：' + meta.key + '（codegenTargetMeta.js 里声明了它，但 TPL_BY_KEY 没有对应模板）');
   }
-,
-  {
-    key: 'python-config',
-    label: 'Python · 配置读取器',
-    desc: '读取 config.yaml 的 config_loader 模块',
-    lang: 'python',
-    ext: '.py',
-    tpl: TPL_PYTHON_CONFIG,
-    kind: 'base'
-  }
-];
+  return Object.assign({}, meta, { tpl });
+});
 
 /**
  * v0.63：一个测试类里放多个接口。
@@ -1779,6 +2091,28 @@ function generate(targetKey, input = {}) {
         ' 文件里语法是错的。请把这几个元素改成具体定位方式，或在 ' +
         target.lang +
         ' 下手写一遍。'
+    );
+  }
+
+  /**
+   * v0.74.4：配置驱动的辅助类在「开关关闭」时生成，会引用一个不存在的 Config。
+   *
+   * 这四类（配置读取器本身除外）的存在意义就是读配置：
+   *   java-login-helper / python-login-helper / java-db-helper / python-db-helper
+   * 它们的源码里写着 Config.get(...)。如果用户关掉了开关、也没生成 Config 类，
+   * 这份产物是**编译不过**的。
+   *
+   * 为什么不直接禁止生成：用户可能自己的工程里已经有同名工具类，
+   * 只想要一份「和平台口径一致」的实现去对照/替换。
+   * 所以放行，但明确告诉他缺什么 —— 沉默地产出编译不过的代码才是真的坑。
+   */
+  const CONFIG_DRIVEN = ['java-login-helper', 'python-login-helper', 'java-db-helper', 'python-db-helper'];
+  if (!useConfig && CONFIG_DRIVEN.indexOf(target.key) >= 0) {
+    warnings.push(
+      '这个类**依赖配置**（源码里读 config.yaml），但「读取 config.yaml」开关是关的。' +
+        '直接把它放进工程会编译失败/报错：请先打开开关并生成「' +
+        (target.lang === 'python' ? 'Python' : 'Java') +
+        ' · 配置读取器」，或者自己提供一份等价的配置读取模块。'
     );
   }
 

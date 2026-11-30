@@ -261,6 +261,7 @@ function generateConfig(input = {}) {
   if (db.host || db.database) {
     out.push('# 数据库：用例取数 / 造数用');
     out.push('db:');
+    if (String(db.driver || '').trim()) out.push(line(1, 'driver', String(db.driver).trim()));
     if (String(db.host || '').trim()) out.push(line(1, 'host', String(db.host).trim()));
     if (db.port !== undefined && db.port !== null && String(db.port).trim() !== '') {
       const n = Number(db.port);
@@ -271,6 +272,21 @@ function generateConfig(input = {}) {
     // 密码：永远占位符，忽略传入的明文
     out.push(line(1, 'password', secretPlaceholder('DB_PASSWORD', 'DB_PASSWORD')));
     if (String(db.charset || '').trim()) out.push(line(1, 'charset', String(db.charset).trim()));
+    out.push('');
+  }
+
+  /* ---------- 4.5 登录页元素（v0.74.4：生成登录辅助靠它） ---------- */
+  const lg = blocks.login || {};
+  if (String(lg.userSelector || '').trim() || String(lg.passwordSelector || '').trim()) {
+    out.push('# 登录页元素：生成的登录辅助类按这些选择器操作');
+    out.push('login:');
+    if (String(lg.loginPath || '').trim()) out.push(line(1, 'loginPath', String(lg.loginPath).trim()));
+    if (String(lg.userSelector || '').trim()) out.push(line(1, 'userSelector', String(lg.userSelector).trim()));
+    if (String(lg.passwordSelector || '').trim())
+      out.push(line(1, 'passwordSelector', String(lg.passwordSelector).trim()));
+    if (String(lg.submitSelector || '').trim()) out.push(line(1, 'submitSelector', String(lg.submitSelector).trim()));
+    if (String(lg.defaultAccount || '').trim()) out.push(line(1, 'defaultAccount', String(lg.defaultAccount).trim()));
+    if (String(lg.successCheck || '').trim()) out.push(line(1, 'successCheck', String(lg.successCheck).trim()));
     out.push('');
   }
 

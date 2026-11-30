@@ -94,6 +94,19 @@ const CONFIG_BLOCKS = [
     desc: '用例里要用 SQL 取数 / 造数时填这块。密码只生成占位符。',
     required: false,
     fields: [
+      {
+        key: 'driver',
+        label: '类型',
+        type: 'text',
+        placeholder: 'mysql',
+        default: 'mysql',
+        /**
+         * v0.74.4：生成 DB 工具类时靠它选驱动 / 连接串格式。
+         * 只支持 mysql / sqlite —— 想要别的（pg/oracle）得自己改生成的类，
+         * 注释里会写清楚改哪一行。不做「万能驱动表」：那是养不完的。
+         */
+        hint: 'mysql 或 sqlite（sqlite 时 host/port 可留空，库名填文件路径）'
+      },
       { key: 'host', label: '主机', type: 'text', required: true, placeholder: '127.0.0.1' },
       { key: 'port', label: '端口', type: 'number', required: true, placeholder: '3306' },
       { key: 'database', label: '库名', type: 'text', required: true, placeholder: 'test_order' },
@@ -111,6 +124,60 @@ const CONFIG_BLOCKS = [
         type: 'text',
         placeholder: 'utf8mb4',
         default: 'utf8mb4'
+      }
+    ]
+  },
+  {
+    key: 'login',
+    label: '登录页元素',
+    desc: '生成登录辅助类要靠它——没有选择器就只能生成空壳。',
+    required: false,
+    fields: [
+      {
+        key: 'loginPath',
+        label: '登录页路径',
+        type: 'text',
+        placeholder: '/login',
+        default: '/login',
+        hint: '拼在 env.baseUrl 后面；如果 baseUrl 本身就是登录页，填 /'
+      },
+      {
+        key: 'userSelector',
+        label: '用户名框',
+        type: 'text',
+        placeholder: '#username',
+        /**
+         * v0.74.4：这三个选择器是「生成的登录辅助能不能真跑」的唯一前提。
+         * 不给就退化成 TODO 空壳 —— 与其猜一个选择器导致跑到一半失败，
+         * 不如明确要求填。
+         */
+        hint: 'CSS 或 Playwright 定位（如 input[name="user"]）'
+      },
+      {
+        key: 'passwordSelector',
+        label: '密码框',
+        type: 'text',
+        placeholder: '#password'
+      },
+      {
+        key: 'submitSelector',
+        label: '登录按钮',
+        type: 'text',
+        placeholder: 'button[type="submit"]'
+      },
+      {
+        key: 'defaultAccount',
+        label: '默认账号',
+        type: 'text',
+        placeholder: '管理员',
+        hint: '填「测试账号」块里的用途名，不填则用第一个'
+      },
+      {
+        key: 'successCheck',
+        label: '登录成功标志',
+        type: 'text',
+        placeholder: '等待的 URL 片段或元素选择器',
+        hint: '留空则只等页面加载完成'
       }
     ]
   },

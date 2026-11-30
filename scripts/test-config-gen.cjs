@@ -525,7 +525,7 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
 
   /* 目标登记 */
   const targets = codegen.listTargets();
-  check('生成目标 9 个（原 7 + 两个配置读取器）', targets.length === 9, targets.length);
+  check('生成目标 13 个（7 + 配置读取器 2 + 登录辅助 2 + DB 工具 2）', targets.length === 13, targets.length);
   check('java-config 是 base 类（不需要数据源）', targets.some((t) => t.key === 'java-config' && t.kind === 'base'), '');
   check('python-config 是 base 类', targets.some((t) => t.key === 'python-config' && t.kind === 'base'), '');
 }
