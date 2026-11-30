@@ -198,6 +198,36 @@ function register(deps) {
     }
   }
 
+  /**
+   * 把刚落盘的配置文件记进「配置台账」（v10）。
+   *
+   * 为什么在这里记：代码生成页要能「下拉选择已有的配置」，而平台此前不知道自己
+   * 生成过哪些 config.yaml —— config:save 只写盘、不记账，那个下拉就永远是空的。
+   * 而这里正好是**唯一知道「刚写出去哪份配置」**的地方。
+   *
+   * 元数据全部可缺省：payload 可能只带 filename（甚至是被别处直接调用的），
+   * 这时只记 filename + saved_path，不报错。
+   * 和 recordGenerated 同一条底线：**台账是辅助信息，绝不能因为它挡住用户拿到文件**，
+   * 所以整个函数包在 try/catch 里，失败只 warn。
+   */
+  function recordConfigSaved(payload, filename, fullPath) {
+    try {
+      const p = payload || {};
+      // blockKeys 两种形状都收（数组 / 逗号串），归一化交给 store
+      store.upsertConfigOutputs([
+        {
+          filename,
+          envName: p.envName,
+          language: p.language,
+          blockKeys: p.blockKeys,
+          savedPath: fullPath
+        }
+      ]);
+    } catch (e) {
+      console.warn('[config] 配置台账写入失败（不影响本次保存）：' + ((e && e.message) || e));
+    }
+  }
+
   /* ==================== 代码骨架生成 ==================== *
    * 从接口记录 / JSON / 页面元素生成 Java/Python 代码骨架。
    * 纯模板替换，不做 AST。
@@ -242,7 +272,19 @@ function register(deps) {
        * 在这里再写一遍规则就是第三种口径，迟早漂。
        * 空串 / 没这个键 = 用该目标的老默认值（向后兼容已被断言钉住）。
        */
-      packageName: String(payload.packageName || '').trim()
+      packageName: String(payload.packageName || '').trim(),
+      /**
+       * v0.74.3：把界面上的「读取 config.yaml」开关转给生成器。
+       *
+       * 少这两行，开关就是个摆设：界面显示"关"，生成器却按自己的默认值出代码，
+       * 用户永远对不上。默认 false（硬编码、与配置解耦），和 CodegenPage 的
+       * useState(false) 必须保持一致。
+       *
+       * configFile 只在 useConfig 为真时才有意义；生成器那边会再过一次白名单，
+       * 这里原样转发（校验只留一处，别在主进程再抄一份规则）。
+       */
+      useConfig: payload.useConfig === true,
+      configFile: String(payload.configFile || '').trim()
     };
 
     // 接口数据来源：优先 apiData（OpenAPI 文件解析结果），其次 apiIds（多接口）/ apiId（单接口，查库）
@@ -292,7 +334,10 @@ function register(deps) {
       json: payload.json,
       sql: payload.sql,
       /** 同 codegen:preview：只 trim 不校验，合法性归 shared/codegen.js 的 javaPackageOf */
-      packageName: String(payload.packageName || '').trim()
+      packageName: String(payload.packageName || '').trim(),
+      /** v0.74.3：同 codegen:preview —— 保存走的也是同一条生成链路，开关必须一起带 */
+      useConfig: payload.useConfig === true,
+      configFile: String(payload.configFile || '').trim()
     };
     const apiErr = attachApiInput(input, payload, store);
     if (apiErr) return apiErr;
@@ -524,6 +569,8 @@ function register(deps) {
    *   dir       保存目录（空 = 弹选择框）
    *   filename  单段文件名，扩展名必须 .yaml/.yml/.xml
    *   content   文件内容
+   *   envName / language / blockKeys（选中了哪些配置块：数组或逗号串）—— 台账元数据，
+   *             都可以缺省（v10）
    */
   handle('config:save', async (e, payload = {}) => {
     assertUnlocked();
@@ -572,10 +619,37 @@ function register(deps) {
     try {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(full, content, 'utf8');
+      /**
+       * v10：落盘成功之后记一条配置台账（供代码生成页「选择已有配置」）。
+       * 顺序很关键：**先写文件、后记账**，而且记账失败不能影响返回值 ——
+       * 用户要的是文件，台账只是辅助信息（见 recordConfigSaved 里的 try/catch）。
+       */
+      recordConfigSaved(payload, name, full);
       return { ok: true, file: full, filename: name };
     } catch (err) {
       return { ok: false, message: '写文件失败：' + (err && err.message) };
     }
+  });
+
+  /* ==================== 配置台账（v10） ==================== *
+   * 照 codegen:outputs 的写法：只读列表 + 删除一条。
+   * 写入不走这里 —— 由 config:save 落盘成功后自动记，界面没有「手工新增台账」的需求。
+   * ------------------------------------------------------ */
+
+  handle('config:outputs', async (e, payload = {}) => {
+    assertUnlocked();
+    const filter = {
+      envName: String(payload.envName || '').trim(),
+      language: String(payload.language || '').trim(),
+      filename: String(payload.filename || '').trim(),
+      limit: Number(payload.limit) || 0
+    };
+    return { ok: true, items: store.listConfigOutputs(filter) };
+  });
+
+  handle('config:outputs:remove', async (e, payload = {}) => {
+    assertUnlocked();
+    return { ok: true, ...store.removeConfigOutput(payload.id || payload.filename) };
   });
 
   /**

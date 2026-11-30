@@ -766,7 +766,19 @@ function selectTags(src) {
 }
 
 const selects = selectTags(codegenSrc);
-check('CodegenPage 里扫到 5 个 Select（生成目标 / 接口记录 / 文件接口 / 页面 / 定位方式）', selects.length === 5, selects.length);
+/*
+ * 数量是故意钉死的「绊线」：新增一个 Select 却没配 placeholder 时，
+ * 下面那条「每个都有 placeholder」的断言不会自己发现「少了一个」——
+ * 只有数量对上，才能保证扫到的就是全部。
+ *
+ * 6 个 = 生成目标 / 配置文件（v0.74.3 的「读配置」开关打开时才出现）/
+ *        接口记录 / 文件接口 / 页面 / 定位方式
+ */
+check(
+  'CodegenPage 里扫到 6 个 Select（生成目标 / 配置文件 / 接口记录 / 文件接口 / 页面 / 定位方式）',
+  selects.length === 6,
+  selects.length
+);
 
 const missing = selects.filter((s) => !/placeholder=/.test(s));
 check('每个 Select 都有 placeholder（逐个检查，不是只查第一个）', missing.length === 0, missing.map((s) => s.split('\n')[0] + ' ...' + s.slice(-60)));

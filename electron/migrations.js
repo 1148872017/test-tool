@@ -27,6 +27,20 @@ const { OPTION_SETS, SECRET_KEYS } = require('../shared/collections');
  * v8：新增用例级执行结果表 run_cases（评审报告 §3.2「建议的数据模型补充」）。
  * v9：新增代码生成台账 codegen_outputs（v0.74.0，供 testng.xml 选用测试类）。
  *     同样是**纯新增一张表**，迁移脚本只建表，records 一个字不动。
+ * v10：新增配置台账 config_outputs（代码生成页的「选择已有配置」要能看到
+ *     平台自己生成过哪些 config.yaml；此前 config:save 只写盘、不记账）。
+ *     涨版本的理由 = 命中本文件顶部第一条判据「新增一张跟记录有关的表」：
+ *     这张表记的是「哪个记录/页面产出的哪份配置」，和 records 是同一层事实。
+ *     升级路径与 v8/v9 完全一致，只建表不搬数据：
+ *       · v9（或更老）的库打开 → migrate() 按 to 升序跑到 v10 →
+ *         CREATE TABLE IF NOT EXISTS config_outputs + 唯一索引 → setMeta → persist；
+ *       · 新库（第一次安装）由 store.init 直接 db.run(CONFIG_OUTPUTS_DDL)，不跑迁移；
+ *       · 迁移脚本**不碰 records**：不搬、不改、不删一行，所以「老库打开后原数据
+ *         不丢」是结构上保证的，不靠脚本小心；
+ *       · 向下兼容：v10 的库被 v9 程序打开时，store.assertNotDowngraded 会拦下启动
+ *         （DB_VERSION_TOO_NEW），不会出现「旧程序在新库上跑迁移」的破坏性场景。
+ *     唯一的坑在 DDL 里：唯一键 filename 必须 NOT NULL，且所有参与唯一索引的列都要
+ *     NOT NULL DEFAULT ''（SQLite 里 NULL 互不相等，漏一个唯一索引就形同虚设）。
  *
  * ============================================================
  * 2026-11-29 评审批（D1~D13）**没有涨版本**，这里记一下原因，免得下次有人以为漏了
@@ -67,7 +81,7 @@ const { OPTION_SETS, SECRET_KEYS } = require('../shared/collections');
  *   两处口径必须一起前进：**加迁移时只改 SCHEMA_VERSION 一个常量**，
  *   meta 与 user_version 都由 store 自动同步，不要手写。
  */
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 
 /**
  * 用例级执行结果表 run_cases（唯一事实源，DDL 只写这一份）。
@@ -173,6 +187,41 @@ CREATE TABLE IF NOT EXISTS codegen_outputs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_codegen_fqn ON codegen_outputs(fqn);
 CREATE INDEX IF NOT EXISTS idx_codegen_lang ON codegen_outputs(language);
+`;
+
+/**
+ * 配置台账（v10）。
+ *
+ * 解决什么问题：代码生成页要能「下拉选择已有的配置」，但平台此前**不记得
+ * 自己生成过哪些 config.yaml** —— `config:save` 只往磁盘写文件，没有台账，
+ * 于是那个下拉永远是空的（用户只能靠记忆手打文件名/目录）。
+ *
+ * 写入来源只有一个（v10 这一版）：`config:save` 落盘成功后记一条。
+ * 以后若要「扫描已有配置文件」，照 codegen_outputs 的 source 字段模式再加，不必动表。
+ *
+ * 唯一键是 `filename`（如 config-test.yaml）：同名配置重复生成只更新时间和
+ * 上次保存位置，不翻倍 —— 一张表里同一个文件名出现两次，下拉框就会重复，
+ * 选哪个其实是同一份文件。
+ *
+ * 为什么所有列都 NOT NULL DEFAULT ''：
+ *   SQLite 里 NULL 互不相等，唯一索引上只要有一列能是 NULL，重复行就能钻进去
+ *   （同名配置会翻倍）。filename 是唯一键本体，其余列是「缺元数据时的空值」，
+ *   统一给空串而不是 NULL，写入端就不用到处判空。
+ *   language 允许 'java' / 'python' / 'both'，也允许空串（见上）。
+ */
+const CONFIG_OUTPUTS_DDL = `
+CREATE TABLE IF NOT EXISTS config_outputs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  filename    TEXT NOT NULL,
+  env_name    TEXT NOT NULL DEFAULT '',
+  language    TEXT NOT NULL DEFAULT '',
+  block_keys  TEXT NOT NULL DEFAULT '',
+  saved_path  TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER,
+  updated_at  INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_config_filename ON config_outputs(filename);
+CREATE INDEX IF NOT EXISTS idx_config_env ON config_outputs(env_name);
 `;
 
 /**
@@ -493,6 +542,22 @@ const MIGRATIONS = [
     run(api) {
       api.sql(CODEGEN_OUTPUTS_DDL);
     }
+  },
+  {
+    to: 10,
+    /**
+     * 配置台账（v10）。
+     *
+     * 纯新增，同样只建表不搬数据：老库打开后 records 一个字不动。
+     * 为什么要这张表：代码生成页的「选择已有配置」需要「平台生成过哪些
+     * config.yaml」这个事实源，而 config:save 此前只写盘、不记账（见
+     * CONFIG_OUTPUTS_DDL 的注释）。
+     * 幂等：DDL 全是 IF NOT EXISTS，重跑一万次也只有一个结果。
+     */
+    note: '新增配置台账 config_outputs（记录生成过的 config.yaml，供「选择已有配置」使用）',
+    run(api) {
+      api.sql(CONFIG_OUTPUTS_DDL);
+    }
   }
 ];
 
@@ -542,6 +607,7 @@ module.exports = {
   TRASH_DDL,
   RUN_CASES_DDL,
   CODEGEN_OUTPUTS_DDL,
+  CONFIG_OUTPUTS_DDL,
   plainSecretPaths,
   isPlainSecretValue
 };

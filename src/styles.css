@@ -2836,6 +2836,40 @@ body {
   height: 100%;
   min-height: 0;
 }
+
+/*
+ * 配置开关条（v0.74.3）。
+ *
+ * 为什么单独一行而不是塞进 .codegen-bar：打开后还要放「选哪份配置 + 去生成」，
+ * 而工具条里已经有 生成目标 / 类名 / 包名 / 三个按钮了。
+ *
+ * ⚠️ 这里的 Switch 显式写 flex: none —— 同 .config-field 的教训：
+ * 现在本行是 flex row 不会被横向拉伸，但谁以后改成 column 就会重演
+ * 「开关变一根横条」，提前钉死比事后排查省事。
+ */
+.codegen-configbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: var(--fs-sm);
+}
+.codegen-configbar > .ant-switch {
+  flex: none;
+  align-self: center;
+}
+.codegen-configbar-label {
+  font-weight: 600;
+}
+.codegen-configbar-hint {
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
 .codegen-bar {
   display: flex;
   align-items: center;

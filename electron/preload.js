@@ -137,6 +137,9 @@ contextBridge.exposeInMainWorld('api', {
   codegenOutputRemove: (payload) => invoke('codegen:outputs:remove', payload),
   codegenScanJava: (payload) => invoke('codegen:scanJava', payload),
   configSave: (payload) => invoke('config:save', payload),
+  // v10：配置台账（config:save 落盘后自动记，这里给「选择已有配置」读 + 删除一条）
+  configOutputs: (payload) => invoke('config:outputs', payload),
+  configOutputRemove: (payload) => invoke('config:outputs:remove', payload),
 
   // ---- 皮肤 ----
   skinPickImage: () => invoke('skin:pickImage'),

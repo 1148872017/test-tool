@@ -211,13 +211,29 @@ export default function ConfigPage() {
     }
   };
 
+  /**
+   * 保存配置到磁盘（v0.74.3：顺带把元数据交给台账）。
+   *
+   * 为什么带上 envName / language / blockKeys：
+   *   代码生成页的「选择已有配置」下拉要靠台账显示「config-test.yaml（test）」；
+   *   只记文件名的话，两个环境各一份配置就分不出来谁是谁。
+   *   台账是辅助信息 —— 主进程那边写台账失败不会影响文件落盘。
+   */
   const save = async (filename: string, content: string) => {
     if (!content) {
       toast('还没有可保存的内容', 'warning');
       return;
     }
     try {
-      const res: any = await api.configSave({ filename, content });
+      const res: any = await api.configSave({
+        filename,
+        content,
+        // 配置同时服务 Java 和 Python，所以语言是 both；
+        // 环境名可能为空（用户没填），主进程会存成空串而不是 NULL。
+        envName: String((values.env && values.env.name) || '').trim(),
+        language: 'both',
+        blockKeys: picked.join(',')
+      });
       if (res && res.ok) toast('已保存到：' + res.file);
       else if (res && res.canceled) toast('已取消');
       else toast((res && res.message) || '保存失败', 'error');

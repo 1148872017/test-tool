@@ -1240,6 +1240,36 @@ const isTrashed = (id: string) => {
       message: '预览模式没有真实文件系统，扫描目录只在安装版里可用'
     }),
     configSave: async () => ({ ok: false, canceled: true }),
+    /*
+     * v0.74.3 配置台账（mock）
+     * 给一份样例，否则代码生成页的「选择已有配置」下拉永远空着，看不出排版。
+     */
+    configOutputs: async () => ({
+      ok: true,
+      items: [
+        {
+          id: 1,
+          filename: 'config-test.yaml',
+          envName: 'test',
+          language: 'both',
+          blockKeys: 'env,db,accounts,browser,report',
+          savedPath: 'D:\\proj\\src\\test\\resources\\config-test.yaml',
+          createdAt: Date.now() - 7200000,
+          updatedAt: Date.now() - 3600000
+        },
+        {
+          id: 2,
+          filename: 'config-staging.yaml',
+          envName: 'staging',
+          language: 'both',
+          blockKeys: 'env,browser',
+          savedPath: '',
+          createdAt: Date.now() - 86400000,
+          updatedAt: Date.now() - 86400000
+        }
+      ]
+    }),
+    configOutputRemove: async () => ({ ok: true, removed: 1 }),
 
     /* ---- 皮肤（mock）---- */
     skinPickImage: async () => ({ ok: false, canceled: true }),

@@ -264,7 +264,14 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
 }
 
 /* ============================================================
- * 12. v0.74.1 第二阶段：生成的代码改成读配置
+ * 12. v0.74.3：useConfig 开关（生成的代码读不读 config.yaml）
+ *
+ * 背景：v0.74.1 把接口类改成**强制**读配置，于是「只想要一个能单独拷走
+ * 就跑的测试类」就不行了。v0.74.3 把它改成开关，默认仍是硬编码那套
+ * （v0.74.0 的行为），显式 useConfig:true 才生成配置依赖。
+ *
+ * 这里两个分支都要钉住 —— 尤其是「false 时不许残留 Config / config_loader」，
+ * 残留一个 import 就等于偷偷要求用户先备好配置读取器。
  * ============================================================ */
 {
   const codegen = require(path.join(ROOT, 'shared', 'codegen.js'));
@@ -288,21 +295,167 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
     }
   };
 
+  /** 三条「这一支到底读没读配置」的标记，单接口 / 多接口两边都用它比对 */
+  const configMarks = (code) => ({
+    load: String(code).indexOf('Config.load()') >= 0 || String(code).indexOf('load_config()') >= 0,
+    read: String(code).indexOf('Config.get("env.baseUrl"') >= 0 || String(code).indexOf('cfg_get("env.baseUrl"') >= 0,
+    hard: String(code).indexOf('System.getProperty("baseUrl"') >= 0 || String(code).indexOf('BASE_URL = "http://localhost') >= 0
+  });
+
+  /* ---------- 12.1 Java 接口类 ---------- */
   const java = codegen.generate('java-restassured', apiInput);
   check('Java REST Assured 仍能生成', java.ok === true, java);
-  check('Java 从 Config 读 baseUrl', java.ok && java.code.indexOf('Config.get("env.baseUrl"') >= 0, '');
-  check('Java 调用了 Config.load()', java.ok && java.code.indexOf('Config.load()') >= 0, '');
   check(
-    'Java 代码行里没有硬编码 baseUrl（注释里提到旧写法是允许的）',
-    java.ok && codeOnly(java.code).indexOf('System.getProperty("baseUrl') < 0,
+    'Java 默认（不传 useConfig）= 硬编码 baseUrl + -D 覆盖',
+    java.ok && java.code.indexOf('System.getProperty("baseUrl", "http://localhost:8080")') >= 0,
+    ''
+  );
+  check(
+    'Java 默认：代码行里没有 Config 依赖（注释里说明旧写法是允许的）',
+    java.ok && codeOnly(java.code).indexOf('Config') < 0,
+    codeOnly(java.code).split('\n').filter((l) => l.indexOf('Config') >= 0)
+  );
+  check('Java 默认：不调 Config.load()', java.ok && java.code.indexOf('Config.load()') < 0, '');
+
+  const javaCfg = codegen.generate('java-restassured', Object.assign({}, apiInput, { useConfig: true }));
+  check('Java useConfig=true：从 Config 读 baseUrl', javaCfg.ok && javaCfg.code.indexOf('Config.get("env.baseUrl"') >= 0, '');
+  check('Java useConfig=true：调用了 Config.load()', javaCfg.ok && javaCfg.code.indexOf('Config.load()') >= 0, '');
+  check(
+    'Java useConfig=true：不再硬编码地址（代码行级）',
+    javaCfg.ok && codeOnly(javaCfg.code).indexOf('System.getProperty("baseUrl') < 0,
     ''
   );
 
+  /* ---------- 12.2 Python 接口类 ---------- */
   const py = codegen.generate('python-pytest', apiInput);
   check('Python pytest 仍能生成', py.ok === true, py);
-  check('Python import config_loader', py.ok && /from config_loader import/.test(py.code), '');
-  check('Python 从 cfg_get 读 BASE_URL', py.ok && py.code.indexOf('cfg_get("env.baseUrl"') >= 0, '');
-  check('Python 代码行里没有硬编码 BASE_URL', py.ok && codeOnly(py.code).indexOf('BASE_URL = "http://localhost') < 0, '');
+  check('Python 默认（不传 useConfig）= 硬编码 BASE_URL', py.ok && py.code.indexOf('BASE_URL = "http://localhost:8080"') >= 0, '');
+  check('Python 默认：不 import config_loader', py.ok && !/from config_loader import/.test(py.code), '');
+  check('Python 默认：不调 cfg_get', py.ok && py.code.indexOf('cfg_get(') < 0, '');
+
+  const pyCfg = codegen.generate('python-pytest', Object.assign({}, apiInput, { useConfig: true }));
+  check('Python useConfig=true：import config_loader', pyCfg.ok && /from config_loader import/.test(pyCfg.code), '');
+  check('Python useConfig=true：从 cfg_get 读 BASE_URL', pyCfg.ok && pyCfg.code.indexOf('cfg_get("env.baseUrl"') >= 0, '');
+  check(
+    'Python useConfig=true：不再硬编码 BASE_URL（代码行级）',
+    pyCfg.ok && codeOnly(pyCfg.code).indexOf('BASE_URL = "http://localhost') < 0,
+    ''
+  );
+
+  /* ---------- 12.3 多接口走另一份「类头」模板 ----------
+   * 项目踩过的坑：单接口模板改了、多接口的类头模板没跟上，
+   * 于是「一个接口读配置、两个接口不读」。这类不一致在 UI 上完全看不出来，
+   * 只能靠断言把两支拉在一起比。
+   */
+  const multiApis = [apiInput.api, { name: '查订单', method: 'GET', url: '/order/1', module: '订单' }];
+  const javaMulti = codegen.generate('java-restassured', { apis: multiApis });
+  const javaMultiCfg = codegen.generate('java-restassured', { apis: multiApis, useConfig: true });
+  const pyMulti = codegen.generate('python-pytest', { apis: multiApis });
+  const pyMultiCfg = codegen.generate('python-pytest', { apis: multiApis, useConfig: true });
+
+  check('Java 多接口：默认与单接口同支（硬编码）', javaMulti.ok && JSON.stringify(configMarks(javaMulti.code)) === JSON.stringify(configMarks(java.code)), {
+    single: configMarks(java.code),
+    multi: configMarks(javaMulti.code)
+  });
+  check('Java 多接口：useConfig=true 与单接口同支（读配置）', javaMultiCfg.ok && JSON.stringify(configMarks(javaMultiCfg.code)) === JSON.stringify(configMarks(javaCfg.code)), {
+    single: configMarks(javaCfg.code),
+    multi: configMarks(javaMultiCfg.code)
+  });
+  check('Python 多接口：默认与单接口同支（硬编码）', pyMulti.ok && JSON.stringify(configMarks(pyMulti.code)) === JSON.stringify(configMarks(py.code)), {
+    single: configMarks(py.code),
+    multi: configMarks(pyMulti.code)
+  });
+  check('Python 多接口：useConfig=true 与单接口同支（读配置）', pyMultiCfg.ok && JSON.stringify(configMarks(pyMultiCfg.code)) === JSON.stringify(configMarks(pyCfg.code)), {
+    single: configMarks(pyCfg.code),
+    multi: configMarks(pyMultiCfg.code)
+  });
+
+  /* ---------- 12.4 Playwright 基类 ---------- */
+  const base = codegen.generate('java-playwright-base', {});
+  const baseCfg = codegen.generate('java-playwright-base', { useConfig: true });
+  check(
+    '基类默认：headless/slowMo 仍走 -D 覆盖（默认 false / 500）',
+    base.ok &&
+      /System\.getProperty\("headless",\s*"false"\)/.test(base.code) &&
+      /System\.getProperty\("slowMo",\s*"500"\)/.test(base.code),
+    ''
+  );
+  check(
+    '基类 useConfig=true：headless 读 browser.headless',
+    baseCfg.ok && baseCfg.code.indexOf('Config.getBool("browser.headless", false)') >= 0,
+    ''
+  );
+  check(
+    '基类 useConfig=true：不再用 -Dheadless（代码行级）',
+    baseCfg.ok && codeOnly(baseCfg.code).indexOf('System.getProperty("headless"') < 0,
+    ''
+  );
+  check(
+    '基类 useConfig=true：默认超时读 browser.timeoutMs',
+    baseCfg.ok && baseCfg.code.indexOf('Config.getInt("browser.timeoutMs", 30000)') >= 0,
+    ''
+  );
+  /*
+   * slowMo 是「边调边看」的调试旋钮，configBlocks 的 browser 段里**没有**这个键。
+   * 不许为了读配置去发明 browser.slowMo —— 配置键的唯一事实源是 shared/configBlocks.js，
+   * 生成器自己编一个键，config.yaml 里永远不会有它，用户会以为读到了 0。
+   */
+  check(
+    '基类 useConfig=true：不发明配置里没有的 browser.slowMo',
+    baseCfg.ok && baseCfg.code.indexOf('browser.slowMo') < 0,
+    baseCfg.ok ? baseCfg.code.split('\n').filter((l) => l.indexOf('slowMo') >= 0) : ''
+  );
+  check(
+    '基类 useConfig=true：先 Config.load() 再取值（不 load 就全是默认值）',
+    baseCfg.ok && baseCfg.code.indexOf('Config.load();') >= 0,
+    ''
+  );
+
+  /* ---------- 12.5 选中的那份配置（configFile）----------
+   * 界面上的「配置」下拉选完必须落到产物里，否则那个下拉是不生效的摆设。
+   * 同时钉住两件事：
+   *   1. 写进去的是**默认值**、系统属性/环境变量仍可覆盖（一套代码切环境）；
+   *   2. 非法文件名直接报错 —— 这个名字要进字符串字面量，放行引号就是注入点。
+   */
+  const javaFile = codegen.generate('java-restassured', Object.assign({}, apiInput, { useConfig: true, configFile: 'config-staging.yaml' }));
+  check(
+    'Java 选中配置：Config.load 用选中的文件名当默认值',
+    javaFile.ok && javaFile.code.indexOf('Config.load(System.getProperty("configFile", "config-staging.yaml"))') >= 0,
+    javaFile.ok ? javaFile.code.split('\n').filter((l) => l.indexOf('Config.load') >= 0) : ''
+  );
+
+  const pyFile = codegen.generate('python-pytest', Object.assign({}, apiInput, { useConfig: true, configFile: 'config-staging.yaml' }));
+  check(
+    'Python 选中配置：load_config 用选中的文件名当默认值',
+    pyFile.ok && pyFile.code.indexOf('load_config(os.environ.get("CONFIG_FILE", "config-staging.yaml"))') >= 0,
+    pyFile.ok ? pyFile.code.split('\n').filter((l) => l.indexOf('load_config(') >= 0) : ''
+  );
+  check('Python 选中配置：补了 import os（读环境变量要用）', pyFile.ok && /^import os$/m.test(pyFile.code), '');
+  check(
+    'Python 没选配置时不加 import os（保持 v0.74.1 产物一字不变）',
+    pyCfg.ok && !/^import os$/m.test(pyCfg.code),
+    ''
+  );
+
+  const badName = codegen.generate('java-restassured', Object.assign({}, apiInput, { useConfig: true, configFile: '../evil".yaml' }));
+  check('配置文件名非法时整份生成失败（不当成注入点放行）', badName.ok === false && /不合法/.test(badName.message), badName.message);
+  check(
+    '非法文件名：报错里说清只收单段 yaml 文件名',
+    badName.ok === false && /单段 yaml 文件名/.test(badName.message),
+    badName.message
+  );
+  check(
+    'useConfig=false 时 configFile 完全被忽略（产物里不残留 yaml 名字）',
+    java.ok && codegen.generate('java-restassured', Object.assign({}, apiInput, { configFile: 'config-staging.yaml' })).code.indexOf('config-staging') < 0,
+    ''
+  );
+
+  const baseFile = codegen.generate('java-playwright-base', { useConfig: true, configFile: 'config-test.yaml' });
+  check(
+    '基类也认选中的配置（否则基类永远读 config.yaml）',
+    baseFile.ok && baseFile.code.indexOf('Config.load(System.getProperty("configFile", "config-test.yaml"))') >= 0,
+    ''
+  );
 
   /* 两个配置读取器本身 */
   const jc = codegen.generate('java-config', { className: 'Config', packageName: 'com.how2j.config' });
@@ -324,6 +477,26 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
     jc.ok && ['get(', 'getInt(', 'getBool('].every((m) => jc.code.indexOf(m) >= 0),
     ''
   );
+  /*
+   * v0.74.3「一套代码切环境」：同一次构建，用 -DconfigFile=xxx 换配置文件。
+   * 断言钉的是**优先级**：先看系统属性，读不到再回落到 config.yaml ——
+   * 顺手写错文件名时不至于变成「全走默认值」的沉默失败。
+   */
+  check(
+    'Config.java 无参 load() 先看系统属性 configFile',
+    jc.ok && jc.code.indexOf('System.getProperty("configFile"') >= 0,
+    ''
+  );
+  check(
+    'Config.java 的 configFile 读不到时回落到 config.yaml（同一处顺序）',
+    jc.ok && jc.code.indexOf('new String[] { fromProp, "config.yaml" }') >= 0,
+    jc.ok ? jc.code.split('\n').filter((l) => l.indexOf('fromProp') >= 0) : ''
+  );
+  check(
+    'Config.java 保留 load(String...) 显式指定名字的老行为（不回落到 config.yaml）',
+    jc.ok && jc.code.indexOf('if (candidates != null && candidates.length > 0)') >= 0,
+    ''
+  );
 
   const pc = codegen.generate('python-config', { className: 'config_loader' });
   check('python-config 产出 config_loader.py', pc.ok === true && pc.filename === 'config_loader.py', pc.filename);
@@ -334,6 +507,21 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
     ''
   );
   check('缺 pyyaml 时给出 pip install 指引（不是裸 ImportError）', pc.ok && /pip install pyyaml/.test(pc.code), '');
+  check(
+    'config_loader.py 无参 load() 先看环境变量 CONFIG_FILE',
+    pc.ok && pc.code.indexOf('os.environ.get("CONFIG_FILE")') >= 0,
+    ''
+  );
+  check(
+    'config_loader.py 的 CONFIG_FILE 读不到时回落到 config.yaml（同一处顺序）',
+    pc.ok && pc.code.indexOf('names.append("config.yaml")') >= 0,
+    pc.ok ? pc.code.split('\n').filter((l) => l.indexOf('names.append') >= 0) : ''
+  );
+  check(
+    'config_loader.py 保留 load(*candidates) 显式指定名字的老行为（不回落到 config.yaml）',
+    pc.ok && pc.code.indexOf('if not candidates:') >= 0,
+    ''
+  );
 
   /* 目标登记 */
   const targets = codegen.listTargets();

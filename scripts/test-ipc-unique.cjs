@@ -30,10 +30,15 @@ const ELECTRON_DIR = path.join(__dirname, '..', 'electron');
  *   +1 runs:cases（S5 用例级执行结果落库后读回来）
  *   → 当前实际 124
  *
+ *   v10 配置台账（2026-11-30）：
+ *   +2 config:outputs / config:outputs:remove（config:save 落盘后记账，
+ *      代码生成页「选择已有配置」读 + 忘掉一条）
+ *   → 当前实际 130
+ *
  * 注意：这个数字是**整个 electron/ 目录的通道总数**，多人并行改不同域时
  * 以最后一次实测为准（合并后跑一遍 node scripts/test-ipc-unique.cjs 对一下）。
  */
-const EXPECTED_CHANNELS = 128;
+const EXPECTED_CHANNELS = 130;
 
 /**
  * 递归列出 electron/ 下所有 .js。

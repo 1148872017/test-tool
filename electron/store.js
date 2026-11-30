@@ -741,6 +741,8 @@ async function init(dataDir) {
     db.run(migrations.RUN_CASES_DDL);
     // v0.74.0：代码生成台账同理 —— 换库/重建空库的路径不走 migrate()，必须在这里兜住
     db.run(migrations.CODEGEN_OUTPUTS_DDL);
+    // v10：配置台账同理（config:save 写台账时表必须在，缺了会「写着写着表没了」）
+    db.run(migrations.CONFIG_OUTPUTS_DDL);
 
     // 老数据库先升级结构，再写回磁盘
     if (existed) {
@@ -1232,6 +1234,8 @@ function clearLocalData() {
   // 清库后重建的空库同样要带 run_cases（否则归档会往一张不存在的表里写）
   db.run(migrations.RUN_CASES_DDL);
   db.run(migrations.CODEGEN_OUTPUTS_DDL);
+  // 配置台账同理：清库后 config:save 还要往这张表里写
+  db.run(migrations.CONFIG_OUTPUTS_DDL);
   setMeta('schemaVersion', migrations.SCHEMA_VERSION);
   ensureTrashSchema();
   syncUserVersion();
@@ -2225,6 +2229,177 @@ function removeCodegenOutput(idOrFqn) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 配置台账（config_outputs，表结构见 migrations.CONFIG_OUTPUTS_DDL）
+ *
+ * 为什么需要：代码生成页要能「下拉选择已有的配置」，而平台此前不记得
+ * 自己生成过哪些 config.yaml（config:save 只写盘，不记账）→ 下拉是空的。
+ *
+ * 唯一写入来源：config:save 落盘成功后记一条。
+ * 唯一键是 filename：同名配置重复生成只更新时间/上次保存位置，不翻倍。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 归一化一条配置台账条目；filename 不合法（空）返回 null。
+ *
+ * 元数据全部可缺省：ipc 那边可能只能拿到 filename + saved_path，
+ * 空的就是空串 —— 台账是辅助信息，不能因为「没带环境名」就拒绝记账。
+ * blockKeys 两种形状都收：数组（界面直接给勾选的 key）和逗号串（payload 里现成的）。
+ */
+function normalizeConfigOutput(input) {
+  const it = input || {};
+  const filename = String(it.filename || '').trim();
+  if (!filename) return null;
+  const keys = Array.isArray(it.blockKeys)
+    ? it.blockKeys
+        .map((x) => String(x === undefined || x === null ? '' : x).trim())
+        .filter(Boolean)
+        .join(',')
+    : String(it.blockKeys === undefined || it.blockKeys === null ? '' : it.blockKeys).trim();
+  return {
+    filename,
+    envName: String(it.envName === undefined || it.envName === null ? '' : it.envName).trim(),
+    language: String(it.language === undefined || it.language === null ? '' : it.language).trim(),
+    blockKeys: keys,
+    // savedPath 是「上次保存到哪个文件」；老调用方可能只传 dir/file，这里兜一下，
+    // 都没有就空串（不影响记账，界面只是少显示一列）
+    savedPath: String(it.savedPath || it.file || it.dir || '').trim()
+  };
+}
+
+/**
+ * 写入/更新配置台账（upsert by filename）。
+ *
+ * 冲突时的取值策略：**空值不覆盖已有值**。
+ * 为什么不是「整行覆盖」：config:save 的 payload 允许不带 envName/language/blockKeys，
+ * 那种情况下这一行只剩 filename + saved_path；如果整行覆盖，用户上次记下的环境名
+ * 就被一次「没带元数据的保存」抹掉了。所以非空才覆盖，空值保留原值。
+ *
+ * @param {object[]|object} entries
+ * @returns {{written:number, skipped:number}}
+ */
+function upsertConfigOutputs(entries) {
+  if (!db) throw errWithCode('STORE_NOT_READY', '数据库还没打开，不能写配置台账');
+  const list = Array.isArray(entries) ? entries : [entries];
+  const now = Date.now();
+  const rows = [];
+  let skipped = 0;
+  for (const e of list) {
+    const r = normalizeConfigOutput(e);
+    if (!r) {
+      skipped++;
+      continue;
+    }
+    rows.push(r);
+  }
+  if (rows.length) {
+    withTransaction(() => {
+      for (const r of rows) {
+        run(
+          'INSERT INTO config_outputs ' +
+            '(filename, env_name, language, block_keys, saved_path, created_at, updated_at) ' +
+            'VALUES (?, ?, ?, ?, ?, ?, ?) ' +
+            'ON CONFLICT(filename) DO UPDATE SET ' +
+            'env_name = CASE WHEN excluded.env_name <> \'\' THEN excluded.env_name ELSE config_outputs.env_name END, ' +
+            'language = CASE WHEN excluded.language <> \'\' THEN excluded.language ELSE config_outputs.language END, ' +
+            'block_keys = CASE WHEN excluded.block_keys <> \'\' THEN excluded.block_keys ELSE config_outputs.block_keys END, ' +
+            'saved_path = CASE WHEN excluded.saved_path <> \'\' THEN excluded.saved_path ELSE config_outputs.saved_path END, ' +
+            'updated_at = excluded.updated_at',
+          [r.filename, r.envName, r.language, r.blockKeys, r.savedPath, now, now]
+        );
+      }
+    });
+    schedulePersist();
+  }
+  return { written: rows.length, skipped };
+}
+
+/**
+ * 列出配置台账（按最近更新优先）。
+ *
+ * 排序加 id DESC 兜底：同一次会话里连着记两条（同一毫秒内）时 updated_at 相同，
+ * 只按 updated_at 排的话顺序由 SQLite 决定，界面和测试都会时好时坏。
+ *
+ * @param {{envName?:string, language?:string, filename?:string, limit?:number}} [filter]
+ */
+function listConfigOutputs(filter) {
+  if (!db) return [];
+  const f = filter || {};
+  const where = [];
+  const params = [];
+  if (f.envName) {
+    where.push('env_name = ?');
+    params.push(String(f.envName));
+  }
+  if (f.language) {
+    where.push('language = ?');
+    params.push(String(f.language));
+  }
+  if (f.filename) {
+    where.push('filename = ?');
+    params.push(String(f.filename));
+  }
+  const limit = Number(f.limit);
+  const sql =
+    'SELECT id, filename, env_name, language, block_keys, saved_path, created_at, updated_at ' +
+    'FROM config_outputs' +
+    (where.length ? ' WHERE ' + where.join(' AND ') : '') +
+    ' ORDER BY updated_at DESC, id DESC' +
+    (Number.isFinite(limit) && limit > 0 ? ' LIMIT ' + Math.min(Math.floor(limit), 5000) : '');
+  const stmt = db.prepare(sql);
+  try {
+    if (params.length) stmt.bind(params);
+    const out = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject();
+      out.push({
+        id: r.id,
+        filename: r.filename,
+        envName: r.env_name,
+        language: r.language,
+        // 原样给逗号串（和磁盘列 1:1），同时附一份数组给下拉/标签直接用
+        blockKeys: r.block_keys,
+        blockKeyList: String(r.block_keys || '').split(',').filter(Boolean),
+        savedPath: r.saved_path,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      });
+    }
+    return out;
+  } finally {
+    stmt.free();
+  }
+}
+
+/**
+ * 按 id 或 filename 删除配置台账条目。
+ *
+ * 空 / null / undefined 一律返回 {removed:0} 不抛 —— 删除是界面上「忘掉这条」
+ * 的辅助动作，不该因为它把页面弄炸。
+ * 也接受数组（批量删）：逐个删并累加删掉的条数。
+ */
+function removeConfigOutput(idsOrFilename) {
+  if (!db) throw errWithCode('STORE_NOT_READY', '数据库还没有打开');
+
+  const one = (raw) => {
+    const key = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (!key) return 0;
+    if (/^\d+$/.test(key)) run('DELETE FROM config_outputs WHERE id = ?', [Number(key)]);
+    else run('DELETE FROM config_outputs WHERE filename = ?', [key]);
+    const res = db.exec('SELECT changes() AS n');
+    return res && res.length && res[0].values && res[0].values.length ? Number(res[0].values[0][0]) : 0;
+  };
+
+  let removed = 0;
+  if (Array.isArray(idsOrFilename)) {
+    for (const v of idsOrFilename) removed += one(v);
+  } else {
+    removed = one(idsOrFilename);
+  }
+  if (removed) schedulePersist();
+  return { removed };
+}
+
+/* ------------------------------------------------------------------ *
  * 接口只读镜像（OpenAPI → apis 集合）
  *
  * 幂等 upsert，唯一键 method + url。
@@ -2943,6 +3118,8 @@ function restoreFrom(filePath) {
       // 外来的老库也要有 run_cases（和 init 同一个理由：换库路径不走 migrate 时兜住）
       next.run(migrations.RUN_CASES_DDL);
       next.run(migrations.CODEGEN_OUTPUTS_DDL);
+      // 配置台账同理：恢复别人的库之后 config:save 也要能记账
+      next.run(migrations.CONFIG_OUTPUTS_DDL);
       migrated = migrate({ backup: false });
       ensureTrashSchema();
       // 迁移之后再校验一次：迁移把结构改坏也要在这里拦住
@@ -3302,6 +3479,16 @@ module.exports = {
   listCodegenOutputs,
   upsertCodegenOutputs,
   removeCodegenOutput,
+  /**
+   * 配置台账（config_outputs，v10）：
+   *   listConfigOutputs(filter)       读台账（按最近更新优先）
+   *   upsertConfigOutputs(entries)    写/更新（按 filename upsert，不翻倍）
+   *   removeConfigOutput(idOrFilename) 删一条（也收数组，批量删）
+   * 给代码生成页的「选择已有配置」提供「平台生成过哪些 config.yaml」这个事实源。
+   */
+  listConfigOutputs,
+  upsertConfigOutputs,
+  removeConfigOutput,
   /* ---- 事务边界（D11：persist 在事务里会抛 PERSIST_IN_TRANSACTION） ---- */
   withTransaction,
   inTransaction,

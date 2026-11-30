@@ -110,6 +110,27 @@ function pageBaseName(page, override) {
   return 'My';
 }
 
+/**
+ * 「写进代码里的配置文件名」白名单（v0.74.3）。
+ *
+ * 为什么必须校验：这个名字会被原样拼进 Java / Python 的字符串字面量
+ * （`Config.load("...")`）。放行引号、反斜杠、换行就等于在产物里留了个注入点 ——
+ * 交出去的是一份要交给 javac / python 的源文件，不能因为它叫「只是文件名」就免检。
+ *
+ * 只收「单段 yaml 文件名」：路径由运行目录决定（config.yaml 就在 classpath / 工作目录里），
+ * 这也和界面上那个下拉一致（台账里记的只有文件名，没有路径）。
+ *
+ * @returns {string} 合法文件名；空串 = 没指定；null = 非法
+ */
+function safeConfigFileName(raw) {
+  const name = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!name) return '';
+  // 单段文件名：不许带路径分隔符、不许有 ..，扩展名限定 .yaml/.yml
+  if (name.indexOf('..') >= 0 || /[\\/:]/.test(name)) return null;
+  if (!/^[\p{L}\p{N}_.-]+\.ya?ml$/iu.test(name)) return null;
+  return name;
+}
+
 /* ============================================================
  * Java 包名（评审 §3.3 M5 / §3.6 A9 的遗留真 bug）
  * ============================================================
@@ -224,6 +245,9 @@ import io.restassured.RestAssured;
 import io.restassured.response.Response;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+<% if (useConfig && configPkg && configPkg !== pkg) { -%>
+import <%= configPkg %>.Config;
+<% } -%>
 
 import static io.restassured.RestAssured.given;
 import static org.testng.Assert.*;
@@ -237,20 +261,36 @@ import static org.testng.Assert.*;
  */
 public class <%= className %>ApiTest {
 
+<% if (useConfig) { -%>
     /**
-     * v0.74.1：地址从 config.yaml 读，不再写死在代码里。
-     *
-     * 以前是 System.getProperty("baseUrl", "http://localhost:8080") ——
-     * 换环境要么改代码、要么每次跑都加 -DbaseUrl=...，两种都别扭。
+     * 地址从 config.yaml 读，换环境不用改代码。
      *
      * ⚠️ 依赖同工程里的 Config 类（「代码生成 → Java · 配置读取器」生成）。
      * 读不到配置文件时回落到下面的默认值，不会直接崩。
      */
     @BeforeClass
     public void setUp() {
+<% if (configFile) { -%>
+        // 界面选中的那份配置；临时切环境仍可 -DconfigFile=... 覆盖（系统属性优先）
+        Config.load(System.getProperty("configFile", "<%= configFile %>"));
+<% } else { -%>
         Config.load();
+<% } -%>
         RestAssured.baseURI = Config.get("env.baseUrl", "http://localhost:8080");
     }
+<% } else { -%>
+    /**
+     * 地址用硬编码默认值 + -D 覆盖（这套产物不读 config.yaml）。
+     *
+     * 为什么留这条老路子：有人只想要一个**能单独拷走就跑**的测试类，
+     * 不想为了跑一条用例先备好配置读取器和 config.yaml。
+     * 要换环境就 -DbaseUrl=https://test.example.com。
+     */
+    @BeforeClass
+    public void setUp() {
+        RestAssured.baseURI = System.getProperty("baseUrl", "http://localhost:8080");
+    }
+<% } -%>
 
     @Test
     public void test<%= methodName.charAt(0).toUpperCase() + methodName.slice(1) %>() {
@@ -305,14 +345,30 @@ const TPL_PYTHON_PYTEST = `# -*- coding: utf-8 -*-
 """
 import pytest
 import requests
+<% if (configFile) { -%>
+import os
+<% } -%>
 
-# v0.74.1：地址从 config.yaml 读，不再写死在代码里（换环境不用改代码）。
+<% if (useConfig) { -%>
+# 地址从 config.yaml 读，换环境不用改代码。
 # ⚠️ 依赖同工程里的 config_loader.py（「代码生成 → Python · 配置读取器」生成）。
 # 读不到配置文件时回落到默认值，不会直接崩。
 from config_loader import load as load_config, get as cfg_get
 
+<% if (configFile) { -%>
+# 界面选中的那份配置；临时切环境仍可 CONFIG_FILE=... 覆盖（环境变量优先）
+load_config(os.environ.get("CONFIG_FILE", "<%= configFile %>"))
+<% } else { -%>
 load_config()
+<% } -%>
 BASE_URL = cfg_get("env.baseUrl", "http://localhost:8080")
+<% } else { -%>
+# 地址用硬编码默认值（这套产物不读 config.yaml）。
+# 为什么留这条老路子：有人只想要一个能单独拷走就跑的测试文件，
+# 不想为了跑一条用例先备好 config_loader.py 和 config.yaml。
+# 换环境就改下面这一行。
+BASE_URL = "http://localhost:8080"
+<% } -%>
 
 
 class Test<%= className %>:
@@ -574,8 +630,15 @@ import org.testng.annotations.BeforeMethod;
  *   }
  *
  * 可选启动参数（不传就用默认值）：
+<% if (useConfig) { -%>
+ *   运行参数从 config.yaml 的 browser 段读：
+ *     browser.headless    无头模式（本地/CI 同一份代码，不靠 -D 传参）
+ *     browser.timeoutMs   每个用例的默认超时（毫秒）
+ *   ⚠️ 依赖同工程里的 Config 类（「代码生成 → Java · 配置读取器」生成）。
+<% } else { -%>
  *   -Dheadless=true    无头模式（CI 必传，默认 false = 看得见窗口）
  *   -DslowMo=0         每步延迟毫秒（默认 500，方便看；正式跑建议 0）
+<% } -%>
  *
  * 也可以在自己的 @BeforeMethod 里覆盖 setUpMethod，改成带 baseURL 的 context：
  *   context = browser.newContext(new Browser.NewContextOptions()
@@ -597,19 +660,40 @@ public abstract class <%= className %> {
 
     @BeforeClass(alwaysRun = true)
     public void setUpClass() {
+<% if (useConfig) { -%>
+        // 先把配置读进来：浏览器参数都从 config.yaml 的 browser 段取
+        //（Config 与基类同工程、同包时无需 import；不在同包就自己补一行 import）
+<% if (configFile) { -%>
+        Config.load(System.getProperty("configFile", "<%= configFile %>"));
+<% } else { -%>
+        Config.load();
+<% } -%>
+<% } -%>
         playwright = Playwright.create();
         browser = playwright.chromium().launch(
                 new BrowserType.LaunchOptions()
+<% if (useConfig) { -%>
+                        // 无头/窗口由配置决定（browser.headless），CI 上不用再记一个 -D 参数
+                        .setHeadless(Config.getBool("browser.headless", false))
+                        // slowMo 是「边调边看」的调试旋钮，config.yaml 里没有这个键
+                        //（不发明配置项），所以默认不拖慢；要看执行过程仍可 -DslowMo=500
+                        .setSlowMo(Double.parseDouble(System.getProperty("slowMo", "0"))));
+<% } else { -%>
                         // 想后台跑：-Dheadless=true（CI 上必须，否则启动即失败）
                         .setHeadless(Boolean.parseBoolean(System.getProperty("headless", "false")))
                         // 每步慢 N 毫秒，方便看；正式跑：-DslowMo=0
                         .setSlowMo(Double.parseDouble(System.getProperty("slowMo", "500"))));
+<% } -%>
     }
 
     /** 每个用例开始前：新上下文 + 新页面（用例之间互不污染） */
     @BeforeMethod(alwaysRun = true)
     public void setUpMethod() {
         context = browser.newContext();
+<% if (useConfig) { -%>
+        // 默认超时统一走配置（browser.timeoutMs），别在每个用例里各写一份
+        context.setDefaultTimeout(Config.getInt("browser.timeoutMs", 30000));
+<% } -%>
         page = context.newPage();
     }
 
@@ -697,11 +781,19 @@ import java.util.Map;
  * ============================================================
  * 用法
  * ============================================================
- *   Config.load();                            // 找 classpath 或工作目录下的 config*.yaml
- *   Config.load("config-test.yaml");          // 或者显式指定文件名
+ *   Config.load();                            // 先看 -DconfigFile，再找 classpath / 工作目录的 config.yaml
+ *   Config.load("config-test.yaml");          // 或者显式指定文件名（只认它，不回落）
  *   String baseUrl = Config.get("env.baseUrl");
  *   int port = Config.getInt("db.port", 3306);
  *   boolean headless = Config.getBool("browser.headless", true);
+ *
+ * ============================================================
+ * 一套代码切环境
+ * ============================================================
+ * 同一份构建产物跑不同环境，靠启动参数换配置文件，代码不用改：
+ *   mvn test -DconfigFile=config-test.yaml        // 测试
+ *   mvn test -DconfigFile=config-staging.yaml     // 预发
+ * 也可以在 pom 的 surefire 配置里把 configFile 钉成系统属性。
  *
  * 密码字段在 YAML 里是 \${ENV_VAR} 占位符，这里**不做替换** ——
  * 由你的运行环境（或 CI secrets）把真实值注入进来。
@@ -716,17 +808,30 @@ public final class Config {
 
     /**
      * 加载配置。不给参数时按优先级找：
-     *   1. classpath:/config.yaml
-     *   2. 工作目录下的 config.yaml
-     *   3. 工作目录下任意 config-*.yaml（取文件名排序第一个）
+     *   1. 系统属性 configFile（-DconfigFile=config-staging.yaml）
+     *   2. classpath:/config.yaml
+     *   3. 工作目录下的 config.yaml
+     *
+     * 第 1 条就是「一套代码切环境」的开关。指定了却读不到时**回落到 config.yaml**：
+     * 文件名手滑写错还硬报「没配置」的话，人会先去怀疑环境变量没生效，
+     * 比直接回落到默认配置更难查。
+     *
+     * 显式传文件名（load("x.yaml")）只认这些名字、不回落 —— 老行为不变，
+     * 老调用方不会因为这次改动换到别的配置文件。
      *
      * 找不到不抛异常：留空 map，后续 get 全部走默认值。
      * 这样单跑一个用例（没带配置文件）也能跑起来。
      */
     public static synchronized void load(String... candidates) {
-        String[] tries = (candidates == null || candidates.length == 0)
-                ? new String[] { "config.yaml" }
-                : candidates;
+        String[] tries;
+        if (candidates != null && candidates.length > 0) {
+            tries = candidates;
+        } else {
+            String fromProp = System.getProperty("configFile", "").trim();
+            tries = fromProp.isEmpty()
+                    ? new String[] { "config.yaml" }
+                    : new String[] { fromProp, "config.yaml" };
+        }
         for (String name : tries) {
             Map<String, Object> got = tryLoad(name);
             if (got != null) {
@@ -848,11 +953,16 @@ const TPL_PYTHON_CONFIG = `# -*- coding: utf-8 -*-
 用法：
     from config_loader import load, get, get_int, get_bool
 
-    load()                                  # 找 config.yaml
-    load("config-test.yaml")                # 或显式指定
+    load()                                  # 先看环境变量 CONFIG_FILE，再找 config.yaml
+    load("config-test.yaml")                # 或显式指定（只认它，不回落）
     base_url = get("env.baseUrl", "http://localhost:8080")
     port = get_int("db.port", 3306)
     headless = get_bool("browser.headless", True)
+
+一套代码切环境（同一次安装，换环境只换环境变量）：
+    CONFIG_FILE=config-staging.yaml pytest       # Linux / macOS
+    set CONFIG_FILE=config-staging.yaml && pytest # Windows cmd
+    $env:CONFIG_FILE="config-staging.yaml"; pytest # PowerShell
 
 密码字段在 YAML 里是 \${ENV_VAR} 占位符，本模块**不做替换** ——
 由你的运行环境（或 CI secrets）把真实值注入进来。
@@ -875,7 +985,17 @@ _LOADED_FROM = ""
 def load(*candidates: str) -> str:
     """加载配置，返回实际读到的文件名（空串 = 没读到，全走默认值）。
 
-    按优先级找：给定名字 > config.yaml > 任意 config-*.yaml。
+    不给参数时的查找顺序：
+      1. 环境变量 CONFIG_FILE（一套代码切环境的开关）
+      2. config.yaml
+      3. 任意 config-*.yaml（取文件名排序第一个）
+
+    第 1 条是本模块「一套代码切环境」的入口：同一次安装，staging 跑
+    CONFIG_FILE=config-staging.yaml pytest，生产跑 CONFIG_FILE=config-prod.yaml。
+    指定了却读不到时会回落到 config.yaml —— 手滑写错文件名时硬报「没配置」
+    比回落到默认配置更难查。
+
+    显式传文件名（load("x.yaml")）只认这些名字、不回落，老行为不变。
     找不到不抛异常：单跑一个用例（没带配置文件）也能跑起来。
     """
     global _ROOT, _LOADED_FROM
@@ -883,8 +1003,12 @@ def load(*candidates: str) -> str:
     if yaml is None:
         raise RuntimeError("缺少依赖 pyyaml，请先 pip install pyyaml")
 
-    names: List[str] = list(candidates) if candidates else ["config.yaml"]
+    names: List[str] = list(candidates) if candidates else []
     if not candidates:
+        env_file = (os.environ.get("CONFIG_FILE") or "").strip()
+        if env_file:
+            names.append(env_file)
+        names.append("config.yaml")
         try:
             extra = sorted(
                 f for f in os.listdir(".") if f.startswith("config-") and f.endswith((".yaml", ".yml"))
@@ -1087,6 +1211,9 @@ import io.restassured.RestAssured;
 import io.restassured.response.Response;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+<% if (useConfig && configPkg && configPkg !== pkg) { -%>
+import <%= configPkg %>.Config;
+<% } -%>
 
 import static io.restassured.RestAssured.given;
 import static org.testng.Assert.*;
@@ -1100,20 +1227,36 @@ import static org.testng.Assert.*;
  */
 public class <%= className %>ApiTest {
 
+<% if (useConfig) { -%>
     /**
-     * v0.74.1：地址从 config.yaml 读，不再写死在代码里。
-     *
-     * 以前是 System.getProperty("baseUrl", "http://localhost:8080") ——
-     * 换环境要么改代码、要么每次跑都加 -DbaseUrl=...，两种都别扭。
+     * 地址从 config.yaml 读，换环境不用改代码。
      *
      * ⚠️ 依赖同工程里的 Config 类（「代码生成 → Java · 配置读取器」生成）。
      * 读不到配置文件时回落到下面的默认值，不会直接崩。
      */
     @BeforeClass
     public void setUp() {
+<% if (configFile) { -%>
+        // 界面选中的那份配置；临时切环境仍可 -DconfigFile=... 覆盖（系统属性优先）
+        Config.load(System.getProperty("configFile", "<%= configFile %>"));
+<% } else { -%>
         Config.load();
+<% } -%>
         RestAssured.baseURI = Config.get("env.baseUrl", "http://localhost:8080");
     }
+<% } else { -%>
+    /**
+     * 地址用硬编码默认值 + -D 覆盖（这套产物不读 config.yaml）。
+     *
+     * 为什么留这条老路子：有人只想要一个**能单独拷走就跑**的测试类，
+     * 不想为了跑一条用例先备好配置读取器和 config.yaml。
+     * 要换环境就 -DbaseUrl=https://test.example.com。
+     */
+    @BeforeClass
+    public void setUp() {
+        RestAssured.baseURI = System.getProperty("baseUrl", "http://localhost:8080");
+    }
+<% } -%>
 
 `;
 
@@ -1172,14 +1315,30 @@ const TPL_PYTHON_PYTEST_HEAD = `# -*- coding: utf-8 -*-
 """
 import pytest
 import requests
+<% if (configFile) { -%>
+import os
+<% } -%>
 
-# v0.74.1：地址从 config.yaml 读，不再写死在代码里（换环境不用改代码）。
+<% if (useConfig) { -%>
+# 地址从 config.yaml 读，换环境不用改代码。
 # ⚠️ 依赖同工程里的 config_loader.py（「代码生成 → Python · 配置读取器」生成）。
 # 读不到配置文件时回落到默认值，不会直接崩。
 from config_loader import load as load_config, get as cfg_get
 
+<% if (configFile) { -%>
+# 界面选中的那份配置；临时切环境仍可 CONFIG_FILE=... 覆盖（环境变量优先）
+load_config(os.environ.get("CONFIG_FILE", "<%= configFile %>"))
+<% } else { -%>
 load_config()
+<% } -%>
 BASE_URL = cfg_get("env.baseUrl", "http://localhost:8080")
+<% } else { -%>
+# 地址用硬编码默认值（这套产物不读 config.yaml）。
+# 为什么留这条老路子：有人只想要一个能单独拷走就跑的测试文件，
+# 不想为了跑一条用例先备好 config_loader.py 和 config.yaml。
+# 换环境就改下面这一行。
+BASE_URL = "http://localhost:8080"
+<% } -%>
 
 
 class Test<%= className %>:
@@ -1291,6 +1450,13 @@ function fieldsFromJson(jsonText) {
  *              mode 缺省 = css；语义化定位由 shared/locatorModes.js 生成 getByXXX 调用
  *   - json     JSON 文本（kind=model 用）
  *   - className 类名（可选，覆盖自动推断）
+ *   - useConfig 生成的代码是否读 config.yaml（可选，默认 false = 硬编码默认值）。
+ *              true 时接口类依赖 Config / config_loader，Playwright 基类从
+ *              config.yaml 的 browser 段读 headless / timeoutMs。
+ *              老默认值改不得：v0.74.1 之前的所有产物都是硬编码那套。
+ *   - configFile 选中的配置文件名（可选，如 config-staging.yaml；只在 useConfig=true 时生效）。
+ *              会写进产物的默认值里，运行期的 -DconfigFile / CONFIG_FILE 仍可覆盖它。
+ *              非法（带路径、引号、..）时整份生成失败 —— 它要进字符串字面量。
  *   - packageName Java 基包名（可选）：留空 = 老默认 com.test.<子包>，填了就落它下面的子包。
  *              非法时整个生成失败（宁可报错，也不要交一份编译不过的文件）。
  *              理由和落点见上面 javaPackageOf（M5：包名漂移）。
@@ -1299,6 +1465,45 @@ function fieldsFromJson(jsonText) {
 function generate(targetKey, input = {}) {
   const target = TARGETS.find((t) => t.key === targetKey);
   if (!target) return { ok: false, message: '不认识的生成目标：' + targetKey };
+
+  /**
+   * v0.74.3：全局开关「生成的代码读配置」。
+   *
+   * 默认 false —— 这是有意的取舍：
+   *   · v0.74.1 把接口类改成了**强制**读 config.yaml，于是「只想要一个能单独拷走
+   *     就跑的测试类」的人被挡在门外（得先备好 Config.java / config_loader.py 和
+   *     config.yaml 才能跑第一条用例）；
+   *   · 默认值必须保住老产物：v0.74.1 之前的所有断言都期望「硬编码 + -D 覆盖」，
+   *     默认 true 等于一次性推翻它们，而且默认走配置会让没配环境的人第一次生成
+   *     就拿到跑不起来的代码 —— 默认值应该选「不会给人惊喜」的那一个。
+   * 只有显式传 true 才生成配置依赖。
+   */
+  const useConfig = input.useConfig === true;
+
+  /**
+   * 界面上选中的那份配置（v0.74.3，可选）。
+   *
+   * 为什么要在生成器这层消费它：界面「配置」下拉选的是这份工程里的某份配置，
+   * 选完却不写进代码的话，那个下拉就是个不生效的摆设。
+   *
+   * 只在读配置模式下有意义 —— 关掉开关时它必须彻底不参与生成，
+   * 否则「关掉读配置」的产物里还残留一个 yaml 文件名，用户会以为它还在读。
+   * 校验见 safeConfigFileName（这个名字最终要进字符串字面量）。
+   */
+  let configFile = '';
+  if (useConfig) {
+    const picked = safeConfigFileName(input.configFile);
+    if (picked === null) {
+      return {
+        ok: false,
+        message:
+          '配置文件名「' +
+          String(input.configFile) +
+          '」不合法：只收单段 yaml 文件名（如 config-staging.yaml），不能带路径、引号或 ..'
+      };
+    }
+    configFile = picked;
+  }
 
   /**
    * 包名先算：它和「数据够不够生成」无关，越早报错越好 ——
@@ -1310,6 +1515,25 @@ function generate(targetKey, input = {}) {
     if (!pkgRes.ok) return { ok: false, message: pkgRes.message };
     javaPkg = pkgRes.pkg;
   }
+
+  /**
+   * v0.74.3：Config 类的包名（`java-config` 落 base 子包）。
+   *
+   * 为什么必须显式算出来并 import：
+   *   javaPackageOf 让接口测试类落 `com.test.api`、配置读取器落 `com.test.base` ——
+   *   **两个不同的包**。模板里直接写 `Config.get(...)` 而不 import，javac 会报
+   *   `cannot find symbol: class Config`，用户看到的是「生成的代码一编译就红」。
+   *
+   * 为什么门禁一直没抓到（这次是 gen 子代理报出来的）：
+   *   `test-generated-syntax` 判断「缺 import」靠 `importCorroborates`，
+   *   而接口模板里有 `import static org.testng.Assert.*;` ——
+   *   通配 import 让「缺外部依赖」与「缺 import」的判定一律放过。属门禁已知盲区。
+   *
+   * 位置必须在 headCtx / ctx 之前：多接口的类头在下面会用到它。
+   * base 目标不需要（它自己和 Config 同包），模板里会再判一次 `configPkg !== pkg`。
+   */
+  const configPkg =
+    target.lang === 'java' ? (javaPackageOf('base', input.packageName) || {}).pkg || '' : '';
 
   let ctx;
 
@@ -1357,7 +1581,13 @@ function generate(targetKey, input = {}) {
           input.className || (/^[A-Za-z][\w$]*$/.test(moduleClass) ? moduleClass : ctxs[0].className),
         methods,
         // 多接口走另一份「类头」模板，包名同样要传进去（否则只有多接口这条链会漂）
-        pkg: javaPkg
+        pkg: javaPkg,
+        // v0.74.3：Config 在 base 子包，和测试类不同包 —— 类头模板也要能 import 它
+        configPkg,
+        // 开关同理：类头模板和单接口模板各有一份 setUp，漏传就会出现
+        // 「单接口读配置、多接口不读」这种最难查的不一致
+        useConfig,
+        configFile
       });
 
       let code;
@@ -1463,13 +1693,26 @@ function generate(targetKey, input = {}) {
   }
 
   /**
+   * 开关统一在这里落到模板变量上（而不是每个分支各传一遍）：
+   * 少一处赋值就是一条「悄悄走了另一支」的路径，而这种不一致最难发现。
+   * 模板里没用到的目标（POJO / POM）多一个变量不会有任何输出变化。
+   */
+  if (ctx) {
+    ctx.useConfig = useConfig;
+    ctx.configFile = configFile;
+  }
+
+  /**
    * 包名塞进模板变量：模板第一行是 `package <%= pkg %>;`。
    *
    * 为什么不留在模板里写死：写死就是 M5 那个 bug 的根源 ——
    * 模板认 com.test.pages，积木那边认 <用户填的包名>.pages，两边各说各话。
    * Python 目标没有包的概念，pkg 留空不参与渲染。
    */
-  if (ctx && target.lang === 'java') ctx.pkg = javaPkg;
+  if (ctx && target.lang === 'java') {
+    ctx.pkg = javaPkg;
+    ctx.configPkg = configPkg;
+  }
 
   /**
    * v0.65：类名必须能当 Java/Python 标识符，也必须能当**文件名**。

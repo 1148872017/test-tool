@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Select, Button, Input, Tag, Space, Segmented, Tooltip } from 'antd';
+import { Select, Button, Input, Tag, Space, Segmented, Tooltip, Switch } from 'antd';
 import {
   CodeOutlined,
   SaveOutlined,
@@ -295,6 +295,24 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
    */
   const [pkgInput, setPkgInput] = useState('');
 
+  /**
+   * 「生成的代码是否读取 config.yaml」（v0.74.3）。
+   *
+   * 为什么要有这个开关：
+   *   v0.74.1 把 java-restassured / python-pytest 改成了**强制**读配置 ——
+   *   这等于给所有人生成的代码都塞了一个外部依赖（Config / config_loader）。
+   *   但很多人只想先拿到一份能跑的骨架，配置那套东西压根还没建。
+   *   所以这里做成可选：关（默认）= 硬编码默认值、与配置完全解耦；
+   *   开 = 读配置，且可以选择用哪一份。
+   *
+   * 默认关闭：让「生成代码」这件事的产物和以前逐字一致，不制造意外。
+   */
+  const [useConfig, setUseConfig] = useState(false);
+  /** 选中的配置文件名（开关打开时才有意义）；空 = 让代码自己找 config.yaml */
+  const [configFile, setConfigFile] = useState('');
+  /** 配置台账（选择「已有配置」的候选来源） */
+  const [configOutputs, setConfigOutputs] = useState<any[]>([]);
+
   // 输出
   const [code, setCode] = useState('');
   const [filename, setFilename] = useState('');
@@ -470,7 +488,6 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
       api.records('pages'),
       api.records('flows')
     ]);
-
     if (tRes.status === 'fulfilled') {
       const list: Target[] = (tRes.value && tRes.value.targets) || [];
       setTargets(list);
@@ -495,8 +512,24 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
     setInitBusy(false);
   };
 
+  /**
+   * 读配置台账（v0.74.3）—— 开关打开时「选哪份配置」的候选来源。
+   *
+   * 单独一个函数而不是塞进 loadInit：台账读失败不该让整个页面进错误态
+   * （生成目标读不到才是真不能干活；没有配置只是「下拉里空着」）。
+   */
+  const loadConfigOutputs = async () => {
+    try {
+      const res: any = await api.configOutputs({});
+      setConfigOutputs(Array.isArray(res && res.items) ? res.items : []);
+    } catch (e) {
+      setConfigOutputs([]);
+    }
+  };
+
   useEffect(() => {
     void loadInit();
+    void loadConfigOutputs();
   }, []);
 
   /* ==========================================================================
@@ -623,7 +656,7 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
     const key = pomKeyOf();
     setBusy(true);
     try {
-      const payload: any = { targetKey, className };
+      const payload: any = { targetKey, className, useConfig, configFile };
       // M5：包名跟着请求走（空串 = 用该目标的老默认值，产物与旧版逐字一致）
       if (supportsPackage) payload.packageName = pkg.base;
       if (kind === 'api') {
@@ -702,7 +735,7 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
     }
     setBusy(true);
     try {
-      const payload: any = { targetKey, className };
+      const payload: any = { targetKey, className, useConfig, configFile };
       // M5：重新生成那一路也要带包名，否则「预览是 com.test.test.pages、落盘是
       // com.test.pages」—— 预览与实际文件对不上，比不填更坑
       if (supportsPackage) payload.packageName = pkg.base;
@@ -1025,6 +1058,66 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
             </>
           )}
         </Space>
+      </div>
+
+      {/*
+        配置开关（v0.74.3）。
+        放在工具条**下面单独一行**而不是塞进工具条：
+        打开后还要显示「选哪份配置 + 去生成」，工具条已经很挤了。
+      */}
+      <div className="codegen-configbar">
+        <Space size={6} align="center">
+          <Switch
+            size="small"
+            checked={useConfig}
+            onChange={(v) => setUseConfig(v)}
+            aria-label="生成的代码读取 config.yaml"
+          />
+          <span className="codegen-configbar-label">读取 config.yaml</span>
+        </Space>
+        {useConfig ? (
+          <>
+            <span className="muted">配置</span>
+            <Select
+              size="small"
+              style={{ width: 220 }}
+              value={configFile || ''}
+              onChange={(v) => setConfigFile(v)}
+              placeholder="配置文件名（留空=自动找 config.yaml）"
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              options={configOutputs.map((c) => ({
+                value: c.filename,
+                label: c.filename + (c.envName ? '（' + c.envName + '）' : '')
+              }))}
+              notFoundContent={
+                <span style={{ fontSize: 12 }}>
+                  台账里还没有配置
+                  {onNavigate ? (
+                    <a style={{ marginLeft: 6 }} onClick={() => onNavigate({ kind: 'tool', tool: 'config' })}>
+                      去生成
+                    </a>
+                  ) : null}
+                </span>
+              }
+            />
+            <Button
+              size="small"
+              type="link"
+              onClick={() => onNavigate && onNavigate({ kind: 'tool', tool: 'config' })}
+            >
+              ＋ 新建配置
+            </Button>
+            <span className="muted codegen-configbar-hint">
+              代码会依赖 Config / config_loader —— 记得先生成对应读取器
+            </span>
+          </>
+        ) : (
+          <span className="muted codegen-configbar-hint">
+            关闭：地址等参数走硬编码默认值（System.getProperty / 常量），生成的代码不依赖任何配置文件
+          </span>
+        )}
       </div>
 
       {/*
