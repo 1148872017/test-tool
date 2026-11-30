@@ -20,6 +20,7 @@ import api from '../api';
 import { toast } from '../msg';
 import { ENV_OPTIONS, RUN_KIND_OPTIONS } from '../../shared/collections';
 import { DIALOG_W } from '../dialogWidth';
+import type { OnNavigate } from '../route';
 
 /**
  * 归档时可以选的类型：Allure 报告既可能是接口（REST Assured / pytest），
@@ -35,7 +36,7 @@ type Props = {
   /** allure:parse 返回的 summary（total / passed / failed / broken / skipped / duration） */
   summary: any;
   /** 页面互跳：归档成功后的「去『测试执行』页查看」 */
-  onNavigate?: (route: any) => void;
+  onNavigate?: OnNavigate;
 };
 
 const pad2 = (n: number) => String(n).padStart(2, '0');

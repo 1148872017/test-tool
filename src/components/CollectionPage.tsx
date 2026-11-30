@@ -46,6 +46,7 @@ import StateError from './states/StateError';
 import LoadingRows, { SKELETON_DELAY_MS } from './states/LoadingRows';
 import { buildHayIndex, matchHay, normalizeKeyword, readHay, recordHay } from '../utils/searchIndex';
 import { DIALOG_W } from '../dialogWidth';
+import type { OnNavigate } from '../route';
 
 /** 每页条数（分页受控 + 页码收敛共用，别再写裸数字 50） */
 const PAGE_SIZE = 50;
@@ -152,7 +153,7 @@ type Props = {
    * 页面互跳（和 v0.45 的 JmxPage / ScriptGenPage 同一个模式）：
    * 「关联报告」点一下要切到「报告分析」页，路由只有 App 拿得到。
    */
-  onNavigate?: (route: any) => void;
+  onNavigate?: OnNavigate;
 };
 
 

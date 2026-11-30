@@ -22,6 +22,7 @@ import CodeBlock from '../components/CodeBlock';
 import { takeJmxHandoff } from '../features/jmx/handoff';
 import type { JmxHandoff } from '../features/jmx/handoff';
 import { TOOLS } from '../../shared/collections';
+import type { OnNavigate } from '../route';
 
 /**
  * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
@@ -167,7 +168,7 @@ type ScriptGenPageProps = {
    * 路由跳转（App.tsx 的 setRoute）。
    * 只用于「已保存 → 去『压测脚本』页查看」；不传也能正常用（预览/单测）。
    */
-  onNavigate?: (route: any) => void;
+  onNavigate?: OnNavigate;
 };
 
 /**

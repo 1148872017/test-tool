@@ -380,11 +380,19 @@ const store = require(path.join(proj, 'electron', 'store'));
     return src.slice(at, end < 0 ? src.length : end);
   }
 
-  /** 非工具页落点：Route 联合里有这个 type 成员 **且** switch 里有 case 落到组件 */
-  function appRouteCaseShipped(src, type) {
-    const union = firstParagraph(src, 'export type Route');
+  /**
+   * 非工具页落点：Route 联合里有这个 type 成员 **且** switch 里有 case 落到组件。
+   *
+   * v0.74.5：Route 联合从 App.tsx 搬到了 src/route.ts（页面也要 import 它做类型检查，
+   * 留在 App.tsx 会形成 App → 页面 → App 的循环依赖）。
+   * 所以这里**两个文件都要看**：联合在 route.ts，switch 在 App.tsx。
+   * 只查一处会让这条断言在搬家的那天静默失去意义。
+   */
+  function appRouteCaseShipped(appSrc, type) {
+    const routeSrc = readSrc('src/route.ts');
+    const union = firstParagraph(routeSrc, 'export type Route') || firstParagraph(appSrc, 'export type Route');
     const inUnion = new RegExp("type:\\s*'" + type + "'").test(union);
-    const inSwitch = new RegExp("case\\s+'" + type + "'\\s*:([\\s\\S]{0,200}?)return\\s+<").test(src);
+    const inSwitch = new RegExp("case\\s+'" + type + "'\\s*:([\\s\\S]{0,200}?)return\\s+<").test(appSrc);
     return !!(union && inUnion && inSwitch);
   }
 

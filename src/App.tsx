@@ -73,26 +73,9 @@ import { COLLECTIONS, TOOLS } from '../shared/collections';
  * 那份 focus 会被另一个集合的页面拿去用（找不到就当没有，但白跑一次 effect）。
  * 带上目标集合，App 只在 route.key 对得上时才把它交给页面。
  */
-export type Focus =
-  | { kind: 'record'; collection: string; id: string }
-  | { kind: 'case'; filePath: string; caseTitle: string }
-  | { kind: 'logRun'; collection: string; payload: any };
-
-type FocusHolder = { focus?: Focus | null };
-
-/**
- * 路由：判别联合。`type` 是字面量，switch 里能真的收窄，
- * 写错键名（哪怕在 JS 里拼错一个字母）也不会静默空白 —— 会落到 default 的 PageMissing。
- */
-export type Route =
-  | (FocusHolder & { type: 'collection'; key: string })
-  | (FocusHolder & { type: 'cases' })
-  | (FocusHolder & { type: 'jmx' })
-  | (FocusHolder & { type: 'kb' })
-  | (FocusHolder & { type: 'notes' })
-  | (FocusHolder & { type: 'trash' })
-  | (FocusHolder & { type: 'tool'; key: string })
-  | (FocusHolder & { type: 'settings' });
+/* Route / Focus 的唯一事实源在 ./route（页面也要 import，放在这里会循环依赖） */
+import type { Route, Focus } from './route';
+export type { Route, Focus };
 
 /** 首页 = 侧栏第一个集合（不写死 'sites'：集合顺序是 COLLECTIONS 说了算） */
 const HOME_KEY = (COLLECTIONS[0] && COLLECTIONS[0].key) || 'sites';

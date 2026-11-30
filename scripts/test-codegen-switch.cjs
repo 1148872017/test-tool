@@ -315,6 +315,66 @@ const codeOnly = (text) =>
     }
   }
 
+  /* ============================================================
+   * 9. 跳转类型（v0.74.5：v0.74.3 我在这里栽过一次）
+   * ============================================================
+   * 病历：给「代码生成 → 新建配置」写的跳转是
+   *     onNavigate({ kind: 'tool', tool: 'config' })   ← 两个字段都错
+   *   正确是 { type: 'tool', key: 'config' }。
+   *   因为 onNavigate 的参数类型是 `any`，编译器一个字没拦，
+   *   用户点下去看到的是「未知页面：undefined」。
+   *
+   * 现在 Route 抽到了 src/route.ts，onNavigate 用 OnNavigate = (route: Route) => void。
+   * 下面这些断言守的是「类型不被改回 any」和「跳转字段没写错」。
+   */
+  {
+    const routeSrc = fs.readFileSync(path.join(ROOT, 'src', 'route.ts'), 'utf8');
+    check('src/route.ts 存在且导出 Route', /export type Route\s*=/.test(routeSrc), '');
+    check('src/route.ts 导出 OnNavigate', /export type OnNavigate\s*=\s*\(route:\s*Route\)\s*=>\s*void/.test(routeSrc), '');
+    check('Route 是判别联合且用 type 字段', /type:\s*'tool';\s*key:\s*string/.test(routeSrc), '');
+
+    const appSrc = fs.readFileSync(path.join(ROOT, 'src', 'App.tsx'), 'utf8');
+    check('App.tsx 从 ./route 引入 Route（不再本地定义）', /from '\.\/route'/.test(appSrc), '');
+    check('App.tsx 不再自己定义 Route 联合', !/export type Route\s*=\s*\n?\s*\|?\s*\(FocusHolder/.test(appSrc), '');
+
+    /* CodegenPage：跳转字段必须对，且类型不是 any */
+    const pageSrc = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'CodegenPage.tsx'), 'utf8');
+    check(
+      'CodegenPage 的 onNavigate 用 OnNavigate（不是 any）',
+      /onNavigate\?:\s*OnNavigate/.test(pageSrc) && !/onNavigate\?:\s*\(route:\s*any\)/.test(pageSrc),
+      ''
+    );
+    check(
+      '🔴 跳转写的是 { type: "tool", key: "config" }（不是 kind/tool）',
+      pageSrc.indexOf("{ type: 'tool', key: 'config' }") >= 0 && pageSrc.indexOf("kind: 'tool'") < 0,
+      (pageSrc.match(/onNavigate\(\{[^}]*\}\)/g) || []).slice(0, 3)
+    );
+
+    /* 全项目：不许再有 onNavigate?: (route: any) ——那是这类 bug 的口子。
+     * 先剥注释：route.ts 和 App.tsx 的说明文字里都举了这个「错误写法」当例子，
+     * 不剥就会把文档当违规（test-detail-placeholder 里有同样的教训）。 */
+    const stripComments = (t) =>
+      String(t)
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+    const offenders = [];
+    const walk = (dir) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const f = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          if (!['node_modules', 'dist', 'release'].includes(e.name)) walk(f);
+        } else if (/\.tsx?$/.test(f)) {
+          const t = stripComments(fs.readFileSync(f, 'utf8'));
+          if (/onNavigate\??:\s*\(route:\s*any\)\s*=>\s*void/.test(t)) {
+            offenders.push(path.relative(ROOT, f));
+          }
+        }
+      }
+    };
+    walk(path.join(ROOT, 'src'));
+    check('全项目没有 onNavigate?: (route: any) 的口子（已剥注释）', offenders.length === 0, offenders);
+  }
+
   /* ---------- 汇总 ---------- */
   const failed = results.filter((r) => !r.ok);
   console.log('===== 代码生成「是否读配置」链路测试 =====');

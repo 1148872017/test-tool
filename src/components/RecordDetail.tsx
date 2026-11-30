@@ -45,6 +45,7 @@ import {
 import { previewLocatorCode } from '../../shared/locatorModes';
 // 「接口记录 → 代码生成」的一次性交接槽（S3）：这里只负责**写**，取走是 CodegenPage 的事
 import { setCodegenHandoff } from '../features/codegen/handoff';
+import type { OnNavigate } from '../route';
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -362,7 +363,7 @@ type Props = {
    * 同样可选：不传就不渲染那个按钮。交接载荷（哪条接口）走
    * features/codegen/handoff 的一次性槽位，路由只管「去哪一页」。
    */
-  onNavigate?: (route: any) => void;
+  onNavigate?: OnNavigate;
 };
 
 export default function RecordDetail({

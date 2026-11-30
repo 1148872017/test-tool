@@ -3,10 +3,11 @@ import { SettingOutlined, LockOutlined } from '@ant-design/icons';
 import Icon from '../icons';
 import { BRAND_ICON } from '../assets/brand';
 import { COLLECTIONS, TOOLS } from '../../shared/collections';
+import type { OnNavigate } from '../route';
 
 type Props = {
   route: any;
-  onNavigate: (route: any) => void;
+  onNavigate: OnNavigate;
   counts: Record<string, number>;
   onLock: () => void;
   /** 回收站条数（单独传：它不在 counts 里，counts 只统计各集合的未删除记录） */

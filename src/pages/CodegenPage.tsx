@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { OnNavigate } from '../route';
 import { Select, Button, Input, Tag, Space, Segmented, Tooltip, Switch } from 'antd';
 import {
   CodeOutlined,
@@ -227,7 +228,14 @@ export function groupTargets(list: Target[]): { label: string; options: { value:
  * 所以类型写宽松的 `(route: any) => void`，并且允许不传 —— 不传时按钮给一句提示，
  * 不会变成点了没反应的死按钮。
  */
-export type CodegenPageProps = { onNavigate?: (route: any) => void };
+/**
+ * v0.74.5：onNavigate 从 `any` 收紧成 Route。
+ *
+ * 以前这里是 `(route: any) => void`，于是 v0.74.3 我写的
+ * `onNavigate({ kind: "tool", tool: "config" })`（两个字段都错）编译器一个字都没拦，
+ * 用户点下去看到「未知页面：undefined」。现在写错会在 tsc 阶段报出来。
+ */
+export type CodegenPageProps = { onNavigate?: OnNavigate };
 
 export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
   /**
@@ -1102,7 +1110,7 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
                 <span style={{ fontSize: 12 }}>
                   台账里还没有配置
                   {onNavigate ? (
-                    <a style={{ marginLeft: 6 }} onClick={() => onNavigate({ kind: 'tool', tool: 'config' })}>
+                    <a style={{ marginLeft: 6 }} onClick={() => onNavigate({ type: 'tool', key: 'config' })}>
                       去生成
                     </a>
                   ) : null}
@@ -1112,7 +1120,7 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
             <Button
               size="small"
               type="link"
-              onClick={() => onNavigate && onNavigate({ kind: 'tool', tool: 'config' })}
+              onClick={() => onNavigate && onNavigate({ type: 'tool', key: 'config' })}
             >
               ＋ 新建配置
             </Button>

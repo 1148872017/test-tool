@@ -26,6 +26,7 @@ import CodeBlock from '../components/CodeBlock';
 import { useAllureHandoff } from '../features/allure/handoff';
 import { TOOLS } from '../../shared/collections';
 import { DIALOG_W } from '../dialogWidth';
+import type { OnNavigate } from '../route';
 
 /**
  * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
@@ -236,7 +237,7 @@ function shortDir(p: string): string {
   return parts.length <= 2 ? parts.join('/') : '…/' + parts.slice(-2).join('/');
 }
 
-export default function ReportPage({ onNavigate }: { onNavigate?: (route: any) => void } = {}) {
+export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } = {}) {
   const [dirs, setDirs] = useState<string[]>([]);
   const [dir, setDir] = useState('');
   /**

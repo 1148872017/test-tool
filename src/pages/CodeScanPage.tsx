@@ -32,6 +32,7 @@ import StateEmpty from '../components/states/StateEmpty';
 import StateError from '../components/states/StateError';
 import LoadingRows from '../components/states/LoadingRows';
 import { TOOLS } from '../../shared/collections';
+import type { OnNavigate } from '../route';
 
 /**
  * 页头文案（U1）：读 shared/collections.js 的 TOOLS —— 侧栏「自动化」组那 5 条就是它，
@@ -319,7 +320,7 @@ function pageSlice<T>(list: T[], page: number): T[] {
  * 去左边侧栏找。这里声明 prop 让按钮真的能跳；App.tsx 的接线由路由负责人在下一轮补，
  * 所以写宽松类型 `(route: any) => void` 并允许不传（不传时按钮退化成一句提示，不是死按钮）。
  */
-export type CodeScanPageProps = { onNavigate?: (route: any) => void };
+export type CodeScanPageProps = { onNavigate?: OnNavigate };
 
 export default function CodeScanPage({ onNavigate }: CodeScanPageProps = {}) {
   const [root, setRoot] = useState('');

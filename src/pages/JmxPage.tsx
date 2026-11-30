@@ -27,6 +27,7 @@ import LoadingRows, { SKELETON_DELAY_MS } from '../components/states/LoadingRows
 import { buildHandoff, plainDomain, setJmxHandoff } from '../features/jmx/handoff';
 import type { JmxSource } from '../features/jmx/handoff';
 import { buildHayIndex, jmxHay, matchHay, normalizeKeyword, readHay } from '../utils/searchIndex';
+import type { OnNavigate } from '../route';
 
 /** 每页条数（分页受控 + 页码收敛共用） */
 const PAGE_SIZE = 50;
@@ -309,7 +310,7 @@ type JmxPageProps = {
    * 只用于「基于这个重新生成」→ 跳到「脚本生成」页；
    * 不传也能正常用（预览/单测里没有路由）。
    */
-  onNavigate?: (route: any) => void;
+  onNavigate?: OnNavigate;
 };
 
 export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
