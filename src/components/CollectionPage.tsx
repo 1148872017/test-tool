@@ -43,7 +43,7 @@ import { setAllureHandoff } from '../features/allure/handoff';
 import { setFlowHandoff } from '../features/flows/handoff';
 import StateEmpty from './states/StateEmpty';
 import StateError from './states/StateError';
-import LoadingRows from './states/LoadingRows';
+import LoadingRows, { SKELETON_DELAY_MS } from './states/LoadingRows';
 import { buildHayIndex, matchHay, normalizeKeyword, readHay, recordHay } from '../utils/searchIndex';
 import { DIALOG_W } from '../dialogWidth';
 
@@ -398,7 +398,7 @@ export default function CollectionPage({
     if (skeletonTimer.current) clearTimeout(skeletonTimer.current);
     skeletonTimer.current = setTimeout(() => {
       if (seq === loadSeq.current) setShowSkeleton(true);
-    }, 180);
+    }, SKELETON_DELAY_MS);
     try {
       const res = await api.records(conf.key);
       // 期间又发了一次：这份结果作废，别去覆盖新的一次

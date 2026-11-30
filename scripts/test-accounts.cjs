@@ -32,7 +32,8 @@ const tsx = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'Acc
 const cut = tsx.indexOf('export default function AccountsEditor');
 const pure = tsx
   .slice(0, cut)
-  .replace(/^import .*$/gm, '')
+  // v0.73.4：支持多行 import（见下面 pure2 处的同款说明）
+  .replace(/^import[\s\S]*?from\s*'[^']*';\s*$/gm, '')
   .replace(/export function/g, 'function')
   // 去掉 JSX 组件（RoleTags 里有 JSX，转译会失败）
   .replace(/function RoleTags[\s\S]*?\n}\n/, '');
@@ -122,8 +123,23 @@ check('AccountsEditor 加载 opts', /loadOptions\(\)/.test(editorSrc), 'no loadO
 check('角色下拉用 roleOptions', /options=\{roleOptions\}/.test(editorSrc), 'no roleOptions');
 check('RoleTags 接收 opts', /RoleTags.*opts/.test(editorSrc), 'no opts prop');
 
-/* ---------- 10. 详情页账号列表是 6 列 ---------- */
-check('只读表格有 6 列（th 数 = 6）', (editorSrc.match(/<th[ >]/g) || []).length === 6, (editorSrc.match(/<th[ >]/g) || []).length);
+/* ---------- 10. 详情页账号列表列数 ----------
+ *
+ * v0.73.4：从 6 列改成 5 列 —— 「用途」和「账号」合并成一列。
+ * 原因：账号多是 11 位手机号，用途是 4 字，「云服务器」「13456686126」各自都要 6~8 字宽，
+ * 拆成两列时两边都不够，全都被挤断行（用户截图：「云服务 / 器」「13456686 / 126」）。
+ * 合并后单列能吃满宽度，两个字段同排且都不换行。
+ */
+check(
+  '只读表格有 5 列（用途与账号合并后：用途/账号、密码、角色、备注、默认）',
+  (editorSrc.match(/<th[ >]/g) || []).length === 5,
+  (editorSrc.match(/<th[ >]/g) || []).length
+);
+check(
+  'v0.73.4：「用途」和「账号」合并在同一个表头里',
+  /<th[^>]*>用途\s*\/\s*账号<\/th>/.test(editorSrc),
+  '表头不是「用途 / 账号」'
+);
 check('表格有「密码」列', /<th[^>]*>密码<\/th>/.test(editorSrc), 'no password col');
 check('表格有「默认」列', /<th[^>]*>默认<\/th>/.test(editorSrc), 'no default col');
 check('表格有「角色」列', /<th[^>]*>角色<\/th>/.test(editorSrc), 'no role col');
@@ -174,9 +190,20 @@ check('导入用 serialize 加密', /JSON\.stringify\(serialize\(item\.collectio
 check('有 dropEmptyAccounts 导出', /export function dropEmptyAccounts/.test(editorSrc2), 'no export');
 
 // 从源码提取 dropEmptyAccounts 测试
+/**
+ * v0.73.4：import 去除要支持**多行**写法。
+ *
+ * 原来只写 `^import .*$`（单行），一旦 AccountsEditor 把 options 的导入改成
+ * 多行 `import {\n  ...\n} from '../options';`，这里就只删掉第一行 `import {`，
+ * 剩下的 `mergeOptionCache\n} from '../options';` 留在源码里 → esbuild 报
+ * `Unexpected "}"`，整个套件挂掉。
+ *
+ * 换句话说：这条测试偷偷依赖了「import 必须写一行」。改成跨行匹配，
+ * 以后谁排版都不会被误伤。
+ */
 const pure2 = editorSrc2
   .slice(0, editorSrc2.indexOf('export default function AccountsEditor'))
-  .replace(/^import .*$/gm, '')
+  .replace(/^import[\s\S]*?from\s*'[^']*';\s*$/gm, '')
   .replace(/export function/g, 'function')
   .replace(/function RoleTags[\s\S]*?\n}\n/, '');
 const out2 = esbuild.transformSync(pure2 + '\nmodule.exports = { parseAccounts, serializeAccounts, dropEmptyAccounts };', {
@@ -307,6 +334,108 @@ check('数组 accounts：能搜到账号名', hay2.includes('8888'), hay2);
 const dataWithTopPassword = { name: 'x', password: 'secret123', note: 'y' };
 const hay3 = searchableText(dataWithTopPassword).toLowerCase();
 check('顶层 password：搜不到', !hay3.includes('secret123'), hay3);
+
+/* ---------- v0.73.4：账号编辑器里的自定义标签要进选项表 ---------- */
+/**
+ * 病历（用户反馈）：账号 A 输入自定义标签并保存后，账号 B 的标签候选里没有它，
+ * 刷新重进也没有。根因是 `Select mode="tags"` 只把新值存进**当前账号那一行的 tags 字段**，
+ * 从来没进过「设置 → 选项配置 → 标签」这张表。
+ */
+{
+  const editorSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'AccountsEditor.tsx'), 'utf8');
+  check(
+    'v0.73.4：账号编辑器导入了 appendOptionValue（新标签/新角色要进选项集）',
+    /import[\s\S]{0,200}appendOptionValue[\s\S]{0,80}from\s*'\.\.\/options'/.test(editorSrc),
+    'no appendOptionValue import'
+  );
+  check(
+    'v0.73.4：rememberOption 是参数化的（标签和角色共用一套，不各写一份）',
+    /const rememberOption = async \(\s*key:\s*'tags'\s*\|\s*'role'/.test(editorSrc),
+    'rememberOption 不是参数化的'
+  );
+  check(
+    'v0.73.4：标签会写进选项表（api.saveOptions 拿 key 变量，tags 与 role 同一条通道）',
+    /api\.saveOptions\(\s*key\s*,/.test(editorSrc),
+    'no saveOptions(key)'
+  );
+  check(
+    'v0.73.4：写盘后同步进程内缓存（其它页面立刻能选到新值）',
+    /mergeOptionCache\(\s*key\s*,/.test(editorSrc),
+    'no mergeOptionCache(key)'
+  );
+  check(
+    'v0.73.4：标签 onChange 同时做两件事（存本行 + 收进选项表）',
+    /setCell\(i, 'tags', v\)/.test(editorSrc) && /rememberOption\('tags'/.test(editorSrc),
+    'tags onChange 没同时处理'
+  );
+  /* 用户第二轮反馈：「我发现角色字段也有这个问题」 */
+  check(
+    'v0.73.4：角色也走同一条通道（onChange 收进选项表）',
+    /setCell\(i, 'role', v\)/.test(editorSrc) && /rememberOption\('role'/.test(editorSrc),
+    'role onChange 没同时处理'
+  );
+  check(
+    'v0.73.4：角色 Select 是 tags 模式（能直接输入新角色，不再只能从现有选项里勾）',
+    /mode="tags"[\s\S]{0,200}value=\{r\.role\}/.test(editorSrc) && !/mode="multiple"[\s\S]{0,200}value=\{r\.role\}/.test(editorSrc),
+    'role 仍是 multiple 模式'
+  );
+
+  /*
+   * 反向：appendOptionValue 对「已存在」和「空值」必须返回 null，
+   * 否则每敲一次都会写盘、把列表写脏。
+   */
+  const optSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'options.ts'), 'utf8');
+  check('appendOptionValue 仍在 options.ts（单一事实源）', /export function appendOptionValue/.test(optSrc), 'missing');
+}
+
+/* ---------- v0.73.4：设置页「添加」要立即落盘 ---------- */
+/**
+ * 用户复现路径：「设置添加角色 → 回去编辑 → 复现问题」。
+ *
+ * 根因在 OptionEditor：`添加` 只改本地列表，`保存` 才写盘，而那个保存按钮
+ * 在每组右上角、离输入框很远 —— 列表里已经出现新角色了，用户当然以为已生效，
+ * 结果回编辑页看不到。
+ *
+ * 修法：添加 / 删除都立即 persist（写盘 + invalidateOptions），保存按钮保留（幂等）。
+ */
+{
+  const optEditorSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'OptionEditor.tsx'), 'utf8');
+  check(
+    'v0.73.4：OptionEditor 有 persist（轻量保存：只写一个 key，不拉全量覆盖别的组）',
+    /const persist = async \(key: string, items: any\[\], label: string\)/.test(optEditorSrc),
+    'no persist helper'
+  );
+  check(
+    'v0.73.4：persist 会 invalidateOptions（否则编辑页还拿旧缓存）',
+    /const persist[\s\S]{0,400}invalidateOptions\(\)/.test(optEditorSrc),
+    'persist 没清缓存'
+  );
+  check(
+    'v0.73.4：添加选项后立即落盘（addString 里调 persist）',
+    /const addString = \([\s\S]{0,700}persist\(key, next, label\)/.test(optEditorSrc),
+    'addString 没 persist'
+  );
+  check(
+    'v0.73.4：删除选项后立即落盘（removeString 里调 persist）',
+    /const removeString = \([\s\S]{0,500}persist\(key, next, label\)/.test(optEditorSrc),
+    'removeString 没 persist'
+  );
+  check(
+    'v0.73.4：添加环境也立即落盘（addEnv 里调 persist）',
+    /const addEnv = \(\) => \{[\s\S]{0,700}persist\('env'/.test(optEditorSrc),
+    'addEnv 没 persist'
+  );
+  // 反向：persist 不能顺手 applyAll —— 那会覆盖用户正在编辑的其它选项组
+  const persistBody = (() => {
+    const at = optEditorSrc.indexOf('const persist = async');
+    return at >= 0 ? optEditorSrc.slice(at, at + 700) : '';
+  })();
+  check(
+    'v0.73.4：persist 里不调 applyAll（避免覆盖其它组未保存的改动）',
+    !!persistBody && !/applyAll\(\)/.test(persistBody),
+    persistBody ? persistBody.slice(0, 200) : 'persist 没找到'
+  );
+}
 
 const failed = results.filter((r) => !r.ok);
 console.log('===== 账号合并测试 =====');

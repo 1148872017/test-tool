@@ -692,6 +692,54 @@ check('复制按钮调用 elementsToText（不是 JSON.stringify / markdown）',
 check('定位值单元格带 className="mono"', /<td className="mono"/.test(detailSrc), 'no mono cell');
 check('mode 标签只在非 css 时渲染（tag ? 条件）', /const tag = elementModeTag\(el\.mode\)/.test(detailSrc) && /\{tag \?/.test(detailSrc), 'tag not conditional');
 
+/* ---------- 4.1 v0.73.4：详情页的账号列表不能永远显示「—」 ---------- */
+/**
+ * 病历：`data.accounts` 在库里是**数组**，而 AccountsEditor 只认 JSON 字符串。
+ * 原实现 `String(raw)` 把数组变成 `"[object Object],[object Object]"`，
+ * parseAccounts 解析失败 → 返回空数组 → 界面永远「—」（用户截图里就是这样）。
+ * 编辑页（RecordForm）早就做了数组→字符串的转换，详情页漏了。
+ */
+{
+  const at = detailSrc.indexOf("case 'accounts'");
+  // 只截「accounts 这一个 case」：到下一个 case 为止（否则会把相邻 scene/vars 的 String(raw) 也算进来）
+  const nextAt = at >= 0 ? detailSrc.indexOf("case '", at + 10) : -1;
+  const body = at >= 0 ? detailSrc.slice(at, nextAt > 0 ? nextAt : at + 700) : '';
+  check(
+    'v0.73.4：详情页 accounts 分支做了「数组 → JSON 字符串」转换',
+    /Array\.isArray\(raw\)/.test(body) && /JSON\.stringify/.test(body),
+    body ? body.slice(0, 200) : 'accounts 分支没找到'
+  );
+  check(
+    'v0.73.4：详情页 accounts 分支不再直接 String(raw)（那会把数组变成 [object Object]）',
+    !!body && !/value=\{String\(raw\)\}/.test(body),
+    body ? body.slice(0, 200) : 'accounts 分支没找到'
+  );
+}
+
+/* ---------- 4.2 v0.73.4：骨架屏不该有呼吸动画 ---------- */
+/**
+ * 用户原话：「切换页面有一闪而过的拖影」。
+ * 根因之一就是 `.loading-bar` 的 `skeleton-breathe` 无限动画 + alt 延迟 0.2s，
+ * 同一行里几个 bar 的透明度不同步，看起来像残影。
+ */
+{
+  const css = fs.readFileSync(path.join(ROOT, 'src', 'styles.css'), 'utf8');
+  const barAt = css.indexOf('.loading-bar {');
+  const barBody = barAt >= 0 ? css.slice(barAt, barAt + 260) : '';
+  check(
+    'v0.73.4：.loading-bar 没有无限呼吸动画（拖影的来源）',
+    !!barBody && !/animation\s*:\s*skeleton-breathe/.test(barBody) && !/@keyframes\s+skeleton-breathe/.test(css),
+    barBody ? barBody.slice(0, 160) : '.loading-bar 规则没找到'
+  );
+  check(
+    'v0.73.4：骨架延迟阈值收在一个常量里（三个页面共用，不各写死数字）',
+    /export const SKELETON_DELAY_MS\s*=\s*\d+/.test(
+      fs.readFileSync(path.join(ROOT, 'src', 'components', 'states', 'LoadingRows.tsx'), 'utf8')
+    ),
+    'SKELETON_DELAY_MS 没导出'
+  );
+}
+
 /* ============================================================
  * 5. CodegenPage：每个 Select 都有 placeholder
  * ============================================================ */

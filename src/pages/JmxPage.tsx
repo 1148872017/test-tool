@@ -23,7 +23,7 @@ import { toast } from '../msg';
 import ScriptTemplatesDrawer from '../components/ScriptTemplatesDrawer';
 import StateEmpty from '../components/states/StateEmpty';
 import StateError from '../components/states/StateError';
-import LoadingRows from '../components/states/LoadingRows';
+import LoadingRows, { SKELETON_DELAY_MS } from '../components/states/LoadingRows';
 import { buildHandoff, plainDomain, setJmxHandoff } from '../features/jmx/handoff';
 import type { JmxSource } from '../features/jmx/handoff';
 import { buildHayIndex, jmxHay, matchHay, normalizeKeyword, readHay } from '../utils/searchIndex';
@@ -356,7 +356,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
   const load = async () => {
     setLoading(true);
     if (skeletonTimer.current) clearTimeout(skeletonTimer.current);
-    skeletonTimer.current = setTimeout(() => setShowSkeleton(true), 180);
+    skeletonTimer.current = setTimeout(() => setShowSkeleton(true), SKELETON_DELAY_MS);
     try {
       const res = await api.jmxScan();
       if (res && res.error) {

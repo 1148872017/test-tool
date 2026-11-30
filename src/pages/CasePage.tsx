@@ -18,7 +18,7 @@ import { buildCaseTree, inScope } from '../../shared/caseTree';
 import { methodOf, riskTone } from '../utils';
 import StateEmpty from '../components/states/StateEmpty';
 import StateError from '../components/states/StateError';
-import LoadingRows from '../components/states/LoadingRows';
+import LoadingRows, { SKELETON_DELAY_MS } from '../components/states/LoadingRows';
 import { caseHay, matchHay, normalizeKeyword } from '../utils/searchIndex';
 
 /** 每页条数（分页受控，页码收敛时也用这个数） */
@@ -184,7 +184,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
   const load = async (force = false) => {
     setLoading(true);
     if (skeletonTimer.current) clearTimeout(skeletonTimer.current);
-    skeletonTimer.current = setTimeout(() => setShowSkeleton(true), 180);
+    skeletonTimer.current = setTimeout(() => setShowSkeleton(true), SKELETON_DELAY_MS);
     try {
       const res = await loadCaseIndex(force);
       if (res && res.error) {

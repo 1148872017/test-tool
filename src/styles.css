@@ -2453,6 +2453,39 @@ body {
 }
 .accounts-table th {
   padding: var(--sp-1) var(--sp-2);
+  /* 「默认」这类两字表头不能被挤成竖排（表格窄时默认会 wrap） */
+  white-space: nowrap;
+}
+
+/*
+ * v0.73.4「用途 / 账号」合并列。
+ *
+ * 用户反馈：11 位手机号、四字用途名都会被挤断行（「云服务 / 器」「13456686 / 126」）。
+ * 合并后单列吃满宽度：用途和账号**同一行**排，谁都不换行；
+ * 真的过长时按省略号截断，鼠标悬停看完整值（title 由组件给）。
+ */
+.accounts-table td.acct-who {
+  white-space: nowrap;
+}
+.accounts-table .acct-label {
+  display: inline-block;
+  /* 用途通常 2~4 字：给 40%，剩下的留给账号（11 位手机号需要更多） */
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.accounts-table .acct-account {
+  display: inline-block;
+  /* 账号最长是 11 位手机号；给 58% 保证它在 200px 列里能整段显示 */
+  max-width: 58%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  margin-left: 6px;
+  color: var(--text-2);
 }
 
 /* 选账号弹窗 */
@@ -3592,29 +3625,33 @@ body {
   height: 10px;
   border-radius: var(--radius-sm);
   background: var(--skeleton);
-  animation: skeleton-breathe 1.4s ease-in-out infinite;
 }
 
-/* 一深一浅两档错开，静态截图也能看出「这是一排占位，不是空表格」 */
+/*
+ * 一深一浅两档错开，静态也能看出「这是一排占位，不是空表格」。
+ *
+ * v0.73.4：**去掉了呼吸动画**（原来是 `skeleton-breathe` 1.4s 无限循环 + alt 延迟 0.2s）。
+ * 用户反馈「切换页面时有一闪而过的拖影」—— 拖影正是这个动画造成的：
+ * 同一行里几个 bar 的透明度不同步（错开 0.2s 一深一浅），
+ * 看着像横向的残影/条纹，而不是「在加载」。
+ *
+ * 为什么直接删而不是调慢：
+ *   骨架只在「加载超过 400ms」时才出现（见各页面的 SKELETON_DELAY_MS），
+ *   那本来就是偶发、短暂的场景；给它配无限循环动画，
+ *   收益是「显得在动」，代价是每次加载都在闪 —— 不划算。
+ * 保留深浅两档即可表达「占位」，静态不会晃眼。
+ */
 .loading-bar.is-alt {
   background: color-mix(in srgb, var(--skeleton) 62%, var(--text-3));
-  animation-delay: 0.2s;
 }
 
-@keyframes skeleton-breathe {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.62;
-  }
-}
-
-/* 关掉系统动效的用户不该被动画追着打扰 */
+/*
+ * 尊重系统的「减少动效」偏好（防御性：现在骨架本身已无动画，
+ * 留着是为了以后谁把动画加回来时兜底）。
+ */
 @media (prefers-reduced-motion: reduce) {
   .loading-bar {
-    animation: none;
+    animation: none !important;
   }
 }
 

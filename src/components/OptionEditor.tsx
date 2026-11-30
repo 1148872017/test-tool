@@ -88,19 +88,70 @@ export default function OptionEditor({ only }: Props = {}) {
       return;
     }
     // value 用显示名：中文也没问题，筛选/关联都是按字符串比
-    setEnv([...env, { value: label, label, color: 'default' }]);
+    const next = [...env, { value: label, label, color: 'default' }];
+    setEnv(next);
     setNewEnv('');
+    // v0.73.4：添加即保存（见 persist 的注释）
+    persist('env', next, '环境');
   };
 
-  const addString = (list: string[], setList: (v: string[]) => void, value: string, clear: () => void) => {
+  /**
+   * v0.73.4：轻量保存 —— 只写这一个 key，**不拉全量**。
+   *
+   * 为什么不能复用上面的 save()：
+   *   save() 结尾会 applyAll() 重新读全部选项，把用户正在编辑、
+   *   还没保存的**其它**选项组（比如刚调了一半的环境颜色）一起覆盖掉。
+   *
+   * 用户报的问题（两轮都提到）：「设置里添加角色 → 回去编辑 → 下拉里没有」。
+   * 根因是「添加」只改本地列表，「保存」才写盘，而中间那个「保存」按钮
+   * 离得很远、很容易漏 —— 列表里已经出现新角色了，用户当然以为已经生效。
+   * 现在添加/删除都立即落盘，按钮保留（幂等，点了也不出错）。
+   */
+  const persist = async (key: string, items: any[], label: string) => {
+    setBusy(key);
+    try {
+      await api.saveOptions(key, items);
+      invalidateOptions();
+      toast(label + '已保存');
+    } catch (e: any) {
+      toast('保存失败：' + (e && e.message ? e.message : e), 'error');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const addString = (
+    key: string,
+    list: string[],
+    setList: (v: string[]) => void,
+    value: string,
+    clear: () => void,
+    label: string
+  ) => {
     const s = value.trim();
     if (!s) return;
     if (list.indexOf(s) >= 0) {
       toast('已经有这一项了', 'warning');
       return;
     }
-    setList([...list, s]);
+    const next = [...list, s];
+    setList(next);
     clear();
+    // v0.73.4：添加即保存 —— 不再要求用户记得去点那个远处的「保存」
+    persist(key, next, label);
+  };
+
+  /** 删一项也立即保存（同一个道理：删了就该生效） */
+  const removeString = (
+    key: string,
+    list: string[],
+    setList: (v: string[]) => void,
+    index: number,
+    label: string
+  ) => {
+    const next = list.filter((_, j) => j !== index);
+    setList(next);
+    persist(key, next, label);
   };
 
   /**
@@ -206,12 +257,12 @@ export default function OptionEditor({ only }: Props = {}) {
           placeholder={cfg.placeholder}
           style={{ width: 240 }}
           onChange={(e) => cfg.setNewValue(e.target.value)}
-          onPressEnter={() => addString(cfg.list, cfg.setList, cfg.newValue, () => cfg.setNewValue(''))}
+          onPressEnter={() => addString(cfg.key, cfg.list, cfg.setList, cfg.newValue, () => cfg.setNewValue(''), cfg.title)}
         />
         <Button
           size="small"
           icon={<PlusOutlined />}
-          onClick={() => addString(cfg.list, cfg.setList, cfg.newValue, () => cfg.setNewValue(''))}
+          onClick={() => addString(cfg.key, cfg.list, cfg.setList, cfg.newValue, () => cfg.setNewValue(''), cfg.title)}
         >
           添加
         </Button>
@@ -267,7 +318,12 @@ export default function OptionEditor({ only }: Props = {}) {
               danger
               size="small"
               icon={<DeleteOutlined />}
-              onClick={() => setEnv(env.filter((_, j) => j !== i))}
+              onClick={() => {
+                // v0.73.4：删一项也立即落盘（删了就该生效）
+                const next = env.filter((_, j) => j !== i);
+                setEnv(next);
+                persist('env', next, '环境');
+              }}
             />
           </div>
         ))}
@@ -302,7 +358,8 @@ export default function OptionEditor({ only }: Props = {}) {
               closable
               onClose={(e) => {
                 e.preventDefault();
-                setRole(role.filter((_, j) => j !== i));
+                // v0.73.4：删一项也立即落盘
+                removeString('role', role, setRole, i, '角色');
               }}
             >
               {r}
@@ -316,12 +373,12 @@ export default function OptionEditor({ only }: Props = {}) {
             placeholder="新增角色，如：超管 / 只读"
             style={{ width: 240 }}
             onChange={(e) => setNewRole(e.target.value)}
-            onPressEnter={() => addString(role, setRole, newRole, () => setNewRole(''))}
+            onPressEnter={() => addString('role', role, setRole, newRole, () => setNewRole(''), '角色')}
           />
           <Button
             size="small"
             icon={<PlusOutlined />}
-            onClick={() => addString(role, setRole, newRole, () => setNewRole(''))}
+            onClick={() => addString('role', role, setRole, newRole, () => setNewRole(''), '角色')}
           >
             添加
           </Button>
@@ -345,7 +402,8 @@ export default function OptionEditor({ only }: Props = {}) {
               closable
               onClose={(e) => {
                 e.preventDefault();
-                setTags(tags.filter((_, j) => j !== i));
+                // v0.73.4：删一项也立即落盘
+                removeString('tags', tags, setTags, i, '标签');
               }}
             >
               {t}
@@ -359,12 +417,12 @@ export default function OptionEditor({ only }: Props = {}) {
             placeholder="新增标签"
             style={{ width: 240 }}
             onChange={(e) => setNewTag(e.target.value)}
-            onPressEnter={() => addString(tags, setTags, newTag, () => setNewTag(''))}
+            onPressEnter={() => addString('tags', tags, setTags, newTag, () => setNewTag(''), '标签')}
           />
           <Button
             size="small"
             icon={<PlusOutlined />}
-            onClick={() => addString(tags, setTags, newTag, () => setNewTag(''))}
+            onClick={() => addString('tags', tags, setTags, newTag, () => setNewTag(''), '标签')}
           >
             添加
           </Button>

@@ -69,7 +69,34 @@ const SEED: Record<string, any[]> = {
         env: ['test'],
         accounts: [
           { label: '管理员', account: 'admin', password: 'Admin@123', role: ['admin'], isDefault: true, note: '能改配置' },
-          { label: '普通用户', account: 'user01', password: 'User@123', role: ['user'], isDefault: false, note: '只读权限' }
+          /*
+           * 第二个账号用**标签**而不是备注：备注和标签是二选一（有备注时标签框会禁用），
+           * 只留一个可编辑标签的账号就验证不了「账号 A 加的标签，账号 B 能不能看到」。
+           * 用户的实际数据就是多账号打标签，mock 也照这个形态造。
+           */
+          {
+            label: '普通用户',
+            account: 'user01',
+            password: 'User@123',
+            role: ['user'],
+            isDefault: false,
+            note: '',
+            tags: ['只读权限']
+          },
+          /*
+           * v0.73.4：补一条**用户真实形态**的账号 —— 11 位手机号 + 四字用途 + 自定义标签。
+           * 用户报「列宽不够、账号和用途被挤断行」，原来的 mock 全是 admin/user01 这种短账号，
+           * 预览里根本复现不出来。造数据要贴着用户的实际数据造，否则永远测不出他的问题。
+           */
+          {
+            label: '云服务器',
+            account: '13456686126',
+            password: 'Cloud#2026',
+            role: ['admin', 'merchant'],
+            isDefault: false,
+            note: '',
+            tags: ['区域总代理', '合伙人']
+          }
         ],
         note: '入口 /login，测试环境见站点地址'
       },

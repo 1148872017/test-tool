@@ -765,7 +765,24 @@ export default function RecordDetail({
           </div>
         );
       case 'accounts':
-        return <AccountsEditor value={String(raw)} onChange={() => {}} readOnly />;
+        /**
+         * v0.73.4 修 bug：详情页的账号列表永远显示「—」。
+         *
+         * `data.accounts` 在库里是**数组**（迁移 v5 写进去的形态），而
+         * `AccountsEditor` 只认 JSON 字符串。原来这里直接 `String(raw)`，
+         * 数组会变成 `"[object Object],[object Object]"` → parseAccounts 解析失败
+         * → 返回空数组 → 界面显示「—」。
+         *
+         * 编辑页（RecordForm）早就做了这层转换（见它 init 里的 accounts 分支），
+         * 详情页漏了 —— 典型的「同一类问题只修一处」。
+         */
+        return (
+          <AccountsEditor
+            value={typeof raw === 'string' ? raw : JSON.stringify(Array.isArray(raw) ? raw : [])}
+            onChange={() => {}}
+            readOnly
+          />
+        );
       case 'scene':
         return <ScenePicker value={String(raw)} onChange={() => {}} readOnly />;
       case 'metrics':

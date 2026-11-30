@@ -1,8 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Input, Button, Select, Tag, Tooltip, Checkbox } from 'antd';
 import { PlusOutlined, DeleteOutlined, CopyOutlined, StarFilled } from '@ant-design/icons';
-import { fieldOptions, getOptionsSync, loadOptions, OptionsMap } from '../options';
+import {
+  fieldOptions,
+  getOptionsSync,
+  loadOptions,
+  OptionsMap,
+  appendOptionValue,
+  mergeOptionCache
+} from '../options';
 import { toast } from '../msg';
+import api from '../api';
 
 export type AccountRow = {
   label: string;
@@ -128,6 +136,49 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
 
   const update = (next: AccountRow[]) => onChange(serializeAccounts(next));
 
+  /**
+   * v0.73.4：自定义标签 / 角色要**写进选项表**，否则别的账号看不到。
+   *
+   * 用户反馈（两轮）：
+   *   ① 「账号 A 添加自定义标签并保存，账号 B 的标签列表未更新，刷新重进也没更新」
+   *   ② 「我发现角色字段也有这个问题」
+   *
+   * 根因同一处：`Select mode="tags"` 只把新值存进**当前账号那一行**的字段，
+   * 从来没进过「设置 → 选项配置」那张表。角色原来更是 `mode="multiple"`
+   * （只能选不能输入），连自定义的机会都没有。
+   *
+   * 所以这里做成**两个字段共用的一套逻辑**（key 参数化），
+   * 而不是给标签和角色各写一份 —— 那正是评审报告批评的「同一类问题只修一处」。
+   *
+   * 照 RecordForm 的 rememberOption 做：新值 → 追加进选项集 → 落盘 →
+   * 同步更新本组件的 opts 和进程内缓存（其它表单/详情页立刻能选到）。
+   *
+   * 为什么在 onChange 就存（不像 RecordForm 那样等失焦）：
+   *   antd 的 tags 模式在按回车/选完时才触发 onChange，「资」「资产」这种碎词不会出现；
+   *   而失焦时机在弹窗里不可靠（点保存时焦点可能已经跳走）。
+   *
+   * @param key 'tags' 或 'role' —— 对应 OPTION_SETS 里的 key
+   */
+  const rememberOption = async (key: 'tags' | 'role', values: string[]) => {
+    let list: any[] = (opts as any)[key] || [];
+    let changed = false;
+    for (const v of values) {
+      const next = appendOptionValue(list, v);
+      if (!next) continue; // 空值或已在选项集里
+      list = next;
+      changed = true;
+    }
+    if (!changed) return;
+    try {
+      const saved: any = await api.saveOptions(key, list);
+      const finalList = saved && Array.isArray(saved[key]) ? saved[key] : list;
+      setOpts((prev) => ({ ...prev, [key]: finalList }) as OptionsMap);
+      mergeOptionCache(key, finalList);
+    } catch (e) {
+      /* 忽略：值本身已经跟着账号存下了，候选没记住不影响这条数据 */
+    }
+  };
+
   const setCell = (i: number, key: keyof AccountRow, v: any) => {
     const next = rows.slice();
     next[i] = Object.assign({}, next[i], { [key]: v });
@@ -165,26 +216,46 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
     toast('密码已复制，30 秒后自动清空');
   };
 
-  // 只读：6 列表格（用途 / 账号 / 密码 / 角色 / 备注 / 默认）
+  // 只读：5 列表格（用途/账号 / 密码 / 角色 / 备注 / 默认）
   if (readOnly) {
     if (!rows.length) return <span className="muted">—</span>;
     return (
       <table className="jmx-table accounts-table">
         <thead>
           <tr>
-            <th style={{ width: '16%' }}>用途</th>
-            <th style={{ width: '18%' }}>账号</th>
-            <th style={{ width: '10%' }}>密码</th>
-            <th style={{ width: '22%' }}>角色</th>
+            {/*
+              v0.73.4：把「用途」和「账号」合并成一列。
+              用户反馈：账号多是 11 位手机号，「云服务器」这类用途也会被挤断行
+              （截图里「云服务 / 器」「13456686 / 126」）。
+              两列各自都要 6~8 个字宽，合计起来正好是一条账号行的信息量，
+              拆成两列反而两边都不够 —— 合并后单列能吃满宽度，两个字段都不换行。
+
+              列宽按抽屉实际可用宽度（约 500px）反推：
+                40% 用途/账号（4 字用途 56px + 间距 + 11 位手机号 77px ≈ 139px，
+                    40% ≈ 200px 减内边距后仍有余量，两个字段都不截断）
+                 5% 密码（只放一个复制图标）
+                16% 角色（标签允许竖排，不影响识别）
+               自适应 备注/标签
+                 7% 默认（「默认」两字 + nowrap）
+            */}
+            <th style={{ width: '40%' }}>用途 / 账号</th>
+            <th style={{ width: '5%' }}>密码</th>
+            <th style={{ width: '16%' }}>角色</th>
             <th>备注 / 标签</th>
-            <th style={{ width: '8%' }}>默认</th>
+            <th style={{ width: '7%' }}>默认</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((r, i) => (
             <tr key={i}>
-              <td>{r.label || <span className="muted">—</span>}</td>
-              <td className="mono">{r.account || '—'}</td>
+              <td className="acct-who">
+                <span className="acct-label" title={r.label || ''}>
+                  {r.label || <span className="muted">—</span>}
+                </span>
+                <span className="acct-account mono" title={r.account || ''}>
+                  {r.account || '—'}
+                </span>
+              </td>
               <td>
                 {r.password ? (
                   <Button
@@ -286,13 +357,23 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
             </div>
             <div className="account-field account-field-wide">
               <label>角色</label>
+              {/*
+                v0.73.4：multiple → tags。
+                用户反馈「角色字段也有这个问题」—— 原来的 multiple 模式只能从现有选项里勾，
+                想加一个还没有的角色（比如新业务线的角色名）就得先去设置页建，
+                而标签那边早就能直接输入。两个字段的用法本来就一样，没理由区别对待。
+                改 tags 后可以直接输入，新值走 rememberOption('role', ...) 收进选项表。
+              */}
               <Select
                 size="small"
-                mode="multiple"
+                mode="tags"
                 value={r.role}
-                placeholder="可多选，选项在「设置 → 选项配置」里维护"
+                placeholder="可多选，也能直接输入新角色"
                 options={roleOptions}
-                onChange={(v) => setCell(i, 'role', v)}
+                onChange={(v) => {
+                  setCell(i, 'role', v);
+                  rememberOption('role', v as string[]);
+                }}
                 style={{ width: '100%' }}
               />
             </div>
@@ -315,7 +396,11 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
                   placeholder="或选标签"
                   disabled={String(r.note || '').trim().length > 0}
                   options={tagOptions}
-                  onChange={(v) => setCell(i, 'tags', v)}
+                  onChange={(v) => {
+                    setCell(i, 'tags', v);
+                    // v0.73.4：新标签同时收进全局选项表，别的账号立刻能选到
+                    rememberOption('tags', v as string[]);
+                  }}
                   style={{ flex: 1 }}
                 />
               </div>
