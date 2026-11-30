@@ -62,6 +62,7 @@ const unit = [
   'test-generated-syntax.cjs',
   'test-groovy-templates.cjs',
   'test-guard-paths.cjs',
+  'test-installer-nsh.cjs',
   'test-installer.cjs',
   'test-io-tooltip.cjs',
   'test-ipc-unique.cjs',

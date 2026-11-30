@@ -52,6 +52,77 @@
   ShowUninstDetails nevershow
 !macroend
 
+; ============================================================
+; 编译期契约断言（v0.73.6）
+; ============================================================
+;
+; 为什么要有这一段（借鉴 snow-shot 的 SnowShotInstaller.cmake）：
+;   它每替换一处 CPack 的 NSIS 模板前，都先检查原文片段还在不在，
+;   不在就 `message(FATAL_ERROR ...)` —— 宁可不打包，也不产出
+;   「看起来能装、但关键钩子没生效」的安装包。
+;
+;   我们这个文件 275 行，依赖了 electron-builder 至少 5 处内部细节
+;   （模板行号、宏插入位置、installSection 里的 SetDetailsPrint 等）。
+;   这些全是**编译期没有任何检查**的口头约定：electron-builder 升一版，
+;   行号一变，行为就静默变了 —— 进程检测可能照跑，但详情区大白框回来，
+;   或者 include 冲突直接炸在一个谁也看不懂的地方。
+;
+; 为什么断言写在宏内部而不是文件顶部：
+;   本文件被 include 在模板**之前**（见文件头注释第 1 条），
+;   那时 electron-builder 的部分 define 还没落到脚本里。
+;   宏是在模板里 `!insertmacro` 展开的，那时一切都已就绪，
+;   所以把断言放在宏体里，位置最稳。
+;
+; !error 是编译期指令：触发时 makensis 直接失败，消息会打在构建日志里。
+
+/**
+ * 断言：运行期依赖的 define 都在。
+ *
+ * 这些名字全部来自 electron-builder 的 defines（不是 NSIS 内置），
+ * 任何一条缺失都说明上游改了内部契约。
+ */
+!macro SnowAssertRequiredDefines
+  !ifndef APP_EXECUTABLE_FILENAME
+    !error "installer.nsh: APP_EXECUTABLE_FILENAME 未定义 —— electron-builder 的 NSIS 内部契约变了。进程检测与快捷方式会失效，请先核对模板再发版。"
+  !endif
+  !ifndef PRODUCT_NAME
+    !error "installer.nsh: PRODUCT_NAME 未定义 —— electron-builder 的 NSIS 内部契约变了（提示文案会变成空字符串）。"
+  !endif
+  !ifndef PRODUCT_FILENAME
+    !error "installer.nsh: PRODUCT_FILENAME 未定义 —— 卸载页算不出用户数据目录，会删错地方。"
+  !endif
+  !ifndef SHORTCUT_NAME
+    !error "installer.nsh: SHORTCUT_NAME 未定义 —— 快捷方式重建会失败（装完图标/入口不对）。"
+  !endif
+  !ifndef INSTALL_REGISTRY_KEY
+    !error "installer.nsh: INSTALL_REGISTRY_KEY 未定义 —— 「已安装版本」检测失效，覆盖安装不再提示。"
+  !endif
+  !ifndef BUILD_RESOURCES_DIR
+    !error "installer.nsh: BUILD_RESOURCES_DIR 未定义 —— 找不到 icon.ico，图标缓存方案失效。"
+  !endif
+!macroend
+
+/**
+ * 断言：本文件依赖的上游宏已经可用。
+ *
+ * `!ifmacrondef` 命中说明那个 .nsh 已经被 include 过 ——
+ * 我们正是靠这个避免重复 include 报「variable already declared」。
+ */
+!macro SnowAssertUpstreamMacros
+  !ifmacrondef customInstall
+    !error "installer.nsh 自身定义丢失：customInstall"
+  !endif
+  !ifmacrondef customInit
+    !error "installer.nsh 自身定义丢失：customInit"
+  !endif
+  !ifmacrondef customHeader
+    !error "installer.nsh 自身定义丢失：customHeader"
+  !endif
+  !ifmacrondef MUI_PAGE_FINISH
+    !error "installer.nsh: MUI2 还没 include 就展开了本文件 —— 上游 include 顺序变了。"
+  !endif
+!macroend
+
 ; ---- 安装开始前：覆盖提示 + 进程检查 ----
 ; 用 customInit（.onInit 里执行），不依赖页面，不会被 skipPageIfUpdated 跳过。
 ;
@@ -60,6 +131,10 @@
 ;   位置在 SetOutPath 之后、解压之前——所以进度条已经动了一点才提示。
 ;   放到 .onInit 就是「点安装的瞬间」提示。
 !macro customInit
+  ; v0.73.6：先做编译期契约检查（缺 define 会在这里直接编译失败）
+  !insertmacro SnowAssertRequiredDefines
+  !insertmacro SnowAssertUpstreamMacros
+
   ; 1. 检查程序是否在运行
   ;
   ; 为什么不用 StrCmp 比较 tasklist 输出：
@@ -79,15 +154,26 @@
   StrCmp $R2 "0" appRunning notRunning
 
   appRunning:
+    ; v0.73.6：**静默安装直接关掉，不弹窗**。
+    ;
+    ; 为什么必须加这一条：应用内更新会以 `/S`（静默）调这个安装器。
+    ; 没有 IfSilent 分支的话，静默安装会卡在这个 MessageBox 上 ——
+    ; 没人能点，安装永远不结束（用户看到的是「点了安装没反应」）。
+    ; snow-shot 的做法一样：silent setup 授权自动关闭，silent uninstall 要求先退出。
+    IfSilent doKillApp
     ; 文案要点（踩坑 #93 之后改的）：
     ;   1. 说清楚「缩在托盘里也算在运行」——这是最常见的困惑
     ;   2. 强调「点确定我自动关，不用你去找托盘」——降低操作成本
     ;   3. 给一条「确实没开就点取消」的出口——万一真是误判，用户不会盲目点确定
+    ;
+    ; /SD IDCANCEL：万一某个非交互环境没走 IfSilent 还是到了这里，
+    ; 默认选「取消」（保守：宁可不装，也不在不该杀进程的时候杀掉）。
     MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION \
       "检测到「${PRODUCT_NAME}」还在运行。$\r$\n$\r$\n最常见的情况：关窗口时它缩到了右下角托盘（点 X 默认不退出，这是正常行为，不是没关掉）。$\r$\n$\r$\n点「确定」我会自动关闭它并继续安装，你不需要手动去托盘里找。$\r$\n如果确定完全没有打开过，请点「取消」并告诉我，这是误报。" \
-      IDOK +2
+      /SD IDCANCEL IDOK doKillApp
     Quit
-    ; 用户点确定 → 结束进程，并**循环确认真的退出了**
+  doKillApp:
+    ; 用户点确定 / 静默安装 → 结束进程，并**循环确认真的退出了**
     ; （只 Sleep 一次不够，Electron 有多个子进程，退出需要时间）
     nsExec::ExecToLog 'taskkill /f /im ${APP_EXECUTABLE_FILENAME} /t'
     Pop $R2
@@ -109,12 +195,15 @@
   ReadRegStr $R0 SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" "InstallLocation"
   ${If} $R0 != ""
     ${If} ${FileExists} "$R0\${APP_EXECUTABLE_FILENAME}"
+      ; v0.73.6：静默安装不弹这个确认 —— 更新本来就是「覆盖安装」，没人可问。
+      IfSilent skipOverwritePrompt
       MessageBox MB_OKCANCEL|MB_ICONQUESTION \
         "检测到「${PRODUCT_NAME}」已安装在：$\r$\n$R0$\r$\n$\r$\n继续安装将覆盖现有程序（旧版会被卸载）。$\r$\n你的数据（密码库、用例索引、笔记等）会保留。$\r$\n$\r$\n继续安装吗？" \
-        IDOK +2
+        /SD IDOK IDOK skipOverwritePrompt
       Quit
     ${EndIf}
   ${EndIf}
+  skipOverwritePrompt:
 !macroend
 
 ; ---- 安装 Section 内：重新打开详情输出 + 阶段提示 + 重建快捷方式 ----
@@ -225,11 +314,21 @@
     ${NSD_CreateLabel} 0 70u 100% 30u "不会删除：已安装的 JDK / Python / Maven / JMeter / Playwright 浏览器。$\r$\n这些是你自己装的环境，平台从不修改也不删除。"
     Pop $0
 
-    ${NSD_CreateCheckbox} 0 102u 100% 12u "同时删除上述用户数据（不可恢复）"
+    ; v0.73.6：把「安装目录会被整个删掉」明说出来。
+    ;
+    ; 卸载器最后一步是 electron-builder 的 `RMDir /r $INSTDIR`（整目录递归删），
+    ; 我们无法在旁边留「只删自己创建的文件」的白名单 —— 那需要安装时记录完整清单。
+    ; 目前 perMachine 装到 Program Files，普通用户本来就写不进去，风险低；
+    ; 但用户手动提权往里放过东西的话，会连它一起删。与其做半套 OwnedCleanup，
+    ; 不如把这件事说清楚（用户数据都在 %APPDATA% 和文档目录，那里有单独的可选项）。
+    ${NSD_CreateLabel} 0 96u 100% 14u "注意：安装目录（程序文件所在处）会被整个删除，请不要在里面存放自己的文件。"
+    Pop $0
+
+    ${NSD_CreateCheckbox} 0 114u 100% 12u "同时删除上述用户数据（不可恢复）"
     Pop $hCheckbox
     ${NSD_OnClick} $hCheckbox un.DataCheckboxClick
 
-    ${NSD_CreateLabel} 0 122u 100% 70u ""
+    ${NSD_CreateLabel} 0 134u 100% 62u ""
     Pop $hWarnLabel
 
     StrCpy $DeleteUserData "0"
@@ -260,6 +359,16 @@
   FunctionEnd
 
   !macro customUnInstall
+    ; v0.73.6：先清掉**我们自己创建**的东西（图标文件），再让 electron-builder 删目录。
+    ;
+    ; 为什么不实现完整的 OwnedCleanup（snow-shot 那套「记录文件清单，只删清单内的」）：
+    ;   那需要一个安装期的清单记录（注册表或外部文件），改动面覆盖安装/升级两条路径，
+    ;   而当前收益很低 —— perMachine 装到 Program Files，普通用户根本写不进去，
+    ;   目录里基本只有我们自己的文件。等真的改成 perUser（见静默升级的讨论）再补，
+    ;   那时目录变成 %LOCALAPPDATA%\Programs 下用户可写，"只删自己的"才成为真需求。
+    ;   现在把边界说清楚（卸载页已加提示），比做半套假实现更诚实。
+    Delete "$INSTDIR\app-*.ico"
+
     ${If} $DeleteUserData == "1"
       DetailPrint "正在删除用户数据..."
       RMDir /r "$DataDirAppData"
