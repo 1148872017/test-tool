@@ -60,6 +60,46 @@ function openParens(text: string): number {
 }
 
 /**
+ * 把所有字符串字面量的**内容**抹掉（引号保留），用来判断「链式调用」而不被选择器骗。
+ *
+ * 为什么要这一步：CSS 类名天然长这样 —— `.first-item`、`.last-row`，甚至就叫 `.first`。
+ *   `page.locator(".first-item").click()` 里的 `.first` 是**选择器内容**，不是「取第一个」；
+ * 以前整行无边界地匹配 `.first`，定位值被改写成 `.first-item|first`，
+ * 生成出来变成 `.locator(".first-item").first()` —— 和录制的根本不是同一个元素。
+ * 加了边界 `(?![-\w])` 能挡住 `.first-item`；但 `.locator(".first")` 这种「整段就叫 first」的
+ * 只能靠「不算字符串里的东西」来区分，所以这里统一抹一遍。
+ */
+function withoutStrings(text: string): string {
+  const s = String(text || '');
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s[i];
+    if (quote) {
+      if (c === '\\') {
+        out += '  ';
+        i += 1;
+        continue;
+      }
+      if (c === quote) {
+        quote = '';
+        out += c;
+        continue;
+      }
+      out += ' ';
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      out += c;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/**
  * 把源码切成「逻辑行」—— 跨行的链式调用合并成一条（v0.69）。
  *
  * 起因（用户实测）：
@@ -224,11 +264,17 @@ function refineSuffixes(text: string): string[] {
     /\.setHasNotText\s*\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1\s*\)/.exec(s);
   if (hasNotText && hasNotText[2]) out.push('has-not-text=' + hasNotText[2].replace(/\\(['"\\])/g, '$1'));
 
-  /* ---- 位置：.nth(N) / .first() / .last() / .first（Python 属性） ---- */
-  const nth = /\.nth\s*\(\s*(\d+)\s*\)/.exec(s);
+  /* ---- 位置：.nth(N) / .first() / .last() / .first（Python 属性） ----
+   *
+   * 只看「字符串之外」的代码（withoutStrings）：CSS 里的 `.first-item` / `.last-row`
+   * 不是位置调用。边界 `(?![-\w])` 再挡一道 —— `.firstChild`、`.first-item` 都不算，
+   * 而 `.first()` / `.first`（Python 属性）后面接 `.`、`(` 或行尾都还能正确命中。
+   */
+  const code = withoutStrings(s);
+  const nth = /\.nth\s*\(\s*(\d+)\s*\)/.exec(code);
   if (nth) out.push('nth=' + nth[1]);
-  else if (/\.first\s*(?:\(\s*\))?/.test(s)) out.push('first');
-  else if (/\.last\s*(?:\(\s*\))?/.test(s)) out.push('last');
+  else if (/\.first\s*(?:\(\s*\))?(?![-\w])/.test(code)) out.push('first');
+  else if (/\.last\s*(?:\(\s*\))?(?![-\w])/.test(code)) out.push('last');
 
   return out;
 }
@@ -266,6 +312,63 @@ export function toIdentifier(raw: string, fallbackIndex: number): string {
     .join('');
   const name = ascii || 'el' + fallbackIndex;
   return /^[A-Za-z_]/.test(name) ? name : 'el' + fallbackIndex;
+}
+
+/**
+ * Java / Python 关键字。
+ *
+ * 为什么单独挡一道：`class` / `new` / `import` / `for` 当元素名很常见（英文页面就这么起名），
+ * 但它们不能当方法名 —— `def class(self)` 直接语法错误，`public Locator class()` 编译不过。
+ * 补个下划线是最省事、且一眼看得出「这是被处理过的名字」的合法化手段。
+ */
+const RESERVED_WORDS = [
+  'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class', 'const',
+  'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'final', 'finally', 'float',
+  'for', 'goto', 'if', 'implements', 'import', 'instanceof', 'int', 'interface', 'long', 'native',
+  'new', 'package', 'private', 'protected', 'public', 'return', 'short', 'static', 'strictfp',
+  'super', 'switch', 'synchronized', 'this', 'throw', 'throws', 'transient', 'try', 'void',
+  'volatile', 'while',
+  'and', 'as', 'def', 'del', 'elif', 'except', 'from', 'global', 'in', 'is', 'lambda',
+  'nonlocal', 'not', 'or', 'pass', 'raise', 'self', 'with', 'yield'
+];
+
+/**
+ * 台账里的元素名 → 生成代码里的方法名。
+ *
+ * **必须和 shared/codegen.js 的 elementIdentBase 逐字一致**：这里是预览/校验用的，
+ * 那边是真产物。两边一漂，用户就会看到「预览说 login、生成出来是 框」，
+ * 或者「预览说要加 login2、生成里压根没有后缀」—— 这种不一致比不好看严重得多。
+ *
+ * @param index 1 起的行号（纯中文拼不出 ascii 时用它兜底 elN）
+ */
+export function elementIdentifier(raw: string, index: number): string {
+  const name = toIdentifier(raw, index);
+  return RESERVED_WORDS.indexOf(name) >= 0 ? name + '_' : name;
+}
+
+/** 这个字符串能不能原样当 Java/Python 方法名（中文也挡：生成器会把中文转掉） */
+export function isLegalIdentifier(raw: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(String(raw || '').trim());
+}
+
+/**
+ * 元素名的即时校验：合法返回空串，有问题返回一句人话（直接贴在输入框下面）。
+ *
+ * @param index 1 起行号
+ * @param taken 前面几行已经占用的标识符（只用于提示重名，真正加后缀在生成器里做）
+ */
+export function elementNameIssue(raw: string, index: number, taken: string[]): string {
+  const s = String(raw || '').trim();
+  if (!s) return '还没填名称：生成时会用 el' + index + ' 占位，代码里很难认';
+  const id = elementIdentifier(s, index);
+  if (!isLegalIdentifier(s)) {
+    return '「' + s + '」不能当方法名（只收字母/数字/下划线，不能中文、空格、符号、数字开头）：生成时会改成 ' + id;
+  }
+  if (RESERVED_WORDS.indexOf(s) >= 0) return '「' + s + '」是 Java/Python 关键字：生成时会改成 ' + id;
+  if (id !== s) return '会按小驼峰改写成 ' + id + '（生成的代码里用这个名字）';
+  const at = taken.indexOf(id);
+  if (at >= 0) return '和第 ' + (at + 1) + ' 行重名：生成时会改成 ' + id + '2（不改的话一个覆盖另一个）';
+  return '';
 }
 
 /**

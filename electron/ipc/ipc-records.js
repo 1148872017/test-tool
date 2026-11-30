@@ -146,6 +146,7 @@ function register(deps) {
     assertUnlocked,
     assertPathIn,
     rememberPicked,
+    lastClearedExecPaths,
     isLocked
   } = deps;
 
@@ -520,8 +521,21 @@ function register(deps) {
     try {
       const res = store.restoreFrom(target);
       loadSettings();
-      // 备份里可能带着锁屏密码：恢复后按备份里的设置走（有密码就重新上锁）
-      return Object.assign({ ok: true, file: target, locked: isLocked(), settings: publicSettings() }, res);
+      /**
+       * 备份里可能带着锁屏密码：恢复后按备份里的设置走（有密码就重新上锁）。
+       *
+       * v0.74.7：这四个「会被真的执行」的路径也得复核 ——
+       *   备份是可以从别处拷来的 .db，里面的 jmeterPath / pythonPath / mvnPath / javaHome
+       *   会被直接拿去 spawn。复核发生在 loadSettings()（它一定会重读备份里的设置），
+       *   不合规的清空 + 写日志（见 shared-helpers.recheckExecSettings），
+       *   这里把清了哪几个带回给界面，别让用户以为「恢复完 JMeter 配置还在」。
+       */
+      // typeof 兜底：测试桩里的 deps 只实现了最小接口（同 main.js 里那几处写法）
+      const execPathsCleared = typeof lastClearedExecPaths === 'function' ? lastClearedExecPaths() : [];
+      return Object.assign(
+        { ok: true, file: target, locked: isLocked(), settings: publicSettings(), execPathsCleared },
+        res
+      );
     } catch (err) {
       /**
        * 这里是 D9 点名的那处：原来只回 message，code 被扔掉，
@@ -626,12 +640,30 @@ function register(deps) {
    * 注意通道名是 data:openWorkspace 而不是 data:openDir ——
    * data:openDir 已经被「打开数据目录」占了，
    * 两个都用同一个名字会注册两次 → 启动直接崩（踩坑 #103）。
+   *
+   * v0.74.7 补的两道校验（这条通道原来只有 assertUnlocked，是全仓唯一的例外，
+   * 同族的 jmx:openFile / jmx:reveal 早就有）：
+   *   1. 路径白名单 —— 渲染进程能直接给 dir，不拦就能让它打开任意位置；
+   *   2. 必须是目录 —— shell.openPath 对 .exe/.bat/.lnk 是**执行**而不是「打开」，
+   *      传一个 exe 进来等于让用户在「去看看」上点了个任意程序。
    */
   handle('data:openWorkspace', async (e, { dir } = {}) => {
     assertUnlocked();
     const settings = getSettings();
     const target = String(dir || '').trim() || String(settings.workspaceDir || '').trim();
     if (!target) return { ok: false, message: '没有工作区目录' };
+    const bad = assertPathIn(target);
+    if (bad) return bad;
+    let stat = null;
+    try {
+      stat = fs.statSync(target);
+    } catch (err) {
+      stat = null;
+    }
+    if (!stat) return { ok: false, code: 'NOT_A_DIR', message: '目录不存在：' + target };
+    if (!stat.isDirectory()) {
+      return { ok: false, code: 'NOT_A_DIR', message: '不是目录（文件不会被「打开」，只会被执行），已拒绝：' + target };
+    }
     try {
       await shell.openPath(target);
       return { ok: true };

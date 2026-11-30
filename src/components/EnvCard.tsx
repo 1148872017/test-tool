@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Select, Input, Tag, Alert, Tooltip, Space } from 'antd';
 import {
   CheckCircleOutlined,
@@ -11,8 +11,8 @@ import api from '../api';
 import { toast } from '../msg';
 
 type Props = {
-  /** 保存设置（父组件传下来的） */
-  saveSettings: (patch: any) => void;
+  /** 保存设置（父组件 SettingsPage 传下来的；第二个参数 = 静默不弹「已保存」） */
+  saveSettings: (patch: any, silent?: boolean) => Promise<any>;
   /** 当前设置 */
   settings: any;
 };
@@ -37,6 +37,44 @@ export default function EnvCard({ saveSettings, settings }: Props) {
   const [env, setEnv] = useState<any>(null);
   const [jdks, setJdks] = useState<any[]>([]);
   const [pythons, setPythons] = useState<any[]>([]);
+
+  /**
+   * Maven 路径草稿（唯一一个"手输 + 逐键触发保存"的可执行文件字段）。
+   *
+   * 为什么要有草稿：settings:set 现在会校验 jmeterPath / pythonPath / mvnPath /
+   * javaHome 这四个「会被真的执行」的字段，打到一半的「C:\...\bin\mv」必然被判
+   * EXEC_NOT_FOUND。逐键保存的话，每次回执都会把输入框打回旧值 —— 这条路根本打不完。
+   * 所以：输入期间只改草稿，停手 600ms 才提交；被拒时把草稿换成后端实际值
+   * （键被拒 = 后端保留旧值），界面不会停在一个没生效的坏路径上。
+   */
+  const [mvnDraft, setMvnDraft] = useState<string | null>(null);
+  const mvnTimer = useRef<any>(null);
+
+  // 卸载时清掉待提交的计时器（否则切页面后还会发一次上一次的输入）
+  useEffect(
+    () => () => {
+      if (mvnTimer.current) clearTimeout(mvnTimer.current);
+    },
+    []
+  );
+
+  // 后端值追上草稿（保存成功 / 别处改了）→ 丢掉草稿，回到受控显示
+  useEffect(() => {
+    if (mvnDraft !== null && mvnDraft === (settings.mvnPath || '')) setMvnDraft(null);
+  }, [settings.mvnPath, mvnDraft]);
+
+  /** 停手 600ms 再提交 Maven 路径；被拒就把输入框回填成后端的实际值 */
+  const commitMvnDraft = (v: string) => {
+    if (mvnTimer.current) clearTimeout(mvnTimer.current);
+    mvnTimer.current = setTimeout(async () => {
+      mvnTimer.current = null;
+      const res = await saveSettings({ mvnPath: v }, true);
+      const rejected = res && Array.isArray(res.rejected) ? res.rejected : [];
+      if (rejected.some((r: any) => r && r.key === 'mvnPath')) {
+        setMvnDraft(String((res && res.mvnPath) || ''));
+      }
+    }, 600);
+  };
 
   const load = async () => {
     setLoading(true);
@@ -75,7 +113,7 @@ export default function EnvCard({ saveSettings, settings }: Props) {
         {ok ? (
           <CheckCircleOutlined style={{ color: 'var(--success)' }} />
         ) : (
-          <CloseCircleOutlined style={{ color: '#e5534b' }} />
+          <CloseCircleOutlined style={{ color: 'var(--danger)' }} />
         )}
         <span style={{ marginLeft: 6 }}>{label}</span>
       </div>
@@ -89,10 +127,12 @@ export default function EnvCard({ saveSettings, settings }: Props) {
       <div className="tool-card-title">
         <WarningOutlined /> 开发环境
         <Tooltip title="重新检测">
+          {/* 图标按钮必须有 aria-label：Tooltip 的 title 读屏读不到 */}
           <Button
             type="text"
             size="small"
             icon={<ReloadOutlined />}
+            aria-label="重新检测开发环境"
             loading={loading}
             onClick={load}
             style={{ marginLeft: 8 }}
@@ -182,9 +222,12 @@ export default function EnvCard({ saveSettings, settings }: Props) {
                 <Input
                   size="small"
                   style={{ width: 200 }}
-                  value={settings.mvnPath || ''}
+                  value={mvnDraft !== null ? mvnDraft : settings.mvnPath || ''}
                   placeholder="自动探测"
-                  onChange={(e) => saveSettings({ mvnPath: e.target.value })}
+                  onChange={(e) => {
+                    setMvnDraft(e.target.value);
+                    commitMvnDraft(e.target.value);
+                  }}
                 />
                 <Button
                   size="small"
@@ -194,7 +237,13 @@ export default function EnvCard({ saveSettings, settings }: Props) {
                       title: '选择 mvn.cmd / mvn',
                       filters: [{ name: 'Maven 可执行文件', extensions: ['cmd', 'bat', 'exe', ''] }]
                     });
-                    if (res && res.ok && res.path) saveSettings({ mvnPath: res.path });
+                    // 选定的文件立刻生效：先撤掉还没提交的草稿，别让它 600ms 后把选好的值盖掉
+                    if (res && res.ok && res.path) {
+                      if (mvnTimer.current) clearTimeout(mvnTimer.current);
+                      mvnTimer.current = null;
+                      setMvnDraft(null);
+                      saveSettings({ mvnPath: res.path });
+                    }
                   }}
                 >
                   选择…

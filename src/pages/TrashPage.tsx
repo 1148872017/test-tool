@@ -12,6 +12,7 @@ import { toast } from '../msg';
 import { fmtTime, trashDaysLeft, TRASH_RETENTION_DAYS } from '../utils';
 import { COLLECTION_MAP } from '../../shared/collections';
 import StateEmpty from '../components/states/StateEmpty';
+import StateError from '../components/states/StateError';
 
 type Props = {
   /** 恢复 / 清理之后通知外层刷新侧栏角标 */
@@ -37,6 +38,16 @@ export default function TrashPage({ onChanged }: Props) {
   const [busy, setBusy] = useState(false);
   /** 主进程还没接上回收站通道时给个明确提示，而不是一屏空白 */
   const [missing, setMissing] = useState(false);
+  /**
+   * 这一次「没读成功」的原因（空串 = 读取正常）。
+   *
+   * 为什么要单独一个 state：原来 catch 里只弹一句 toast，rows 保持 []，
+   * 而空态判据只有 missing / 关键词 / 没有数据三个分支 —— 库里根本没 error 这条路。
+   * 于是库被占用、数据目录只读时，界面理直气壮地显示
+   * 「回收站为空 → 先去记录列表删一条试试」：用户会以为记录真没了，
+   * 比直接报错可怕得多（同项目 CollectionPage 的三态注释点过这个反模式）。
+   */
+  const [loadError, setLoadError] = useState('');
 
   const load = async () => {
     setLoading(true);
@@ -45,12 +56,16 @@ export default function TrashPage({ onChanged }: Props) {
       if (typeof fn !== 'function') {
         setRows([]);
         setMissing(true);
+        setLoadError('');
         return;
       }
       const list = await fn();
       setRows(Array.isArray(list) ? list : []);
       setMissing(false);
+      setLoadError('');
     } catch (e: any) {
+      // 原始 message 留给空态的「详情」；**不清 rows** —— 失败不清屏，旧结果比空白有用
+      setLoadError(String((e && e.message) || e || '未知错误'));
       toast('读取回收站失败：' + (e && e.message ? e.message : e), 'error');
     } finally {
       setLoading(false);
@@ -233,7 +248,19 @@ export default function TrashPage({ onChanged }: Props) {
       width: '13%',
       render: (_: any, r: any) => (
         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
-          <Button type="text" size="small" icon={<UndoOutlined />} title="恢复" onClick={() => restoreOne(r)} />
+          {/*
+            「恢复」和「彻底删除」只差一个图标，读屏要是都念成「按钮」，
+            这两颗按钮在听觉上就是同一个 —— 一个可逆一个不可逆，绝不能混。
+            title 是鼠标悬停提示，触屏/键盘拿不到，所以 aria-label 单独给。
+          */}
+          <Button
+            type="text"
+            size="small"
+            icon={<UndoOutlined />}
+            aria-label="恢复这条记录"
+            title="恢复"
+            onClick={() => restoreOne(r)}
+          />
           <Popconfirm
             title="彻底删除？"
             description="不可撤销，也无法从回收站恢复"
@@ -242,7 +269,7 @@ export default function TrashPage({ onChanged }: Props) {
             okButtonProps={{ danger: true }}
             onConfirm={() => purgeOne(r)}
           >
-            <Button type="text" size="small" danger icon={<DeleteOutlined />} title="彻底删除" />
+            <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="彻底删除这条记录" title="彻底删除" />
           </Popconfirm>
         </div>
       )
@@ -255,7 +282,13 @@ export default function TrashPage({ onChanged }: Props) {
         <div>
           <div className="page-title">
             回收站
-            <span style={{ fontSize: 12, color: 'var(--text-3)', fontWeight: 400, marginLeft: 2 }}>{rows.length} 条</span>
+            {/*
+              读失败且手上一条旧结果都没有时显示「—」而不是「0 条」：
+              「0 条」和「这次没读到」是两件事，写成 0 就是在替损坏的库向用户报平安。
+            */}
+            <span style={{ fontSize: 12, color: 'var(--text-3)', fontWeight: 400, marginLeft: 2 }}>
+              {loadError && !rows.length ? '—' : `${rows.length} 条`}
+            </span>
           </div>
           <div className="page-desc">
             删除的记录在这里保留 {TRASH_RETENTION_DAYS} 天，到期自动清除；期间随时可以恢复
@@ -307,6 +340,20 @@ export default function TrashPage({ onChanged }: Props) {
       </div>
 
       <div className="panel">
+        {/*
+          刷新失败但手上有上一次的结果：压一条错误条，明确写「下面还是上次读到的」。
+          否则表格照旧显示旧行，用户以为这就是库里现在的内容（和上面 failed 空态互斥的两条路）。
+        */}
+        {loadError && rows.length ? (
+          <div style={{ padding: '8px 0 10px' }}>
+            <StateError
+              message="这次没读到回收站，下面还是上次读到的结果"
+              detail={loadError}
+              onRetry={load}
+              retryLabel="重试"
+            />
+          </div>
+        ) : null}
         <div className="panel-head">
           <Input
             allowClear
@@ -334,27 +381,39 @@ export default function TrashPage({ onChanged }: Props) {
           }}
           pagination={{ pageSize: 50, hideOnSinglePage: true, showSizeChanger: false, size: 'small' }}
           locale={{
-            emptyText: (
+            /*
+              三态收口的**顺序**就是判据：error（含「通道没接上」）→ no-match → no-data。
+              error 排第一是硬规矩：读失败时既不能说「筛不出东西」（筛选根本没跑在数据上），
+              更不能说「回收站为空」（用户会开始怀疑记录被清了）。
+            */
+            emptyText: (loadError || missing) ? (
               <StateEmpty
-                kind={missing ? 'failed' : keyword ? 'no-match' : 'no-data'}
+                kind="failed"
                 object="已删除的记录"
-                keyword={keyword}
-                title={missing ? '回收站还没接上' : keyword ? undefined : '回收站为空'}
+                title={missing ? '回收站还没接上' : '没读到回收站'}
                 desc={
                   missing
-                    ? '主进程还没注册回收站通道（records:trash-list），先更新一下程序，再点「重新加载」'
-                    : keyword
-                      ? '换个关键词试试，或清掉搜索看全部'
-                      : '删除的记录会出现在这里，30 天内都能恢复：先去记录列表删一条试试'
+                    ? '主进程还没注册回收站通道（records:trash-list），先更新一下程序，再点「重试」'
+                    : '记录可能一条都没少，只是这次没读到：库文件被杀软占用、数据目录只读或被挪走都会这样。先点「重试」；还不行就去「设置 → 数据与备份」看一眼数据目录还在不在。'
                 }
-                detail={missing ? '缺少 IPC 通道：records:trash-list（更新到最新版本即可）' : undefined}
-                action={
-                  missing
-                    ? { label: '重新加载', onClick: load }
-                    : keyword
-                      ? { label: '清空筛选', onClick: () => setKeyword('') }
-                      : { label: '刷新列表', onClick: load }
-                }
+                detail={missing ? '缺少 IPC 通道：records:trash-list（更新到最新版本即可）' : loadError}
+                action={{ label: '重试', onClick: load }}
+              />
+            ) : keyword ? (
+              <StateEmpty
+                kind="no-match"
+                object="已删除的记录"
+                keyword={keyword}
+                desc="换个关键词试试，或清掉搜索看全部"
+                action={{ label: '清空筛选', onClick: () => setKeyword('') }}
+              />
+            ) : (
+              <StateEmpty
+                kind="no-data"
+                object="已删除的记录"
+                title="回收站为空"
+                desc={`删除的记录会出现在这里，${TRASH_RETENTION_DAYS} 天内都能恢复：先去记录列表删一条试试`}
+                action={{ label: '刷新列表', onClick: load }}
               />
             )
           }}

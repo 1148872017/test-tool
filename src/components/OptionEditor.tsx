@@ -234,6 +234,7 @@ export default function OptionEditor({ only }: Props = {}) {
             danger
             size="small"
             icon={<DeleteOutlined />}
+            aria-label={'删除选项「' + item + '」'}
             onClick={() => removeStringOption(cfg.list, cfg.setList, item, cfg.probe)}
           />
         </div>
@@ -315,6 +316,7 @@ export default function OptionEditor({ only }: Props = {}) {
               danger
               size="small"
               icon={<DeleteOutlined />}
+              aria-label={'删除环境「' + (item.label || item.value) + '」'}
               onClick={() => {
                 // v0.73.4：删一项也立即落盘（删了就该生效）
                 const next = env.filter((_, j) => j !== i);

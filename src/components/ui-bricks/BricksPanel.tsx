@@ -836,11 +836,17 @@ export default function BricksPanel(props: Props) {
                   >
                     {summarizeStep(s)}
                   </span>
+                  {/*
+                    整行是「点开修改 / 拖动排序」的容器，里面的三个图标按钮必须各自有名字：
+                    读屏只念「按钮」的话，一二三步的上下移完全分不出来。
+                    title 只是鼠标悬停提示，键盘和触屏看不到，所以两个都给，名字里带上第几步。
+                  */}
                   <Button
                     size="small"
                     type="text"
                     icon={<ArrowUpOutlined />}
                     disabled={i === 0}
+                    aria-label={'上移第 ' + (i + 1) + ' 步'}
                     title="上移"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -852,6 +858,7 @@ export default function BricksPanel(props: Props) {
                     type="text"
                     icon={<ArrowDownOutlined />}
                     disabled={i === steps.length - 1}
+                    aria-label={'下移第 ' + (i + 1) + ' 步'}
                     title="下移"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -863,6 +870,7 @@ export default function BricksPanel(props: Props) {
                     type="text"
                     danger
                     icon={<DeleteOutlined />}
+                    aria-label={'删除第 ' + (i + 1) + ' 步'}
                     title="删除"
                     onClick={(e) => {
                       e.stopPropagation();

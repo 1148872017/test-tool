@@ -169,7 +169,14 @@ export default function KnowledgePage() {
       render: (_: any, d: any) => (
         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
           <Tooltip title="打开源文件">
-            <Button type="text" size="small" icon={<FileTextOutlined />} onClick={() => api.kbOpenFile(d.fullPath)} />
+            {/* 图标按钮必须有中文 aria-label：Tooltip 的 title 读屏读不到 */}
+            <Button
+              type="text"
+              size="small"
+              icon={<FileTextOutlined />}
+              aria-label={'在编辑器里打开「' + (d.title || d.name || d.fullPath) + '」'}
+              onClick={() => api.kbOpenFile(d.fullPath)}
+            />
           </Tooltip>
         </div>
       )
@@ -186,7 +193,7 @@ export default function KnowledgePage() {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">知识库</div>
+          <h1 className="page-title">知识库</h1>
           <div className="page-desc">
             只读索引业务规则文档（{data && data.root ? data.root : '未配置目录'}），不修改任何文件
           </div>

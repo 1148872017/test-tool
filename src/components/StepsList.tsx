@@ -49,23 +49,29 @@ type Props = {
   truncatedReason?: string;
 };
 
-/** 步骤状态 → 符号 / 颜色 / 是否要醒目 */
+/**
+ * 步骤状态 → 符号 / 颜色 / 是否要醒目
+ *
+ * 颜色一律走 :root 令牌（styles.css:17 的规矩）：原来这里写死了 #c9372f / #f5a623 /
+ * #8a90a2 一堆十六进制，其中 #f5a623 白底只有 2.03:1、#8a90a2 3.19:1，
+ * 小字根本看不清。换成 --danger / --warning / --muted 后分别是 7.1 / 5.8 / 5.6:1。
+ */
 const stepMeta = (s: string) => {
   if (s === 'failed') {
-    return { mark: '❌', color: '#c9372f', bg: '#fff5f5', bar: '#e5534b', loud: true };
+    return { mark: '❌', color: 'var(--danger)', bg: 'var(--danger-soft)', bar: 'var(--danger)', loud: true };
   }
   if (s === 'broken') {
-    return { mark: '⚠️', color: '#a8690a', bg: '#fffaf0', bar: '#f5a623', loud: true };
+    return { mark: '⚠️', color: 'var(--warning)', bg: 'var(--warning-soft)', bar: 'var(--warning)', loud: true };
   }
   if (s === 'skipped') {
-    return { mark: '⏭️', color: '#8a90a2', bg: 'transparent', bar: 'transparent', loud: false };
+    return { mark: '⏭️', color: 'var(--muted)', bg: 'transparent', bar: 'transparent', loud: false };
   }
   // 通过：灰一点，不抢焦点
   if (s === 'passed' || !s) {
-    return { mark: '✅', color: '#7d8497', bg: 'transparent', bar: 'transparent', loud: false };
+    return { mark: '✅', color: 'var(--muted)', bg: 'transparent', bar: 'transparent', loud: false };
   }
   // 报告里状态缺失/认不出来的步骤：不确定就别画成「通过」
-  return { mark: '❔', color: '#8a90a2', bg: 'transparent', bar: 'transparent', loud: false };
+  return { mark: '❔', color: 'var(--muted)', bg: 'transparent', bar: 'transparent', loud: false };
 };
 
 /** 毫秒 → 120ms / 1.3s（步骤耗时都很短，不做分钟级） */
@@ -124,9 +130,11 @@ function StepNode({ step, depth, target }: { step: AllureStep; depth: number; ta
           borderLeft: '3px solid ' + m.bar,
           background: m.bg,
           color: m.color,
-          fontSize: 12.5,
+          fontSize: 13,
           fontWeight: m.loud ? 600 : 400,
-          lineHeight: 1.75
+          /* 1.7 ≈ 改造前 12.5px × 1.75 = 21.9px：字号并到 13 这一档（--fs-base）后
+             行高跟着调，行盒高度不变，列表不会整体变高 */
+          lineHeight: 1.7
         }}
       >
         <span className="allure-step-mark" style={{ flex: '0 0 auto' }}>
@@ -142,7 +150,7 @@ function StepNode({ step, depth, target }: { step: AllureStep; depth: number; ta
         {here ? (
           <span
             className="allure-step-here"
-            style={{ flex: '0 0 auto', fontSize: 11.5, color: '#c9372f', fontWeight: 600 }}
+            style={{ flex: '0 0 auto', fontSize: 12, color: 'var(--danger)', fontWeight: 600 }}
           >
             ← 挂在这里
           </span>
@@ -151,8 +159,8 @@ function StepNode({ step, depth, target }: { step: AllureStep; depth: number; ta
           className="allure-step-dur"
           style={{
             flex: '0 0 auto',
-            fontSize: 11.5,
-            color: slow ? '#f5a623' : '#a3a9ba',
+            fontSize: 12,
+            color: slow ? 'var(--warning)' : 'var(--muted)',
             fontWeight: slow ? 600 : 400
           }}
           title={'耗时 ' + fmtStepMs(step.duration)}
@@ -166,7 +174,7 @@ function StepNode({ step, depth, target }: { step: AllureStep; depth: number; ta
         <div
           key={'att' + i}
           className="allure-step-attachment"
-          style={{ paddingLeft: indent + 22, fontSize: 11.5, color: '#8a90a2', lineHeight: 1.8 }}
+          style={{ paddingLeft: indent + 22, fontSize: 12, color: 'var(--muted)', lineHeight: 1.8 }}
           title={a.source || ''}
         >
           └─ 附件：{a.name || a.source || '(未命名附件)'}
@@ -186,7 +194,7 @@ export default function StepsList({ steps, summary, firstFailedStep, truncated, 
   // 没有步骤：只给一句兜底，**不渲染空列表头**
   if (!list.length) {
     return (
-      <div className="allure-steps-empty" style={{ padding: '6px 0', fontSize: 12.5, color: '#8a90a2' }}>
+      <div className="allure-steps-empty" style={{ padding: '6px 0', fontSize: 13, color: 'var(--muted)' }}>
         这个用例没有记录步骤
       </div>
     );
@@ -199,21 +207,21 @@ export default function StepsList({ steps, summary, firstFailedStep, truncated, 
   return (
     <div className="allure-steps" style={{ margin: '6px 0 2px' }}>
       <div className="allure-steps-head" style={{ display: 'flex', alignItems: 'baseline', gap: 8, marginBottom: 4 }}>
-        <span className="allure-steps-title" style={{ fontSize: 12.5, fontWeight: 600, color: '#3a4055' }}>
+        <span className="allure-steps-title" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-body)' }}>
           测试步骤
         </span>
-        <span className="allure-steps-count" style={{ fontSize: 12, color: '#8a90a2' }}>
+        <span className="allure-steps-count" style={{ fontSize: 12, color: 'var(--muted)' }}>
           （{total} 个
           {s.failed ? '，' + s.failed + ' 个失败' : ''}
           {s.broken ? '，' + s.broken + ' 个异常' : ''}）
         </span>
         {firstFailedStep ? (
-          <span className="allure-steps-first" style={{ fontSize: 11.5, color: '#c9372f' }}>
+          <span className="allure-steps-first" style={{ fontSize: 12, color: 'var(--danger)' }}>
             首个失败：{firstFailedStep}
           </span>
         ) : null}
         {truncated ? (
-          <span className="allure-steps-truncated-tag" style={{ fontSize: 11.5, color: '#a8690a' }}>
+          <span className="allure-steps-truncated-tag" style={{ fontSize: 12, color: 'var(--warning)' }}>
             步骤已截断
           </span>
         ) : null}
@@ -221,7 +229,7 @@ export default function StepsList({ steps, summary, firstFailedStep, truncated, 
 
       <div
         className="allure-steps-body"
-        style={{ border: '1px solid #eceef5', borderRadius: 6, background: '#fcfcfe', padding: '4px 0' }}
+        style={{ border: '1px solid var(--line)', borderRadius: 6, background: 'var(--bg-subtle)', padding: '4px 0' }}
       >
         {list.map((st, i) => (
           <StepNode key={i} step={st} depth={0} target={target} />
@@ -229,7 +237,7 @@ export default function StepsList({ steps, summary, firstFailedStep, truncated, 
       </div>
 
       {truncated && truncatedReason ? (
-        <div className="allure-steps-truncated" style={{ fontSize: 11.5, color: '#a8690a', paddingTop: 4 }}>
+        <div className="allure-steps-truncated" style={{ fontSize: 12, color: 'var(--warning)', paddingTop: 4 }}>
           {truncatedReason}
         </div>
       ) : null}

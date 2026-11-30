@@ -26,6 +26,16 @@ let currentRunId = '';
 let initialized = false;
 
 /**
+ * 上一次 loadSettings() 清掉了哪几个「会被真的执行」的路径设置（v0.74.7）。
+ *
+ * 为什么记在这里而不是让 backup:restore 自己再查一遍：
+ *   恢复流程就是「换库 → loadSettings()」，复核已经跟着 loadSettings 跑完了。
+ *   再查第二遍只会查到空结果，回执就会谎报「什么都没清」（第一次跑测试就是这么炸的）。
+ *   所以唯一事实源是 loadSettings 里那一次复核，这里只负责把结论留下。
+ */
+let lastExecPathsCleared = [];
+
+/**
  * 默认目录：放在「文档」下，跟着用户走。
  * 不写死 D:\你的工作区 —— 换机器/换人 clone 下来，首次启动指向自己的文档目录。
  * 用户可以在设置里改成任意路径，改完存库，这里只是首次启动的兜底。
@@ -208,6 +218,21 @@ function loadSettings() {
   }
 
   locked = !!settings.pin;
+
+  /**
+   * 四个「会被真的执行」的路径复核（v0.74.7）。
+   *
+   * backup:restore 之后已经复核过一次，但这里是同源的另一半：
+   * 直接改 meta.settings（或拿一份被改过的 data.db 顶替整库）根本不经过 IPC，
+   * 启动时读回来就生效。所以读完立刻过一遍，不合规的清空。
+   *
+   * 清空后必须 **立刻落盘**：不落盘的话下次启动又读到同一个脏值。
+   * 空串（= 走自动探测，本机还没装工具时就是它）在 recheckExecSettings 里已经跳过，
+   * 不会反复 warn。这里刻意不弹窗 —— 启动弹窗是噪音，日志里留一行够排查了。
+   */
+  lastExecPathsCleared = sharedHelpers.recheckExecSettings(settings);
+  if (lastExecPathsCleared.length) saveSettings();
+
   return settings;
 }
 
@@ -474,6 +499,12 @@ function registerIpc() {
     /** dialog 选过 / 显式扫描过的目录记进本会话白名单 */
     rememberPicked: sharedHelpers.rememberPicked,
     rememberRoot: sharedHelpers.rememberRoot,
+    /**
+     * backup:restore 之后要回报「这次恢复清掉了哪几个执行路径」（v0.74.7）。
+     * 复核本体在 loadSettings() 里（恢复流程必然会走它），这里只读结论 ——
+     * 另起一次复核只会查到空结果，然后谎报「什么都没清」。
+     */
+    lastClearedExecPaths: () => lastExecPathsCleared,
     detectJmeter: () => sharedHelpers.detectJmeter(settings, saveSettings),
     jmeterVersionOf: sharedHelpers.jmeterVersionOf,
     /**

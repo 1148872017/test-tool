@@ -26,14 +26,47 @@ const PARAM_ORDER = { path: 0, query: 1, header: 2, cookie: 3 };
  */
 const MAX_SKIP_DETAIL = 8;
 
+/**
+ * 一次 $ref 展开最多允许访问多少个节点（v0.74.7 的 High）。
+ *
+ * 为什么需要它：resolveRefs 把 $ref 展开成**实体副本**，随后 inlineSchema 还要
+ * JSON.stringify 一遍。老实现只有 depth>12 和「同一个 ref 不重复走」两条限制，
+ * 但 YAML 的锚点/别名被 js-yaml 解析成共享引用后，展开时每一处都变成新副本 ——
+ * 一份 521 字节的文件就能把节点数推到百万级、主进程内存涨到 77MB 并继续指数增长。
+ *
+ * 为什么是 50000：拿本机正常导出的文档量过，最大的单个 schema 展开后约 3000 个节点，
+ * 50000 是十几倍余量；而炸弹撞到这个数只要几百 KB 的中间结果，
+ * 也就是说它一定能先撞墙，不会先把内存吃掉。
+ */
+const MAX_RESOLVE_NODES = 50000;
+
 function isObj(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
-/** 把 #/components/... 这类本地 $ref 就地展开（限深 + 防循环） */
-function resolveRefs(node, root, depth = 0, seen = new Set()) {
+/**
+ * 预算用尽：抛出去让上层（apis:sync / openapifile.parseFile）变成一句明确的失败。
+ * 不在这里返回半成品 —— 半展开的 schema 会被当成「文档就这样」写进库。
+ */
+function tooComplexError() {
+  const err = new Error(
+    '文档过于复杂：展开 $ref / 别名超过 ' + MAX_RESOLVE_NODES + ' 个节点，已中止。请让开发在 Apifox 里把 schema 拆小一点再导出'
+  );
+  err.code = 'DOC_TOO_COMPLEX';
+  return err;
+}
+
+/**
+ * 把 #/components/... 这类本地 $ref 就地展开（限深 + 防循环 + 限节点数）
+ *
+ * budget 在同一次展开的所有递归调用之间共享（默认每次调用新建一个），
+ * 所以「单个 schema 能炸多大」是有硬上限的。
+ */
+function resolveRefs(node, root, depth = 0, seen = new Set(), budget = { nodes: 0 }) {
+  budget.nodes += 1;
+  if (budget.nodes > MAX_RESOLVE_NODES) throw tooComplexError();
   if (depth > 12 || node === null || node === undefined) return node;
-  if (Array.isArray(node)) return node.map((n) => resolveRefs(n, root, depth + 1, seen));
+  if (Array.isArray(node)) return node.map((n) => resolveRefs(n, root, depth + 1, seen, budget));
   if (!isObj(node)) return node;
 
   if (typeof node.$ref === 'string') {
@@ -47,11 +80,11 @@ function resolveRefs(node, root, depth = 0, seen = new Set()) {
     if (target === undefined) return node;
     const next = new Set(seen);
     next.add(ref);
-    return resolveRefs(target, root, depth + 1, next);
+    return resolveRefs(target, root, depth + 1, next, budget);
   }
 
   const out = {};
-  for (const k of Object.keys(node)) out[k] = resolveRefs(node[k], root, depth + 1, seen);
+  for (const k of Object.keys(node)) out[k] = resolveRefs(node[k], root, depth + 1, seen, budget);
   return out;
 }
 
@@ -61,6 +94,8 @@ function inlineSchema(schema, root) {
   try {
     text = JSON.stringify(resolveRefs(schema, root), null, 2);
   } catch (e) {
+    // 超预算要往上抛（让整份文档明确失败）；其它异常（循环引用之类）仍然当「这块没内容」
+    if (e && e.code === 'DOC_TOO_COMPLEX') throw e;
     text = '';
   }
   if (!text) return '';
@@ -601,4 +636,4 @@ function parseOpenApi(doc) {
   };
 }
 
-module.exports = { parseOpenApi, apiKey, joinBase, buildUrl, diffApi, MAX_SCHEMA_CHARS, MAX_SKIP_DETAIL };
+module.exports = { parseOpenApi, apiKey, joinBase, buildUrl, diffApi, MAX_SCHEMA_CHARS, MAX_SKIP_DETAIL, MAX_RESOLVE_NODES };

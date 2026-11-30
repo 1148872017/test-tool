@@ -36,6 +36,8 @@ import {
   JAVA_DEFAULT_PACKAGES
 } from '../../shared/javaPackage';
 import { takeFlowHandoff } from '../features/flows/handoff';
+/** 元素名规则与「页面元素」页共用一份，避免「预览一个样、生成另一个样」 */
+import { elementIdentifier, elementNameIssue, isLegalIdentifier } from '../utils/playwrightSnippet';
 /** 只借类型：`import type` 编译期就被抹掉，不会在桩环境里多出一条 require */
 import type { CodegenHandoff } from '../features/codegen/handoff';
 
@@ -635,6 +637,24 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
   const filledElements = () => elements.filter((el) => String(el.name || '').trim());
 
   /**
+   * 元素名的即时校验（P1，和「页面元素」页同一套规则 —— 都来自 utils/playwrightSnippet）。
+   *
+   * 生成器已经会给不合法名字兜底（中文 → el1、重名 → login2）并回报 warnings，
+   * 但那是「事后通知」：用户在输入列就看见「这个名字会被改掉」，才来得及改。
+   * 下标与表格行号一致（1 起），所以 taken 里也按 `elementIdentifier` 的产出累积，
+   * 「和第 3 行重名」这种提示才指得准。
+   */
+  const elementNameIssues = (() => {
+    const taken: string[] = [];
+    return elements.map((el, i) => {
+      const raw = String(el.name || '').trim();
+      const issue = raw ? elementNameIssue(raw, i + 1, taken) : '';
+      taken.push(elementIdentifier(raw, i + 1));
+      return issue;
+    });
+  })();
+
+  /**
    * 「这个页面」的身份：优先用页面记录 id，没有就用「页面名|路径」。
    * 只用来记住「这套 POM 类本次会话生成过没有」，不进任何持久化数据。
    */
@@ -740,6 +760,32 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
     if (!pkg.ok) {
       toast(pkg.message, 'error');
       return;
+    }
+    /**
+     * 元素名兜底校验（P1，落盘前的最后一道）。
+     *
+     * 为什么在这一步拦：doSave 是**唯一会把代码写进用户工程**的地方。
+     * 名字不合法（中文/空格/数字开头）时生成器会自动改名成 el1/el2 —— 产物能编译，
+     * 但方法名和台账里那一行彻底对不上，事后没人查得出来是哪个框。
+     * 只拦「不合法」这一类；重名和历史遗留的大写开头不拦，那是会自动加后缀/改驼峰的，
+     * 产物能读，拦下来只是白添麻烦（预览那一路更不拦，warnings 会逐条说明改成了什么）。
+     */
+    if (kind === 'page') {
+      const bad = elements
+        .map((el, i) => ({ row: i + 1, name: String(el.name || '').trim() }))
+        .filter((x) => x.name && !isLegalIdentifier(x.name));
+      if (bad.length) {
+        const who = bad
+          .slice(0, 3)
+          .map((x) => `第 ${x.row} 行「${x.name}」`)
+          .join('、');
+        toast(
+          `有 ${bad.length} 个元素名不能当方法名（${who}${bad.length > 3 ? ' 等' : ''}）：` +
+            '改成字母/数字/下划线开头的名字再保存。否则生成出来的方法名会是 el1、el2，和台账里的元素对不上',
+          'error'
+        );
+        return;
+      }
     }
     setBusy(true);
     try {
@@ -1449,8 +1495,19 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
                               size="small"
                               value={el.name}
                               placeholder="usernameInput"
+                              // 不合法就地标红：和「页面元素」页同一条规则（isLegalIdentifier）
+                              status={!isLegalIdentifier(el.name) ? 'error' : undefined}
                               onChange={(e) => setElement(i, 'name', e.target.value)}
                             />
+                            {/* 会被自动改名的事必须写在这里，生成完再说就来不及改了 */}
+                            {elementNameIssues[i] ? (
+                              <div
+                                className="pe-el-name-hint"
+                                style={{ fontSize: 11, lineHeight: '15px', marginTop: 2, color: 'var(--warning)' }}
+                              >
+                                ⚠ {elementNameIssues[i]}
+                              </div>
+                            ) : null}
                           </td>
                           <td>
                             <Select
@@ -1511,7 +1568,7 @@ export default function CodegenPage({ onNavigate }: CodegenPageProps = {}) {
                             {mode === 'css' && looksLikeXPath(el.selector) ? (
                               <div
                                 className="pe-el-xpath-hint"
-                                style={{ fontSize: 11, lineHeight: '15px', marginTop: 2, color: '#d46b08' }}
+                                style={{ fontSize: 11, lineHeight: '15px', marginTop: 2, color: 'var(--warning)' }}
                               >
                                 ⚠ 看起来像 XPath，建议把定位方式改成 XPath
                               </div>

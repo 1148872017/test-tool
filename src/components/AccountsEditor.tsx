@@ -303,6 +303,8 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
                     size="small"
                     icon={<CopyOutlined />}
                     title="复制密码"
+                    /* title 只是鼠标悬停提示，读屏拿不到，必须另给中文 aria-label */
+                    aria-label={'复制「' + (r.username || r.name || '这个账号') + '」的密码'}
                     onClick={() => copyPassword(r.password)}
                   />
                 ) : (
@@ -330,7 +332,7 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
               <td>
                 {r.isDefault ? (
                   <Tooltip title="默认账号（一键启动时用这个）">
-                    <StarFilled style={{ color: '#f5a623' }} />
+                    <StarFilled style={{ color: 'var(--warning)' }} />
                   </Tooltip>
                 ) : (
                   <span className="muted">—</span>
@@ -351,7 +353,7 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
           <div className="account-card-head">
             <Checkbox checked={r.isDefault} onChange={() => setDefault(i)}>
               {r.isDefault ? (
-                <span style={{ color: '#f5a623' }}>
+                <span style={{ color: 'var(--warning)' }}>
                   <StarFilled /> 默认账号
                 </span>
               ) : (
@@ -363,6 +365,7 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
               size="small"
               danger
               icon={<DeleteOutlined />}
+              aria-label={'删除第 ' + (i + 1) + ' 个账号'}
               onClick={() => removeRow(i)}
             />
           </div>

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { InputNumber, Input, Button, Select, Space, Tag, Tooltip, Segmented, Modal, Alert } from 'antd';
 import {
   CopyOutlined,
@@ -48,6 +48,15 @@ const toPayloadFields = (list: Field[]) =>
   list.filter((f) => f.name.trim()).map((f) => ({ name: f.name, type: f.type, fixed: f.fixed }));
 
 /**
+ * 字段表的「指纹」：名字 / 类型 / 固定值全算进去。
+ *
+ * 只记名字不够 —— 把类型从「姓名」改成「手机号」名字没变，
+ * 但旧行里存的值已经不是这个类型的东西了，一样不能用。
+ */
+const fieldsSignature = (list: Field[]) =>
+  JSON.stringify(list.filter((f) => f.name.trim()).map((f) => [f.name.trim(), f.type, f.fixed]));
+
+/**
  * 造数预览行的 key。
  *
  * 生成结果没有业务主键，纯下标当 key 在「重新生成 / 行内容变了」时会让
@@ -78,6 +87,45 @@ export default function DataTool() {
   const [mode, setMode] = useState<'single' | 'multi'>('single');
   const [fields, setFields] = useState<Field[]>(DEFAULT_FIELDS);
   const [multiRows, setMultiRows] = useState<string[][]>([]);
+  /**
+   * 生成结果和「生成那一刻的字段表」的绑定：列名快照 + 字段指纹。
+   *
+   * multiRows 是**按位**排列的二维数组，它只跟「生成时的字段顺序」配得上一一对应。
+   * 导出（CSV 表头 / JSON key / 复制 TSV）要是拿当前字段名去配旧行，用户生成后
+   * 删掉中间一个字段就会整体错一位：手机号顶到「邮箱」那列下面，而且导出的文件
+   * 看起来完全正常 —— 这是最难被发现的一类错。
+   *
+   * 所以把列名跟行一起存下来，导出只认快照；字段一改（见下面的 effect）结果直接作废。
+   */
+  const [multiSnap, setMultiSnap] = useState<{ names: string[]; sig: string } | null>(null);
+
+  /**
+   * 写入多字段生成结果：行和字段快照必须一起写。
+   * 少写一个，导出就只能拿当前字段名现算表头 —— 那正是列错位的来源。
+   */
+  const putMultiRows = (nextRows: string[][], used: { name: string }[]) => {
+    setMultiSnap({ names: used.map((f) => f.name.trim()), sig: fieldsSignature(fields) });
+    setMultiRows(nextRows);
+  };
+
+  /**
+   * 字段一改，旧结果立刻作废（清空 + 提示，逼用户重新生成）。
+   *
+   * 为什么用 effect 盯 fields，而不是在 addField / setField 里逐个调：
+   * 能改字段的入口有好几个（增、删、改名、换类型、改固定值），漏一个就又能
+   * 导出一份错位文件；盯住 fields 这唯一源头，以后再加新的编辑方式也不会漏。
+   * 提示只会出现一次：清空后 multiSnap 变 null，这个 effect 直接返回。
+   *
+   * 为什么不「按 id 把那一列从旧行里抠掉」：值本来就是按那个字段生成的，
+   * 现场改行只是让数据和字段名看起来还配套，实际已经对不上了。
+   */
+  useEffect(() => {
+    if (!multiSnap) return;
+    if (multiSnap.sig === fieldsSignature(fields)) return;
+    setMultiSnap(null);
+    setMultiRows([]);
+    toast('字段已改，请重新生成', 'warning');
+  }, [fields, multiSnap]);
 
   /**
    * 字段名序号器（每个类型一个单调递增的计数器）。
@@ -149,6 +197,8 @@ export default function DataTool() {
       setLastExport({ file: res.file, count: res.count, bytes: res.bytes });
       setRows([]);
       setMultiRows([]);
+      // 行没了，快照也必须一起失效，否则后面会拿旧快照去配一份空表
+      setMultiSnap(null);
       toast(`已生成 ${res.count.toLocaleString()} 条 → ${res.file}`);
     } catch (e: any) {
       toast('生成失败：' + (e && e.message ? e.message : e), 'error');
@@ -180,10 +230,11 @@ export default function DataTool() {
           const t = TYPES.find((x) => x.value === f.type) || TYPES[0];
           return { fixed: f.fixed, fn: t.value === 'date' ? () => genDate(dateFrom, dateTo) : t.fn };
         });
-        setMultiRows(
+        putMultiRows(
           Array.from({ length: previewCount }, (_, i) =>
             resolved.map((r) => (r.fixed ? r.fixed : r.fn(i)))
-          )
+          ),
+          valid
         );
       }
 
@@ -216,8 +267,9 @@ export default function DataTool() {
         fn: t.value === 'date' ? () => genDate(dateFrom, dateTo) : t.fn
       };
     });
-    setMultiRows(
-      Array.from({ length: n }, (_, i) => resolved.map((r) => (r.fixed ? r.fixed : r.fn(i))))
+    putMultiRows(
+      Array.from({ length: n }, (_, i) => resolved.map((r) => (r.fixed ? r.fixed : r.fn(i)))),
+      valid
     );
   };
 
@@ -260,10 +312,17 @@ export default function DataTool() {
     );
   };
 
-  /** 当前模式下的有效字段名（导出用） */
+  /**
+   * 导出 / 预览用的列名。
+   *
+   * 有生成快照就（只）用快照，**绝不再拿当前 fields 现算**：旧行是按生成时的字段顺序
+   * 排的，表头一旦跟着字段编辑变，两边就对不成一列（见 multiNames 的注释）。
+   * 没生成过时退回当前字段名，只给空表格 / 列宽度提示这类不用对齐的地方看。
+   */
   const activeFieldNames = useMemo(
-    () => fields.filter((f) => f.name.trim()).map((f) => f.name.trim()),
-    [fields]
+    () =>
+      multiSnap ? multiSnap.names : fields.filter((f) => f.name.trim()).map((f) => f.name.trim()),
+    [multiSnap, fields]
   );
 
   const copyOne = async (v: string) => {
@@ -375,7 +434,7 @@ export default function DataTool() {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">测试数据</div>
+          <h1 className="page-title">测试数据</h1>
           <div className="page-desc">常用测试数据批量生成，本地计算，随机但格式合法</div>
         </div>
       </div>
@@ -664,7 +723,7 @@ export default function DataTool() {
                   alignItems: 'center',
                   gap: 10,
                   padding: '7px 14px',
-                  borderBottom: '1px solid #f5f6fb'
+                  borderBottom: '1px solid var(--line-faint)'
                 }}
               >
                 <span className="muted mono" style={{ width: 34, fontSize: 12 }}>

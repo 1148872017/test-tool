@@ -774,6 +774,122 @@ function runProbe(opts) {
     check('结构：electron/ 下没有裸 ipcMain.handle 注册', !/ipcMain\.handle\('/.test(electronSrc));
   }
 
+  /* ============================================================
+   * 8. 设置里的四个「会被真的执行」的路径（v0.74.7）
+   *
+   * 一条链：settings 白名单写值 → prepareLaunch / ipc-runner 拿去 spawn。
+   * 老实现写入零校验，而 settings 又是持久化的、backup:restore 之后还会重读 ——
+   * 一份被改过的备份就等于往下一台机器上植入后门。所以两头都验。
+   * ============================================================ */
+  {
+    const storeMod = require(path.join(proj, 'electron', 'store'));
+    const exeDir = path.join(tmp, 'exec-samples');
+    fs.mkdirSync(exeDir, { recursive: true });
+    // 合法样本：不依赖本机装没装 JMeter / Python / Maven
+    const jmeterBat = path.join(exeDir, 'jmeter.bat');
+    fs.writeFileSync(jmeterBat, '@echo off\r\n', 'utf8');
+    const mvnCmd = path.join(exeDir, 'mvn.cmd');
+    fs.writeFileSync(mvnCmd, '@echo off\r\n', 'utf8');
+    const pythonExe = path.join(exeDir, 'python.exe');
+    fs.writeFileSync(pythonExe, 'MZ', 'utf8');
+    const jdkDir = path.join(exeDir, 'jdk-17');
+    fs.mkdirSync(path.join(jdkDir, 'bin'), { recursive: true });
+    // 攻击样本：真实存在的「名字不对」的文件 / 目录
+    const evilExe = path.join(exeDir, 'evil.exe');
+    fs.writeFileSync(evilExe, 'MZ', 'utf8');
+    const mvnJar = path.join(exeDir, 'mvn.jar');
+    fs.writeFileSync(mvnJar, 'PK', 'utf8');
+
+    /* 8.1 写入侧：四个键各自最典型的坏值都必须整键拒绝，且真的没写进去 */
+    const cases = [
+      ['jmeterPath', 'C:\\Windows\\System32\\cmd.exe', 'EXEC_BAD_NAME', '系统 exe 当 JMeter 启动脚本'],
+      ['jmeterPath', evilExe, 'EXEC_BAD_NAME', '随便一个 exe 当 JMeter 启动脚本'],
+      ['jmeterPath', jmeterBat + ' & calc', 'BAD_PATH', '带 cmd 元字符'],
+      ['pythonPath', evilExe, 'EXEC_BAD_NAME', '随便一个 exe 当 Python'],
+      ['mvnPath', mvnJar, 'EXEC_BAD_NAME', '.jar 当 Maven 启动脚本'],
+      ['mvnPath', jdkDir, 'EXEC_NOT_A_FILE', '目录当 Maven 启动脚本'],
+      ['javaHome', pythonExe, 'EXEC_NOT_A_DIR', '文件当 JAVA_HOME'],
+      ['javaHome', path.join(exeDir, 'no-such-jdk'), 'EXEC_NOT_FOUND', '不存在的目录当 JAVA_HOME']
+    ];
+    for (const [key, value, wantCode, why] of cases) {
+      // 本机可能已经自动探测到合法值（jmeterPath 就是这样），所以比的是「改之前的值」
+      const before = (await call('settings:get'))[key];
+      const res = await call('settings:set', { [key]: value });
+      const rejected = (res && res.rejected) || [];
+      const hit = rejected.find((r) => r.key === key);
+      check(
+        '设置路径：' + why + ' → 拒绝该键（' + wantCode + '）',
+        !!hit && hit.code === wantCode && typeof hit.message === 'string' && hit.message.length > 6,
+        { rejected, key, value }
+      );
+      check('设置路径：' + why + ' → 没有偷偷写进 settings', (await call('settings:get'))[key] === before, {
+        before,
+        after: (await call('settings:get'))[key]
+      });
+    }
+
+    /* 8.2 正例：合法路径照常保存（防「一刀切拦死」） */
+    const goodRes = await call('settings:set', {
+      jmeterPath: jmeterBat,
+      pythonPath: pythonExe,
+      mvnPath: mvnCmd,
+      javaHome: jdkDir
+    });
+    check(
+      '设置路径：合法的四项都能存下来（不是只认 pickFile）',
+      goodRes.jmeterPath === jmeterBat &&
+        goodRes.pythonPath === pythonExe &&
+        goodRes.mvnPath === mvnCmd &&
+        goodRes.javaHome === jdkDir &&
+        !goodRes.rejected,
+      goodRes
+    );
+    const badMixed = await call('settings:set', { mvnPath: evilExe, closeAction: 'quit' });
+    check(
+      '设置路径：同一个 patch 里别的键照常生效（只拒那一个键）',
+      badMixed.closeAction === 'quit' && !!badMixed.rejected && badMixed.rejected.length === 1,
+      badMixed
+    );
+    await call('settings:set', { closeAction: 'tray' });
+
+    /* 8.3 恢复侧：一份被改过的备份，恢复完必须把这四项复核一遍 */
+    const tamperDir = path.join(tmp, 'tamper');
+    fs.mkdirSync(tamperDir, { recursive: true });
+    const savedSettings = storeMod.getMeta('settings', {}) || {};
+    storeMod.setMeta(
+      'settings',
+      Object.assign({}, savedSettings, {
+        jmeterPath: 'C:\\Windows\\System32\\cmd.exe',
+        pythonPath: 'C:\\Windows\\System32\\calc.exe',
+        // 这两项是合法的，恢复之后必须留着（复核不能连带清掉好值）
+        mvnPath: mvnCmd,
+        javaHome: jdkDir
+      })
+    );
+    storeMod.persist();
+    const tamperedDb = path.join(tamperDir, 'tampered.db');
+    storeMod.exportDbTo(tamperedDb);
+
+    const restored = await call('backup:restore', { file: tamperedDb });
+    const cleared = (restored && restored.execPathsCleared) || [];
+    check(
+      '恢复备份：把里面不合规的可执行路径清掉并回报清单',
+      !!(restored && restored.ok === true) && cleared.slice().sort().join(',') === 'jmeterPath,pythonPath',
+      { ok: restored && restored.ok, cleared, message: restored && restored.message }
+    );
+    const afterRestore = await call('settings:get');
+    check(
+      '恢复备份：清掉的值回落到「自动探测」（空串）',
+      afterRestore.jmeterPath === '' && afterRestore.pythonPath === '',
+      { jmeterPath: afterRestore.jmeterPath, pythonPath: afterRestore.pythonPath }
+    );
+    check(
+      '恢复备份：合规的路径原样保留（没被连带清掉）',
+      afterRestore.mvnPath === mvnCmd && afterRestore.javaHome === jdkDir,
+      { mvnPath: afterRestore.mvnPath, javaHome: afterRestore.javaHome }
+    );
+  }
+
   /* ---------------- 汇总 ---------------- */
   fs.rmSync(tmp, { recursive: true, force: true });
   const failed = results.filter((r) => !r.ok);

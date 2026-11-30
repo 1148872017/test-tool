@@ -605,22 +605,55 @@ export default function RecordDetail({
       toast('没有内容可复制', 'warning');
       return;
     }
-    await api.copy(String(text), secret);
+    // 走 IPC，preload 缺失 / 剪贴板被占用时会 reject：裸 await 会变成 unhandled rejection，
+    // 而后面那句 toast 照样报「已复制」—— 剪贴板空着，提示说复制好了
+    try {
+      await api.copy(String(text), secret);
+    } catch (e: any) {
+      toast('复制失败：' + (e && e.message ? e.message : e), 'error');
+      return;
+    }
     toast(label);
   };
 
-  /** 打开站点；浏览器不允许程序填表，那就顺手把密码放剪贴板 */
+  /**
+   * 打开站点；浏览器不允许程序填表，那就顺手把密码放剪贴板。
+   *
+   * 关键：**先看 api.openUrl 的返回值再决定要不要碰剪贴板**。
+   * 主进程 shell:open 只放行 http/https，其它（file:// / javascript:）直接回 false，
+   * 浏览器根本没起来。旧实现丢了回包，于是「已用浏览器打开，密码已复制」是双重谎报：
+   * 页面没开、密码却被写进了剪贴板（下一条复制就把它顶掉，用户还不知道密码去哪了）。
+   *
+   * 判定用 `=== false`（不是 `!res`）：mock / 旧主进程回 undefined，那是没回话，不是拒绝。
+   */
   const openInBrowser = async () => {
     const url = String(data.url || '').trim();
     if (!url) {
       toast('这条记录没有填地址', 'warning');
       return;
     }
-    await api.openUrl(url);
+    try {
+      const res = await api.openUrl(url);
+      if (res === false) {
+        const shown = url.length > 60 ? url.slice(0, 60) + '…' : url;
+        toast(`没打开：「${shown}」不是 http/https 网页地址 —— 程序只允许用浏览器打开网页`, 'warning');
+        return;
+      }
+    } catch (e: any) {
+      toast('打开失败：' + (e && e.message ? e.message : e), 'error');
+      return;
+    }
+
     try {
       const s = await api.settings();
       if (data.password && (!s || s.openCopyPassword !== false)) {
-        await api.copy(String(data.password), true);
+        try {
+          await api.copy(String(data.password), true);
+        } catch (e: any) {
+          // 页面开了、密码没写上：说清是哪一半失败，别让人以为密码已经在剪贴板里
+          toast('已用浏览器打开，但密码没复制成功：' + (e && e.message ? e.message : e), 'warning');
+          return;
+        }
         toast('已用浏览器打开，密码已复制 —— 切过去 Ctrl+V');
         return;
       }
@@ -628,6 +661,30 @@ export default function RecordDetail({
       /* 忽略设置读取失败 */
     }
     toast('已用浏览器打开');
+  };
+
+  /**
+   * 只打开、不碰剪贴板的外部入口（url 字段的链接、执行记录里的报告图标）。
+   *
+   * 为什么单独一个：这两处以前写的是 `onClick={() => api.openUrl(x)}` —— 直接把 promise
+   * 丢给 React，catch 都没有。主进程拒绝（非 http/https）会回 false，没人看；
+   * IPC 抛错就是一条 unhandled rejection，界面上什么都不说。
+   */
+  const openExternal = async (target: any) => {
+    const u = String(target || '').trim();
+    if (!u) {
+      toast('这个地址是空的', 'warning');
+      return;
+    }
+    try {
+      const res = await api.openUrl(u);
+      if (res === false) {
+        const shown = u.length > 60 ? u.slice(0, 60) + '…' : u;
+        toast(`没打开：「${shown}」不是 http/https 网页地址 —— 程序只允许用浏览器打开网页`, 'warning');
+      }
+    } catch (e: any) {
+      toast('打开失败：' + (e && e.message ? e.message : e), 'error');
+    }
   };
 
   /**
@@ -690,13 +747,26 @@ export default function RecordDetail({
         return (
           <Space size={2}>
             <span className="mono">{showSecret[f.key] ? raw : '••••••••'}</span>
+            {/*
+              图标按钮没有文字子节点，读屏只会念「按钮」。名字要说清**点下去发生什么**，
+              而且眼睛图标是二态的：不带上当前状态，用户不知道点完是显示还是隐藏。
+              字段名也带上 —— 详情里可能有好几个密码类字段，光「显示明文」分不清是哪个。
+            */}
             <Button
               type="text"
               size="small"
               icon={showSecret[f.key] ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+              aria-label={(showSecret[f.key] ? '隐藏' : '显示') + '「' + (f.label || '该字段') + '」明文'}
               onClick={() => setShowSecret((prev) => ({ ...prev, [f.key]: !prev[f.key] }))}
             />
-            <Button type="text" size="small" icon={<CopyOutlined />} onClick={() => copy(raw, true, '已复制，30 秒后自动清空剪贴板')} />
+            {/* 复制的是敏感值：把「30 秒后自动清空剪贴板」写进名字，别让人以为复制完就一直躺在剪贴板里 */}
+            <Button
+              type="text"
+              size="small"
+              icon={<CopyOutlined />}
+              aria-label={'复制「' + (f.label || '该字段') + '」到剪贴板（30 秒后自动清空）'}
+              onClick={() => copy(raw, true, '已复制，30 秒后自动清空剪贴板')}
+            />
           </Space>
         );
       case 'select': {
@@ -724,8 +794,16 @@ export default function RecordDetail({
       case 'url':
         return (
           <Space size={2}>
-            <a onClick={() => api.openUrl(raw)}>{raw}</a>
-            <Button type="text" size="small" icon={<CopyOutlined />} onClick={() => copy(raw, false, '地址已复制')} />
+            {/* 打开失败要有反馈：非 http/https 地址主进程会拒，别再吃掉返回值 */}
+            <a onClick={() => openExternal(raw)}>{raw}</a>
+            {/* 旁边就是个链接，图标按钮读成「按钮」的话根本不知道复制的是什么，名字里点明是地址 */}
+            <Button
+              type="text"
+              size="small"
+              icon={<CopyOutlined />}
+              aria-label="复制这个地址"
+              onClick={() => copy(raw, false, '地址已复制')}
+            />
           </Space>
         );
       case 'markdown':
@@ -797,7 +875,14 @@ export default function RecordDetail({
         return f.copyable ? (
           <Space size={2}>
             <span>{String(raw)}</span>
-            <Button type="text" size="small" icon={<CopyOutlined />} onClick={() => copy(String(raw), false, `${f.label}已复制`)} />
+            {/* 名字取字段名，跟复制成功后的提示语（`${f.label}已复制`）对齐，听到的和看到的是一回事 */}
+            <Button
+              type="text"
+              size="small"
+              icon={<CopyOutlined />}
+              aria-label={'复制「' + (f.label || '这个字段') + '」'}
+              onClick={() => copy(String(raw), false, `${f.label}已复制`)}
+            />
           </Space>
         ) : (
           <span>{String(raw)}</span>
@@ -1056,7 +1141,8 @@ export default function RecordDetail({
             cancelText="取消"
             onConfirm={remove}
           >
-            <Button size="small" danger icon={<DeleteOutlined />} title="移入回收站" loading={deleting} />
+            {/* title 只在悬停时出现，键盘用户 tab 到这里没有名字，所以再给一条 aria-label */}
+            <Button size="small" danger icon={<DeleteOutlined />} aria-label="移入回收站" title="移入回收站" loading={deleting} />
           </Popconfirm>
         </Space>
       }
@@ -1180,7 +1266,14 @@ export default function RecordDetail({
                       {line || r.title}
                     </span>
                     {r.data.report ? (
-                      <Button type="text" size="small" icon={<LinkOutlined />} title="打开报告" onClick={() => api.openUrl(String(r.data.report))} />
+                      <Button
+                        type="text"
+                        size="small"
+                        icon={<LinkOutlined />}
+                        aria-label="打开这次执行的报告"
+                        title="打开报告"
+                        onClick={() => openExternal(r.data.report)}
+                      />
                     ) : null}
                     <span className="run-at muted">{fmtTime(Number(at), true)}</span>
                   </div>
@@ -1284,6 +1377,7 @@ export default function RecordDetail({
                       type="text"
                       size="small"
                       icon={<CloseOutlined />}
+                      aria-label={'取消与「' + String(row.case_title || '这条用例') + '」的关联'}
                       title="取消关联"
                       onClick={(e) => {
                         // 这一行整体可点，× 必须拦住冒泡，否则「删关联」会顺带跳走一次

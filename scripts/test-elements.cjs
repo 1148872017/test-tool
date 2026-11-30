@@ -1047,6 +1047,58 @@ const findBrowserSelect = (tree) => panelNodes(tree).find((n) => n.props && n.pr
   check('bugA：面板拿到 onBrowserChange（面板里才有这个下拉）', /onBrowserChange=\{changeSniffBrowser\}/.test(src), 'panel missing onBrowserChange');
 }
 
+/* ============================================================
+ * 13. P1：元素名治理 —— 「预览/校验」的规则必须等于「真产物」的规则
+ * ============================================================
+ * 输入列校验和「快速识别」入库用 src/utils/playwrightSnippet.ts 的 elementIdentifier，
+ * 真产物来自 shared/codegen.js 的 elementIdentBase。两份实现是刻意的（一份 TS 给渲染层、
+ * 一份零依赖给主进程），但**规则必须逐字一致** —— 一漂用户就会看到
+ * 「预览说 login、生成出来是 框」或者「预览说会加 login2、生成里没有」。
+ * 这条守卫就盯这个。
+ */
+{
+  const snip = snippetMod;
+  const nameOf = (gen) => {
+    const m = /public Locator (\w+)\(\)/.exec(String((gen && gen.code) || ''));
+    return m ? m[1] : '(没生成)';
+  };
+  const SAMPLES = ['usernameInput', 'Login', 'login button', '用户名输入框', 'user-name', '2fa', '#u', '', 'class', '用户 a', 'submitBtn'];
+  const drift = [];
+  // 单元素页面 = 该名字永远在第 1 行，所以两边都按 index=1 算（行号语义下面单独验）
+  SAMPLES.forEach((name) => {
+    const expect = snip.elementIdentifier(name, 1);
+    const got = nameOf(cg.generate('playwright-java', { page: { name: 'p', url: '/p', elements: [{ name, selector: '#x' }] } }));
+    if (got !== expect) drift.push({ name, expect, got });
+  });
+  check('P1：elementIdentifier 与真产物逐字一致（' + SAMPLES.length + ' 例）', drift.length === 0, drift);
+
+  // 行号兜底：三个中文名 → el1 / el2 / el3（和校验提示里说的「elN」是同一个 N）
+  const cnPage = { name: 'p', url: '/p', elements: [{ name: '用户名', selector: '#1' }, { name: '密码', selector: '#2' }, { name: '按钮', selector: '#3' }] };
+  const cnNames = (String(cg.generate('playwright-java', { page: cnPage }).code || '').match(/public Locator (\w+)\(\)/g) || []).map(
+    (s) => s.slice('public Locator '.length, -2)
+  );
+  check('P1：纯中文名按行号兜底 el1/el2/el3，两边口径一致', cnNames.join(',') === 'el1,el2,el3', cnNames);
+  check(
+    'P1：行号兜底和提示文案对得上（第 3 行 → el3）',
+    snip.elementIdentifier('按钮', 3) === 'el3' && cnNames[2] === 'el3',
+    { tsIdent: snip.elementIdentifier('按钮', 3), gen: cnNames[2] }
+  );
+
+  check(
+    'P1：非法名提示说清「会改成什么」',
+    /生成时会改成 el1/.test(snip.elementNameIssue('用户名输入框', 1, [])),
+    snip.elementNameIssue('用户名输入框', 1, [])
+  );
+  check('P1：合法名一个提示都不给（不要满屏黄字）', snip.elementNameIssue('usernameInput', 1, []) === '', snip.elementNameIssue('usernameInput', 1, []));
+  check(
+    'P1：重名提示指到第几行',
+    /第 1 行重名/.test(snip.elementNameIssue('login', 2, ['login'])),
+    snip.elementNameIssue('login', 2, ['login'])
+  );
+  check('P1：关键字提示', /关键字/.test(snip.elementNameIssue('class', 1, [])), snip.elementNameIssue('class', 1, []));
+  check('P1：空名字也提示（空行会被生成器兜成 elN）', /el3/.test(snip.elementNameIssue('', 3, [])), snip.elementNameIssue('', 3, []));
+}
+
 /* ---------- 汇总 ---------- */
 const failed = results.filter((r) => !r.ok);
 const skipped = results.filter((r) => r.skipped);

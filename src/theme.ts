@@ -95,7 +95,18 @@ export function buildThemeConfig(primary: string, primaryText: string = primary)
       colorBorderSecondary: '#eef0f7',
       colorBgLayout: '#f4f5fa',
       controlHeight: 32,
-      fontSize: 13
+      fontSize: 13,
+      /*
+       * 关掉 antd 的动效（fade / zoom / slide 全由这几个 token 算出来）。
+       * 为什么在这里关而不是只靠 styles.css 的 @media (prefers-reduced-motion)：
+       * antd 的动效是 JS 里按 token 生成的内联过渡参数，CSS 的 media query 管不到；
+       * 加上「系统开了减少动效，antd 的弹窗照样淡入」这种体验在弱视/晕动症用户那里
+       * 是真难受，所以这里统一关掉。motion: false 管住开关，三个时长兜住漏网的。
+       */
+      motion: false,
+      motionDurationFast: '0.01ms',
+      motionDurationMid: '0.01ms',
+      motionDurationSlow: '0.01ms'
     },
     components: {
       Table: {

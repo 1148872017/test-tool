@@ -12,6 +12,7 @@
  */
 
 const fs = require('fs');
+const path = require('path');
 const yaml = require('js-yaml');
 const openapi = require('./openapi');
 
@@ -19,14 +20,47 @@ const openapi = require('./openapi');
 const MAX_SIZE = 40 * 1024 * 1024;
 
 /**
+ * 只认这三种扩展名（v0.74.7）。
+ *
+ * 老实现是「.yaml/.yml 走 YAML，其它全当 JSON，JSON 失败再拿 YAML 试一把」——
+ * 等于对任何文件都跑一遍 YAML 解析。而 YAML 能解析的东西远比 OpenAPI 多，
+ * 锚点/别名还会被展开成图，正是那个「521 字节 → 77MB」的入口。
+ * 用户手上就三种文件（Apifox 导出 .json，手写 .yaml/.yml），收窄没有副作用。
+ */
+const ALLOWED_EXT = ['.json', '.yaml', '.yml'];
+
+/**
+ * 解析前的别名数量预检（v0.74.7）。
+ *
+ * 数的是 YAML 的锚点 `&name` 和别名 `*name`。刻意带上前导分隔符
+ * （行首 / 空白 / `,` `[` `{`），这样描述里 markdown 的 `**加粗**`、`- '*.js'`
+ * 这类不会误判成别名 —— 假警报会让人直接忽略这个检查。
+ *
+ * 为什么是 500：正常导出里锚点只用来复用几个基础 schema，几十个已经算多；
+ * 而十来层嵌套别名就足够把展开量做成指数级。500 留了 10 倍余量，
+ * 又远低于「解析完才发现内存爆掉」的那个点。
+ */
+const MAX_YAML_ALIASES = 500;
+const ALIAS_TOKEN_RE = /(?:^|[\s,[{])[&*][A-Za-z_][\w-]*/gm;
+
+/**
  * 读文件并解析成对象。
  * @param {string} filePath
- * @returns {{ok: boolean, doc?: any, message?: string}}
+ * @returns {{ok: boolean, doc?: any, message?: string, code?: string}}
  */
 function loadFile(filePath) {
   const p = String(filePath || '').trim();
   if (!p) return { ok: false, message: '没给文件路径' };
   if (!fs.existsSync(p)) return { ok: false, message: '文件不存在' };
+
+  const ext = path.extname(p).toLowerCase();
+  if (ALLOWED_EXT.indexOf(ext) < 0) {
+    return {
+      ok: false,
+      code: 'BAD_FILE_EXT',
+      message: '只支持 OpenAPI 的 .json / .yaml / .yml 文件（当前是「' + (ext || '无扩展名') + '」）'
+    };
+  }
 
   let raw;
   try {
@@ -40,21 +74,33 @@ function loadFile(filePath) {
   // 去 BOM
   if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1);
 
-  const ext = String(p).toLowerCase().slice(String(p).lastIndexOf('.'));
-  const isYaml = ext === '.yaml' || ext === '.yml';
+  const isYaml = ext !== '.json';
+
+  /**
+   * 别名预检必须在 yaml.load **之前**：等到解析完再数就已经把内存吃掉了。
+   */
+  if (isYaml) {
+    const aliasCount = (raw.match(ALIAS_TOKEN_RE) || []).length;
+    if (aliasCount > MAX_YAML_ALIASES) {
+      return {
+        ok: false,
+        code: 'DOC_TOO_COMPLEX',
+        message:
+          'YAML 里的锚点/别名太多（' +
+          aliasCount +
+          ' 个，上限 ' +
+          MAX_YAML_ALIASES +
+          '），展开会吃掉大量内存，已拒绝。请让开发重新导出（别用 &/* 复用节点）'
+      };
+    }
+  }
 
   try {
-    if (isYaml) {
-      return { ok: true, doc: yaml.load(raw) };
-    }
+    if (isYaml) return { ok: true, doc: yaml.load(raw) };
     return { ok: true, doc: JSON.parse(raw) };
   } catch (e) {
-    try {
-      // 扩展名可能不对（.txt / 无扩展名）→ 再试 yaml
-      return { ok: true, doc: yaml.load(raw) };
-    } catch (e2) {
-      return { ok: false, message: '解析失败：' + (e2 && e2.message) };
-    }
+    // 不再「JSON 失败就当 YAML 再试一把」：扩展名决定解析器，错了就说清楚
+    return { ok: false, message: '解析失败：' + (e && e.message) };
   }
 }
 
@@ -90,7 +136,11 @@ function parseFile(filePath) {
   try {
     parsed = openapi.parseOpenApi(doc);
   } catch (e) {
-    return { ok: false, message: '解析失败：' + (e && e.message) };
+    /**
+     * code 原样带上去：DOC_TOO_COMPLEX（超预算）和「文档本身不对」是两回事，
+     * 界面要能给出不同的下一步（前者让开发拆小，后者让用户换文件）。
+     */
+    return { ok: false, message: '解析失败：' + (e && e.message), code: (e && e.code) || 'PARSE_FAILED' };
   }
   if (!parsed || !Array.isArray(parsed.items)) {
     return { ok: false, message: '解析结果为空' };

@@ -501,7 +501,7 @@ public class <%= className %>Page {
 
     // ===== 元素定位器 =====
 <% elements.forEach(function (el) { -%>
-    /** <%= el.desc || el.name %>（定位方式：<%= el.mode %>） */
+    /** <%= el.desc || el.name %><% if (el.origName) { %>（原元素名：<%= el.origName %>）<% } %>（定位方式：<%= el.mode %>） */
     public Locator <%= el.name %>() {
         return <%= el.locator %>;
     }
@@ -540,7 +540,7 @@ class <%= className %>Page:
 <% elements.forEach(function (el) { -%>
     @property
     def <%= el.name %>(self) -> Locator:
-        """<%= el.desc || el.name %>（定位方式：<%= el.mode %>）"""
+        """<%= el.desc || el.name %><% if (el.origName) { %>（原元素名：<%= el.origName %>）<% } %>（定位方式：<%= el.mode %>）"""
         return <%= el.locator %>
 
 <% }); -%>
@@ -1781,6 +1781,82 @@ function fieldsFromJson(jsonText) {
   }));
 }
 
+/* ============================================================
+ * 元素名 → 合法标识符 + 去重（P1 修复）
+ * ============================================================
+ * 以前 POM 里的元素名只走 camel()，两种输入都会产出**坏代码**，而且一句提示都没有：
+ *   · 「用户名输入框」→ camel 把中文当分隔符吃掉，只剩最后一个字「框」；
+ *   · 两个元素都叫 login（或 camel 之后撞上）→ Java 两个 `public Locator login()`
+ *     （方法重复定义，编译不过），Python 两个 `def login`（后者覆盖前者，
+ *     **第一个元素静默消失**）。
+ * 更要命的是 warnings 是空的：前端 doSave 会把这堆代码原样写进磁盘，同名覆盖还不弹确认。
+ *
+ * 现在的规则（**必须和 src/utils/playwrightSnippet.ts 的 elementIdentifier 逐字一致**：
+ * 那份是「快速识别」入库和输入框预览用的，这边是真产物。两边一漂，用户就会看到
+ * 「预览说 login、生成却是 框」或者「预览说要加后缀、生成里没有」）：
+ *   1. 非 ascii 一律当分隔符 → 驼峰；纯中文没有 ascii 可拼，按行号兜底 elN；
+ *   2. Java / Python 关键字补下划线（`class` → `class_`），否则 `def class(self)` 语法错；
+ *   3. 重名加后缀 login / login2 / login3…，**不覆盖**（覆盖就是静默丢元素）；
+ *   4. 每次改名都回报一条中文说明（warnings），原名留在方法注释里（el.origName）。
+ */
+const CODE_KEYWORDS = [
+  // Java
+  'abstract', 'assert', 'boolean', 'break', 'byte', 'case', 'catch', 'char', 'class', 'const',
+  'continue', 'default', 'do', 'double', 'else', 'enum', 'extends', 'final', 'finally', 'float',
+  'for', 'goto', 'if', 'implements', 'import', 'instanceof', 'int', 'interface', 'long', 'native',
+  'new', 'package', 'private', 'protected', 'public', 'return', 'short', 'static', 'strictfp',
+  'super', 'switch', 'synchronized', 'this', 'throw', 'throws', 'transient', 'try', 'void',
+  'volatile', 'while',
+  // Python
+  'and', 'as', 'def', 'del', 'elif', 'except', 'from', 'global', 'in', 'is', 'lambda',
+  'nonlocal', 'not', 'or', 'pass', 'raise', 'self', 'with', 'yield'
+];
+
+/**
+ * 一个元素名 → 基础标识符（还没去重）。
+ *
+ * @param {string} raw   台账里用户填的名字（可能是中文 / 空 / 带空格）
+ * @param {number} index 1 起的行号：纯中文拼不出 ascii 时用它兜底 elN
+ */
+function elementIdentBase(raw, index) {
+  const parts = String(raw === undefined || raw === null ? '' : raw)
+    .replace(/[^A-Za-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const ascii = parts
+    .map((p, i) => (i === 0 ? p[0].toLowerCase() + p.slice(1) : p[0].toUpperCase() + p.slice(1)))
+    .join('');
+  // 数字开头 / 纯符号 → 同样兜底 elN（`public Locator 2fa()` 编译不过）
+  if (!ascii || !/^[A-Za-z_]/.test(ascii)) return 'el' + index;
+  return CODE_KEYWORDS.indexOf(ascii) >= 0 ? ascii + '_' : ascii;
+}
+
+/**
+ * 一条改名说明：第几个 / 原名 / 为什么 / 改成什么，一句话说全。
+ *
+ * 为什么不合并成「有 N 个元素被改名」：用户要知道**是哪几个**。
+ * 生成的 el1/el2 到底对应页面上哪个框，合成一句之后就再也猜不出来了。
+ */
+function renameNote(rawName, rowNo, name, hit) {
+  // 名字本身是合法标识符时，唯一还要动它的理由就是「首字母大写 / 不是小驼峰」
+  const legal = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(rawName);
+  let why;
+  if (!rawName) why = '第 ' + rowNo + ' 个元素没填名字';
+  else if (hit.count > 1) why = '第 ' + rowNo + ' 个元素「' + rawName + '」和第 ' + hit.first + ' 个元素重名';
+  else if (CODE_KEYWORDS.indexOf(name.replace(/_$/, '')) >= 0) why = '第 ' + rowNo + ' 个元素「' + rawName + '」是 Java/Python 关键字';
+  else if (!legal) why = '第 ' + rowNo + ' 个元素「' + rawName + '」不能当标识符（中文/空格/符号/数字开头）';
+  else why = '第 ' + rowNo + ' 个元素「' + rawName + '」按小驼峰改写成 ' + name;
+  return (
+    why +
+    '：生成代码里的方法名用 ' +
+    name +
+    // 空名字没有「原名」可留，别的都要在注释里留一份，否则对不上台账
+    (rawName ? '，原名字留在方法注释里' : '') +
+    (hit.count > 1 ? '（不加后缀的话 Java 会「方法已定义」编译不过，Python 后一个会覆盖前一个）' : '')
+  );
+}
+
 /**
  * 生成代码。
  *
@@ -1957,14 +2033,46 @@ function generate(targetKey, input = {}) {
      * 好处：Java / Python 两套模板共用 shared/locatorModes.js 的同一份逻辑，
      * 前端表格里的实时预览也是这个函数 —— 预览和真生成不会说谎。
      */
-    const elements = (page.elements || []).map((el) => {
+    /**
+     * 元素名治理：先转成合法标识符，再按出现顺序去重（规则见 elementIdentBase）。
+     *
+     * 这里多做两件事：
+     *   · 记住「第几个元素先占了这个名字」—— 重名提示得说清和谁撞了，否则用户没法定位；
+     *   · 每次改名收进 elementNotes，最后并进 warnings。**不做静默改名**：
+     *     悄悄换掉方法名、代码里只剩 el1/el2，事后谁也对不上台账里的哪一行。
+     */
+    const owner = new Map(); // 最终方法名 → 是第几个元素占住的（重名提示要说清和谁撞了）
+    const elementNotes = [];
+    const elements = (page.elements || []).map((el, i) => {
       const mode = normalizeLocatorMode(el && el.mode);
       const selector = String((el && el.selector) || '');
+      const rawName = String((el && el.name) || '').trim();
+      const base = elementIdentBase(rawName, i + 1);
+      /**
+       * 重名不覆盖：login → login2 → login3。覆盖就等于静默丢元素。
+       *
+       * 为什么是 while 而不是「撞了就加个 2」：后缀本身也会撞上**后面元素自己起的名字**。
+       * 例如 [login, login, login2]：第二行被改成 login2，第三行本来就叫 login2 ——
+       * 一步到位的后缀会再造一对重名。循环挪到没人用过为止才是真的唯一。
+       */
+      let name = base;
+      let n = 1;
+      let withRow = 0;
+      while (owner.has(name)) {
+        withRow = withRow || owner.get(name);
+        n += 1;
+        name = base + n;
+      }
+      owner.set(name, i + 1);
+      const hit = { count: n, first: withRow || i + 1 };
+      if (name !== rawName) elementNotes.push(renameNote(rawName, i + 1, name, hit));
       return {
-        name: camel((el && el.name) || 'element'),
+        name,
         mode,
         selector,
         desc: String((el && el.desc) || ''),
+        // 改名后把原名带进方法注释，否则代码里只剩 el1/el2，用户认不出对应关系
+        origName: rawName && name !== rawName ? rawName : '',
         locator: previewLocatorCode(mode, selector, target.lang)
       };
     });
@@ -1989,7 +2097,9 @@ function generate(targetKey, input = {}) {
       // v0.72：按实际用到的类补 import（raw 可能用 AriaRole / PlaywrightAssertions 等）
       extraImports: collectPlaywrightImports(elements.map((el) => el.locator + ' ' + el.selector)),
       rawCrossLang,
-      rawCount: rawEls.length
+      rawCount: rawEls.length,
+      // 元素改名说明：在下面统一并进 warnings（模板不用它）
+      elementNotes
     };
   } else if (target.kind === 'model') {
     /**
@@ -2109,6 +2219,13 @@ function generate(targetKey, input = {}) {
    * 所以只做两件事：告诉用户 + 在产物里留一行显眼注释（见模板里 rawCrossLang）。
    */
   const warnings = [];
+  /**
+   * 元素改名说明先摆出来：它是「代码能出，但方法名不是你想要的那个」，
+   * 比下面 raw 那条更常见（中文元素名一抓一把），放前面用户先看到。
+   */
+  if (ctx && Array.isArray(ctx.elementNotes)) {
+    ctx.elementNotes.forEach((w) => warnings.push(w));
+  }
   if (ctx && ctx.rawCrossLang) {
     warnings.push(
       '这条页面里有 ' +

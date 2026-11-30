@@ -359,12 +359,14 @@ check('ReportPage 用例详情里有失败信息 + trace', /失败信息/.test(p
 
 check('StepsList 递归渲染子步骤', /<StepNode/.test(stepsSrc) && /depth=\{depth \+ 1\}/.test(stepsSrc), 'no recursion');
 check('StepsList 嵌套缩进按层级递增', /depth \* 18/.test(stepsSrc), 'no indent');
-check('StepsList 失败步骤有红色左条', /#e5534b/.test(stepsSrc), 'no red bar');
+// 颜色改成走 :root 令牌（原来是写死的 #e5534b / #7d8497 / #f5a623，对比度也不达标），
+// 断言跟着改成「认令牌」：这里要守的是「失败红、通过灰、慢步骤黄」这个语义，不是某个十六进制。
+check('StepsList 失败步骤有红色左条', /bar: 'var\(--danger\)'/.test(stepsSrc), 'no red bar');
 check('StepsList 失败步骤字体加粗', /fontWeight: m\.loud \? 600 : 400/.test(stepsSrc), 'not bold');
-check('StepsList 通过步骤用灰色 ✅', /mark: '✅'/.test(stepsSrc) && /#7d8497/.test(stepsSrc), 'no gray pass');
+check('StepsList 通过步骤用灰色 ✅', /mark: '✅'/.test(stepsSrc) && /color: 'var\(--muted\)'/.test(stepsSrc), 'no gray pass');
 check('StepsList 认不出的状态不画成通过', /mark: '❔'/.test(stepsSrc), 'unknown status shown as pass');
 check('StepsList 标题行带「N 个失败」', /个失败/.test(stepsSrc), 'no count');
-check('StepsList 步骤耗时超 1s 标黄', /step\.duration > 1000/.test(stepsSrc) && /#f5a623/.test(stepsSrc), 'no slow mark');
+check('StepsList 步骤耗时超 1s 标黄', /step\.duration > 1000/.test(stepsSrc) && /var\(--warning\)/.test(stepsSrc), 'no slow mark');
 check('StepsList 步骤附件缩进显示', /附件：/.test(stepsSrc), 'no attachment');
 check('StepsList 无步骤兜底文案', /这个用例没有记录步骤/.test(stepsSrc), 'no empty text');
 check('StepsList 无步骤时不渲染列表头', /if \(!list\.length\) \{/.test(stepsSrc), 'head renders when empty');

@@ -32,8 +32,33 @@ function register(deps) {
   handle('settings:set', async (e, patch) => {
     const settings = getSettings();
     const allowed = ['autoLockMinutes', 'clipboardClearSeconds', 'openCopyPassword', 'closeAction', 'workspaceDir', 'casesDir', 'jmxDir', 'jmeterPath', 'reportDir', 'allureDir', 'kbDir', 'notesDir', 'projectDir', 'javaHome', 'pythonPath', 'mvnPath', 'themeColor', 'bgImage', 'bgOpacity', 'bgTextMode', 'bgOverlay', 'bgOverlayColor', 'backupKeep'];
+
+    /**
+     * 四个「会被真的执行」的路径单独过一遍（v0.74.7 的 High）。
+     *
+     * 原来这一组和白名单里其它键一样，传什么就写什么 ——
+     * 渲染进程（或一份被改过的备份）写个 cmd.exe 进去，下次「启动 JMeter / 跑 Maven」
+     * 就是我们在替它执行。现在不合规的**整键拒绝、不写入**，
+     * 并把原因放进回执的 rejected 里（界面能照着提示「哪一项、为什么」）。
+     *
+     * 注意这里不是「必须来自 pickFile」：EnvCard 的 mvn 那个框是手输的，
+     * 用户填的合法路径照样要能存。判的是「存在 + 名字像它该有的样子」。
+     */
+    const execKeys = Object.keys(sharedHelpers.EXEC_SETTING_RULES);
+    const rejected = [];
+    for (const key of execKeys) {
+      if (!patch || patch[key] === undefined) continue;
+      const res = sharedHelpers.checkExecSetting(key, patch[key]);
+      if (!res.ok) {
+        rejected.push({ key, code: res.code, message: res.message });
+        continue;
+      }
+      // 存校验通过（trim 过）的值；空串 = 回自动探测，也是合法值
+      settings[key] = res.value;
+    }
+
     for (const key of allowed) {
-      if (patch && patch[key] !== undefined) settings[key] = patch[key];
+      if (patch && patch[key] !== undefined && execKeys.indexOf(key) < 0) settings[key] = patch[key];
     }
 
     /**
@@ -75,6 +100,11 @@ function register(deps) {
     const out = publicSettings();
     // 只有这次真的动了工作区才带 dirSync，前端据此决定 toast 文案
     if (dirSync) out.dirSync = dirSync;
+    /**
+     * 有键被拒时带回 [{key, code, message}]：
+     * 连 message 一起回，界面不用自己拼「哪一项为什么没存上」。
+     */
+    if (rejected.length) out.rejected = rejected;
     return out;
   });
 

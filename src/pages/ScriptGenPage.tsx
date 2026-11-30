@@ -966,7 +966,14 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
                             />
                           </td>
                           <td>
-                            <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => removeOp(i)} />
+                            <Button
+                              type="text"
+                              size="small"
+                              danger
+                              icon={<DeleteOutlined />}
+                              aria-label={'删除第 ' + (i + 1) + ' 个目标表'}
+                              onClick={() => removeOp(i)}
+                            />
                           </td>
                         </tr>
                       ))}
@@ -1030,7 +1037,14 @@ export default function ScriptGenPage({ onNavigate }: ScriptGenPageProps = {}) {
                           />
                         </td>
                         <td>
-                          <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => removePair(i)} />
+                          <Button
+                            type="text"
+                            size="small"
+                            danger
+                            icon={<DeleteOutlined />}
+                            aria-label={'删除第 ' + (i + 1) + ' 组替换规则'}
+                            onClick={() => removePair(i)}
+                          />
                         </td>
                       </tr>
                     ))}

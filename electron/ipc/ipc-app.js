@@ -15,25 +15,78 @@ const { TOOLS } = require('../../shared/collections');
 const { ipcWrap, fail } = require('./ipc-records');
 
 /**
- * 解锁失败节流（M4）。
+ * PIN 试错节流（M4；v0.74.7 收成三个通道共用的一处）。
  *
- * 原来的 app:unlock 可以无限次试：4 位 PIN 只有 1 万种，脚本一秒试几百次。
- * 现在的规则：
+ * 原来这套规则只挂在 app:unlock 上：4 位 PIN 只有 1 万种，
+ * 而 pin:set / pin:clear 校验的是**同一个 PIN**，又都在 pin: 前缀白名单里
+ * （锁定态也调得动）—— 脚本换个通道就能把 1 万种试完，节流等于没做。
+ * 现在 app:unlock / pin:set / pin:clear 三个入口都过 verifyPinGuarded：
  *   · 连续失败 5 次 → 锁定 30 秒（再失败翻倍，上限 5 分钟）；
- *   · 任何一次成功解锁 / 改密码 / 清密码 → 计数清零；
+ *   · **只有真的验过且不对**才记账（没填密码不是猜密码，不计）；
+ *   · 任何一次成功（解锁 / 改密 / 清密）→ 计数清零；
  *   · 锁定期间**不再做哈希校验**（省得不该花的 CPU，也让暴力试变慢）。
  *
  * 错误文案只说「密码不对」，不透露「差第几位」这类信息
  * —— 后者等于把搜索空间从 10^4 变成 4×10^3。
  */
-const UNLOCK_MAX_FAILS = 5;
-const UNLOCK_LOCK_BASE_MS = 30000;
-const UNLOCK_LOCK_MAX_MS = 5 * 60 * 1000;
-let unlockGuard = { fails: 0, lockedUntil: 0, lockMs: UNLOCK_LOCK_BASE_MS };
+const PIN_MAX_FAILS = 5;
+const PIN_LOCK_BASE_MS = 30000;
+const PIN_LOCK_MAX_MS = 5 * 60 * 1000;
+let pinGuard = { fails: 0, lockedUntil: 0, lockMs: PIN_LOCK_BASE_MS };
+
+/** 还在锁定窗口里就回一个能直接给界面的失败包；没锁定回 null */
+function pinLockedFail(now) {
+  if (pinGuard.lockedUntil <= now) return null;
+  const retryAfterMs = pinGuard.lockedUntil - now;
+  return fail('PIN_LOCKED', '尝试次数太多，请 ' + Math.ceil(retryAfterMs / 1000) + ' 秒后再试', {
+    hasPin: true,
+    retryAfterMs,
+    remaining: 0
+  });
+}
+
+/** 记一次「验过但不对」：够了就锁定，越试越久（30s → 60s → 120s，上限 5 分钟） */
+function pinFail(code, message, now) {
+  pinGuard.fails += 1;
+  if (pinGuard.fails >= PIN_MAX_FAILS) {
+    const over = pinGuard.fails - PIN_MAX_FAILS;
+    const lockMs = Math.min(PIN_LOCK_MAX_MS, PIN_LOCK_BASE_MS * Math.pow(2, Math.max(0, over)));
+    pinGuard.lockedUntil = now + lockMs;
+    pinGuard.lockMs = lockMs;
+    return fail('PIN_LOCKED', message + '。连续试错太多，已锁定 ' + Math.round(lockMs / 1000) + ' 秒', {
+      hasPin: true,
+      retryAfterMs: lockMs,
+      remaining: 0
+    });
+  }
+  return fail(code, message, { hasPin: true, remaining: PIN_MAX_FAILS - pinGuard.fails });
+}
 
 /** 清零节流计数（成功解锁 / 改密 / 清密都调用） */
-function resetUnlockGuard() {
-  unlockGuard = { fails: 0, lockedUntil: 0, lockMs: UNLOCK_LOCK_BASE_MS };
+function resetPinGuard() {
+  pinGuard = { fails: 0, lockedUntil: 0, lockMs: PIN_LOCK_BASE_MS };
+}
+
+/**
+ * 「验一次 PIN」的唯一入口：锁定检查 / 失败记账 / 成功清零三步都在这里，
+ * 三个通道只管决定「验哪个 pin、密码不对时说什么」。
+ *
+ * @param {unknown} pin 用户给的密码
+ * @param {{salt: string, hash: string}} stored 库里存的 PIN
+ * @param {string} wrongCode 密码不对时的 code（各通道语义不同：PIN_WRONG / PIN_OLD_WRONG）
+ * @param {string} wrongMessage 密码不对时的中文
+ * @returns {Promise<null | {ok: false, code: string, message: string}>} null = 验过了
+ */
+async function verifyPinGuarded(pin, stored, wrongCode, wrongMessage) {
+  const now = Date.now();
+  const locked = pinLockedFail(now);
+  if (locked) return locked;
+  // security.verifyPin 是异步的（M4：scrypt 不再卡主线程），必须 await
+  if (await security.verifyPin(pin, stored.salt, stored.hash)) {
+    resetPinGuard();
+    return null;
+  }
+  return pinFail(wrongCode, wrongMessage, now);
 }
 
 function register(deps) {
@@ -86,45 +139,15 @@ function register(deps) {
     const settings = getSettings();
     if (!settings.pin) {
       setLocked(false);
-      resetUnlockGuard();
+      resetPinGuard();
       return { ok: true, hasPin: false };
     }
 
-    const now = Date.now();
-    if (unlockGuard.lockedUntil > now) {
-      const retryAfterMs = unlockGuard.lockedUntil - now;
-      return fail('PIN_LOCKED', '尝试次数太多，请 ' + Math.ceil(retryAfterMs / 1000) + ' 秒后再试', {
-        hasPin: true,
-        retryAfterMs,
-        remaining: 0
-      });
-    }
-
-    // security.verifyPin 现在是异步的（M4：scrypt 不再卡主线程），必须 await
-    const ok = await security.verifyPin(pin, settings.pin.salt, settings.pin.hash);
-    if (ok) {
-      resetUnlockGuard();
-      setLocked(false);
-      return { ok: true, hasPin: true };
-    }
-
-    unlockGuard.fails += 1;
-    if (unlockGuard.fails >= UNLOCK_MAX_FAILS) {
-      // 越试越久：30s → 60s → 120s … 上限 5 分钟
-      const over = unlockGuard.fails - UNLOCK_MAX_FAILS;
-      const lockMs = Math.min(UNLOCK_LOCK_MAX_MS, UNLOCK_LOCK_BASE_MS * Math.pow(2, Math.max(0, over)));
-      unlockGuard.lockedUntil = now + lockMs;
-      unlockGuard.lockMs = lockMs;
-      return fail('PIN_LOCKED', '密码不对。连续试错太多，已锁定 ' + Math.round(lockMs / 1000) + ' 秒', {
-        hasPin: true,
-        retryAfterMs: lockMs,
-        remaining: 0
-      });
-    }
-    return fail('PIN_WRONG', '密码不对', {
-      hasPin: true,
-      remaining: UNLOCK_MAX_FAILS - unlockGuard.fails
-    });
+    // 锁定检查 / 失败记账 / 成功清零：全在 verifyPinGuarded 里，别再各写一份
+    const bad = await verifyPinGuarded(pin, settings.pin, 'PIN_WRONG', '密码不对');
+    if (bad) return bad;
+    setLocked(false);
+    return { ok: true, hasPin: true };
   }));
 
   handle('pin:set', ipcWrap(async (e, { oldPin, pin } = {}) => {
@@ -139,15 +162,19 @@ function register(deps) {
        */
       const old = String(oldPin === undefined || oldPin === null ? '' : oldPin);
       if (!old.trim()) return fail('PIN_OLD_REQUIRED', '请输入原密码', { hasPin: true });
-      const ok = await security.verifyPin(old, settings.pin.salt, settings.pin.hash);
-      if (!ok) return fail('PIN_OLD_WRONG', '原密码不对', { hasPin: true });
+      /**
+       * 改密码时验的也是这个 PIN，所以必须走同一个节流：
+       * 不记账的话「用 pin:set 反复试原密码」就是一条不用等的枚举通道。
+       */
+      const bad = await verifyPinGuarded(old, settings.pin, 'PIN_OLD_WRONG', '原密码不对');
+      if (bad) return bad;
     }
     // hashPin 也是异步的（scrypt 不下沉到主线程）
     settings.pin = await security.hashPin(pin);
     saveSettings();
     setLocked(false);
     // 合法改密 → 之前的试错计数清零
-    resetUnlockGuard();
+    resetPinGuard();
     return { ok: true, hasPin: true };
   }));
 
@@ -167,16 +194,19 @@ function register(deps) {
     const pin = String(raw === undefined || raw === null ? '' : raw);
 
     if (!settings.pin) {
-      resetUnlockGuard();
+      resetPinGuard();
       return { ok: true, hasPin: false };
     }
     if (!pin.trim()) return fail('PIN_REQUIRED', '请输入当前密码', { hasPin: true });
-    if (!(await security.verifyPin(pin, settings.pin.salt, settings.pin.hash))) {
-      return fail('PIN_WRONG', '密码不对', { hasPin: true });
-    }
+    /**
+     * 清密码同样在验这个 PIN —— 也走同一个节流。
+     * 这是原来最省事的一条枚举通道：锁定态能调、试错还不记账。
+     */
+    const bad = await verifyPinGuarded(pin, settings.pin, 'PIN_WRONG', '密码不对');
+    if (bad) return bad;
     settings.pin = null;
     saveSettings();
-    resetUnlockGuard();
+    resetPinGuard();
     return { ok: true, hasPin: false };
   }));
 }

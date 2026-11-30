@@ -493,7 +493,17 @@ check(
 );
 check('PageElementsEditor 空值时提示「（等待输入定位值）」', /'（等待输入定位值）'/.test(editorSrc), 'no waiting text');
 check('PageElementsEditor 有橙色 XPath 提示文案', /⚠ 看起来像 XPath，建议把定位方式改成 XPath/.test(editorSrc), 'no xpath hint');
-check('PageElementsEditor 的 XPath 提示是橙色', /const XPATH_HINT_STYLE[\s\S]{0,200}color: '#d46b08'/.test(editorSrc) && /className="pe-el-xpath-hint" style=\{XPATH_HINT_STYLE\}/.test(editorSrc), 'hint color');
+/*
+ * 这条原来断言的是硬编码 `#d46b08`（antd orange-7）。实测它白底只有 3.56:1，
+ * 小字号正文达不到 WCAG AA 的 4.5:1 —— 注释里却写着「4.6:1，比 #fa8c16 看得清」。
+ * 现在改成项目令牌 --warning（#a15c00）：警告底上 4.99:1、白底 5.19:1，两边都过。
+ * 断言跟着换，别让「写死一个不达标的色值」再被守卫背书。
+ */
+check(
+  'PageElementsEditor 的 XPath 提示走语义令牌 --warning（不再写死不达标的 #d46b08）',
+  /const XPATH_HINT_STYLE[\s\S]{0,900}color: 'var\(--warning\)'/.test(editorSrc) && /className="pe-el-xpath-hint" style=\{XPATH_HINT_STYLE\}/.test(editorSrc),
+  'hint color'
+);
 
 check('CodegenPage 元素表格也有定位方式下拉', /<Select[\s\S]{0,500}options=\{LOCATOR_MODE_GROUPS\}/.test(codegenSrc) && /定位方式<\/th>/.test(codegenSrc), 'no mode select in codegen page');
 check('CodegenPage 定位值 placeholder 也按 mode 变', /placeholder=\{LOCATOR_MODE_PLACEHOLDER\[mode\]\}/.test(codegenSrc), 'static placeholder');

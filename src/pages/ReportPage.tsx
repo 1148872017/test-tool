@@ -78,13 +78,18 @@ type FlakyItem = {
   flaky: boolean;
 };
 
-/** 状态 → 图标 + 颜色 */
+/**
+ * 状态 → 图标 + 颜色
+ *
+ * 颜色走 :root 令牌：原来写死的 #f5a623 白底只有 2.03:1、#8a90a2 3.19:1，
+ * 图标挂在这两色上，弱视用户基本看不见状态。换 --warning / --muted 后是 5.8 / 5.6:1。
+ */
 const statusMeta = (s: string) => {
-  if (s === 'passed') return { icon: <CheckCircleOutlined />, color: '#2e9e5b', label: '通过' };
-  if (s === 'failed') return { icon: <CloseCircleOutlined />, color: '#e5534b', label: '失败' };
-  if (s === 'broken') return { icon: <WarningOutlined />, color: '#f5a623', label: '异常' };
-  if (s === 'skipped') return { icon: <MinusCircleOutlined />, color: '#8a90a2', label: '跳过' };
-  return { icon: <MinusCircleOutlined />, color: '#8a90a2', label: s };
+  if (s === 'passed') return { icon: <CheckCircleOutlined />, color: 'var(--success)', label: '通过' };
+  if (s === 'failed') return { icon: <CloseCircleOutlined />, color: 'var(--danger)', label: '失败' };
+  if (s === 'broken') return { icon: <WarningOutlined />, color: 'var(--warning)', label: '异常' };
+  if (s === 'skipped') return { icon: <MinusCircleOutlined />, color: 'var(--muted)', label: '跳过' };
+  return { icon: <MinusCircleOutlined />, color: 'var(--muted)', label: s };
 };
 
 /** 毫秒 → 人类可读 */
@@ -662,19 +667,19 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
               <div className="report-stat-label">总数</div>
             </div>
             <div className="report-stat">
-              <div className="report-stat-value" style={{ color: '#2e9e5b' }}>
+              <div className="report-stat-value" style={{ color: 'var(--success)' }}>
                 {summary.passed}
               </div>
               <div className="report-stat-label">通过</div>
             </div>
             <div className="report-stat">
-              <div className="report-stat-value" style={{ color: '#e5534b' }}>
+              <div className="report-stat-value" style={{ color: 'var(--danger)' }}>
                 {summary.failed}
               </div>
               <div className="report-stat-label">失败</div>
             </div>
             <div className="report-stat">
-              <div className="report-stat-value" style={{ color: '#f5a623' }}>
+              <div className="report-stat-value" style={{ color: 'var(--warning)' }}>
                 {summary.broken}
               </div>
               <div className="report-stat-label">异常</div>
@@ -781,7 +786,9 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
                         }
                       }}
                     >
-                      <span className="report-test-toggle" style={{ flex: '0 0 auto', fontSize: 10, color: '#9aa0b4' }}>
+                      {/* 展开箭头原来 10px + #9aa0b4（2.61:1）：字太小、色太浅，
+                          归到 --fs-xs / --muted 这一档 */}
+                      <span className="report-test-toggle" style={{ flex: '0 0 auto', fontSize: 11, color: 'var(--muted)' }}>
                         {open ? <DownOutlined /> : <RightOutlined />}
                       </span>
                       <span className="report-test-icon" style={{ color: m.color }}>
@@ -798,7 +805,7 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
                               minWidth: 0,
                               maxWidth: 200,
                               fontSize: 12,
-                              color: '#c9372f',
+                              color: 'var(--danger)',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap'
@@ -858,15 +865,15 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
                         className="report-test-detail"
                         style={{
                           padding: '4px 14px 12px 34px',
-                          background: '#fbfbfd',
+                          background: 'var(--bg-subtle)',
                           borderBottom: '1px solid var(--line-faint)'
                         }}
                       >
                         <div className="report-detail-head" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <span className="report-detail-label" style={{ fontSize: 11.5, color: '#8a90a2' }}>
+                          <span className="report-detail-label" style={{ fontSize: 12, color: 'var(--muted)' }}>
                             用例详情
                           </span>
-                          <span className="report-detail-name" style={{ fontSize: 13, fontWeight: 600, color: '#3a4055' }}>
+                          <span className="report-detail-name" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-body)' }}>
                             {t.name}
                           </span>
                           <Tag
@@ -942,15 +949,15 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
 
                         {t.message || t.trace ? (
                           <div className="report-detail-fail" style={{ marginTop: 6 }}>
-                            <div className="report-detail-fail-title" style={{ fontSize: 12.5, fontWeight: 600, color: '#3a4055' }}>
+                            <div className="report-detail-fail-title" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-body)' }}>
                               失败信息
                             </div>
                             {t.message ? (
                               <div
                                 className="report-detail-msg"
                                 style={{
-                                  fontSize: 12.5,
-                                  color: '#c9372f',
+                                  fontSize: 13,
+                                  color: 'var(--danger)',
                                   whiteSpace: 'pre-wrap',
                                   wordBreak: 'break-all',
                                   margin: '4px 0'
@@ -1096,7 +1103,7 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
               <div
                 key={i}
                 style={{
-                  border: '1px solid #eceef5',
+                  border: '1px solid var(--line)',
                   borderRadius: 6,
                   padding: '8px 10px',
                   marginBottom: 8,
@@ -1114,11 +1121,11 @@ export default function ReportPage({ onNavigate }: { onNavigate?: OnNavigate } =
                   }
                 }}
               >
-                <div className="mono" style={{ fontSize: 12.5, color: '#3a4055' }}>
+                <div className="mono" style={{ fontSize: 13, color: 'var(--text-body)' }}>
                   {mm.fqcn || mm.className}
                   {mm.line ? <span className="muted"> : {mm.line}</span> : null}
                 </div>
-                <div className="muted mono" style={{ fontSize: 11.5, marginTop: 2, wordBreak: 'break-all' }}>
+                <div className="muted mono" style={{ fontSize: 12, marginTop: 2, wordBreak: 'break-all' }}>
                   {mm.file}
                 </div>
               </div>

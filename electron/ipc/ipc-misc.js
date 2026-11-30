@@ -133,7 +133,12 @@ function register(deps) {
       store.persist(); // 同步是个"大事"，立刻落盘，不等 400ms 防抖
       return { ok: true, file, doc: parsed.doc, stats, dup: parsed.stats.dup };
     } catch (err) {
-      return { ok: false, message: String((err && err.message) || err) };
+      /**
+       * code 也要透传（v0.74.7）：解析层现在会抛 DOC_TOO_COMPLEX（文档过于复杂/超预算），
+       * 只回 message 的话，同一个错误在这里和前端的 `openapi:parseFile` 是两种形状 ——
+       * 界面没法按类型给「让开发拆小 schema」这种下一步，只能又去读中文字符串。
+       */
+      return { ok: false, message: String((err && err.message) || err), code: (err && err.code) || 'SYNC_FAILED' };
     }
   });
 

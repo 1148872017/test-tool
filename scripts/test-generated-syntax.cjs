@@ -632,6 +632,42 @@ for (const t of codegen.listTargets()) {
   else checkPython('codegen/' + t.key, r.code);
 }
 
+/* ============================================================
+ * 一之补：元素名治理（P1）—— 中文名 / 重名 / 关键字的产物必须**真能编译**
+ * ============================================================
+ * 修复前这四个元素会生成：
+ *   Java   `public Locator 框()`、两个 `public Locator login()`（javac 直接报
+ *          「method login() is already defined in class」）
+ *   Python 两个 `def login`（后者覆盖前者，py_compile 过但第一个元素静默消失）
+ * 所以这里不只看字符串，直接丢给 javac / py_compile 判。
+ * 改完之后：el1 / login / login2 / class_ 四个不同方法，并且能过编译器。
+ */
+{
+  const NAMES = [
+    { name: '用户名输入框', mode: 'css', selector: '#u' },
+    { name: 'Login', mode: 'css', selector: '#a' },
+    { name: 'login', mode: 'css', selector: '#b' },
+    { name: 'class', mode: 'css', selector: '#c' }
+  ];
+  const page = { name: '登录页', url: '/login', elements: NAMES };
+
+  const java = codegen.generate('playwright-java', { page });
+  check('元素名治理：Java 能生成', java.ok, java.message);
+  if (java.ok) {
+    const names = (String(java.code).match(/public Locator (\w+)\(\)/g) || []).map((s) => s.slice('public Locator '.length, -2));
+    check('元素名治理：Java 四个元素四个不同方法（重名不再覆盖）', names.length === 4 && new Set(names).size === 4, names);
+    checkJavaFile('元素名治理', java.code);
+  }
+
+  const py = codegen.generate('playwright-python', { page });
+  check('元素名治理：Python 能生成', py.ok, py.message);
+  if (py.ok) {
+    const names = (String(py.code).match(/def (\w+)\(self\) -> Locator/g) || []).map((s) => s.slice(4, -17));
+    check('元素名治理：Python 四个元素四个不同方法（后者不再覆盖前者）', names.length === 4 && new Set(names).size === 4, names);
+    checkPython('元素名治理', py.code);
+  }
+}
+
 /* 多接口路径 */
 {
   const r = codegen.generate('java-restassured', {

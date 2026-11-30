@@ -339,10 +339,20 @@ async function main() {
     const cats = new Set(aa.API_ACTIONS.map((x) => x.category));
     return cats.size === 4 ? true : '分类 ' + cats.size + ' 个';
   });
-  await check('shared/collections.js 可 require，6 集合 + 8 工具', () => {
+  /**
+   * 工具数从 8 改成 9：v0.74.0 新增「测试配置」页（commit 7ff54ee）时 TOOLS 加了 `config`，
+   * 这条断言没跟着改，于是**从 v0.74.0 起 verify:asar 一直是红的**。
+   *
+   * 红的是「工具 9 个」这一行，而整条命令的语义是「安装包 = 当前源码」——
+   * 一个长期假红的发布闸门，比没有闸门更糟：它会训练人忽略它，真出问题时也一起被忽略。
+   * 现在对齐成 9，并在出错信息里带上实际 key，下次再加减工具能一眼看出差在哪。
+   */
+  await check('shared/collections.js 可 require，6 集合 + 9 工具', () => {
     const col = require(A('shared/collections.js'));
     if (col.COLLECTIONS.length !== 6) return '集合 ' + col.COLLECTIONS.length + ' 个';
-    if (col.TOOLS.length !== 8) return '工具 ' + col.TOOLS.length + ' 个';
+    if (col.TOOLS.length !== 9) {
+      return '工具 ' + col.TOOLS.length + ' 个：' + col.TOOLS.map((t) => t.key).join(',');
+    }
     return true;
   });
   await check('shared/apiFlowGen.js 可 require，并生成 Java 链路代码', () => {

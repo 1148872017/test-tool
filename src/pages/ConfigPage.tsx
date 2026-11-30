@@ -88,7 +88,16 @@ function readSiteAccounts(rec: any): SiteAccount[] {
 /** 可勾选的积木（必选的那块不允许取消） */
 const OPTIONAL_KEYS = CONFIG_BLOCKS.filter((b) => !b.required).map((b) => b.key);
 
-export default function ConfigPage() {
+/**
+ * @param version 平台版本号，写进生成物（config.yaml / testng.xml）的文件头。
+ *
+ * 为什么从外面传进来、不在这里写死：
+ *   原来这两处硬编码 `'0.74.0'`，而 package.json 早就不是 0.74.0 了 ——
+ *   用户生成出来的配置文件头一直写着「由 0.74.0 生成」，漂了六个版本没人发现，
+ *   因为它不影响任何逻辑，只影响人读。版本号只能有 package.json 一个事实源，
+ *   页面从 boot.version（主进程 app.getVersion() 读的就是它）拿。
+ */
+export default function ConfigPage({ version }: { version?: string } = {}) {
   /* ---------- 1. 勾选与填值 ---------- */
   const [picked, setPicked] = useState<string[]>(() => CONFIG_BLOCKS.filter((b) => b.required).map((b) => b.key));
   const [values, setValues] = useState<BlockValues>(() => {
@@ -157,8 +166,8 @@ export default function ConfigPage() {
   }, [picked, values]);
 
   const yamlResult = useMemo(
-    () => generateConfig({ blocks: pickedBlocks, toolVersion: '0.74.0' }),
-    [pickedBlocks]
+    () => generateConfig({ blocks: pickedBlocks, toolVersion: String(version || '') }),
+    [pickedBlocks, version]
   );
 
   /* ---------- 3. TestNG ---------- */
@@ -195,9 +204,9 @@ export default function ConfigPage() {
           { name: 'configFile', value: yamlResult.ok ? yamlResult.filename : 'config.yaml' }
         ],
         tests: selectedFqn.length ? [{ name: '全部用例', classes: selectedFqn }] : [],
-        toolVersion: '0.74.0'
+        toolVersion: String(version || '')
       }),
-    [suiteName, parallel, threadCount, allureListener, selectedFqn, values.env, yamlResult]
+    [suiteName, parallel, threadCount, allureListener, selectedFqn, values.env, yamlResult, version]
   );
 
   /* ---------- 4. 动作 ---------- */

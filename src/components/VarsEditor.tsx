@@ -184,6 +184,7 @@ export default function VarsEditor({ value, onChange, readOnly, sqlText }: Props
                   size="small"
                   danger
                   icon={<DeleteOutlined />}
+                  aria-label={'删除变量' + (r.key || r.name ? '「' + (r.key || r.name) + '」' : '第 ' + (i + 1) + ' 个')}
                   onClick={() => removeRow(i)}
                 />
               </td>

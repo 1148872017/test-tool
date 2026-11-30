@@ -48,7 +48,7 @@ export default function JsonTool() {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">JSON 转化</div>
+          <h1 className="page-title">JSON 转化</h1>
           <div className="page-desc">格式化、压缩、转义、合法性校验，不会上传任何内容</div>
         </div>
       </div>

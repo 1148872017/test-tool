@@ -361,6 +361,38 @@ async function domainChecks() {
     check('越界 ' + ch + ' → OUTSIDE_ROOT', rejected, threw ? String(threw.message) : r);
   }
 
+  /* ---- 4.3b data:openWorkspace：白名单内的**文件**也必须拒（openPath 对 exe 是执行）----
+   *
+   * v0.74.7 之前这条通道是全仓唯一的例外（只有 assertUnlocked，没有 assertPathIn），
+   * 而 shell.openPath 对 .exe/.bat/.lnk 是「执行」不是「打开」。
+   * 4.3 的表驱动只覆盖「越界」，这两条补的是「界内但根本不是目录」。
+   */
+  {
+    sharedHelpers.resetSessionRoots();
+    await call('kb:scan', { root: biz });
+    const fakeExe = path.join(biz, 'notepad.exe');
+    fs.writeFileSync(fakeExe, 'MZ', 'utf8');
+
+    const openedBefore = openedPaths.length;
+    const asExe = await call('data:openWorkspace', { dir: fakeExe });
+    check(
+      'openWorkspace：白名单内的 .exe 被拒（NOT_A_DIR），且没交给 shell.openPath',
+      !!(asExe && asExe.ok === false && asExe.code === 'NOT_A_DIR') && openedPaths.length === openedBefore,
+      asExe
+    );
+
+    const asDir = await call('data:openWorkspace', { dir: biz });
+    check(
+      'openWorkspace：真目录照常交给 shell.openPath（功能没被拦死）',
+      !!(asDir && asDir.ok === true) && openedPaths[openedPaths.length - 1] === biz,
+      asDir
+    );
+
+    const ghostDir = path.join(biz, 'not-exist-' + Date.now());
+    const ghost = await call('data:openWorkspace', { dir: ghostDir });
+    check('openWorkspace：不存在的目录 → NOT_A_DIR（不是崩、也不是假成功）', !!(ghost && ghost.ok === false && ghost.code === 'NOT_A_DIR'), ghost);
+  }
+
   /* ---- 4.4 空路径：给 BAD_PATH（不是越界，别混） ---- */
   sharedHelpers.resetSessionRoots();
   const emptyParse = await call('openapi:parseFile', { file: '' });

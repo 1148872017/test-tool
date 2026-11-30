@@ -335,6 +335,56 @@ const gen = (mode, sel, lang) => lm.previewLocatorCode(mode, sel, lang || 'java'
 }
 
 /* ============================================================
+ * 六、位置后缀的边界：CSS 类名里也有 .first / .last（P2 回归）
+ * ============================================================
+ * 事故：`page.locator(".first-item").click()` 里的 `.first` 是**选择器内容**，
+ * 老正则是整行无边界匹配，于是定位值被改写成 `.first-item|first`，
+ * 生成出来变成 `.locator(".first-item").first()` —— 和录制结果不是一个元素。
+ * 现在两道闸：先抹掉字符串字面量，再要求 `.first` 后面不是 `-`/单词字符。
+ */
+{
+  const SNIP = path.join(ROOT, 'src', 'utils', 'playwrightSnippet.ts');
+  const { code } = esbuild.transformSync(fs.readFileSync(SNIP, 'utf8'), {
+    loader: 'ts',
+    format: 'cjs',
+    target: 'node18',
+    charset: 'utf8'
+  });
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
+  const parse = mod.exports.parsePlaywrightSnippet;
+  const sel = (s) => {
+    const r = parse(s);
+    return r.rows.length ? r.rows[0].selector : '';
+  };
+
+  check('P2：.first-item 不被识别成 |first', sel('page.locator(".first-item").click();') === '.first-item', sel('page.locator(".first-item").click();'));
+  check('P2：.last-row 不被识别成 |last', sel('page.locator(".last-row").click();') === '.last-row', sel('page.locator(".last-row").click();'));
+  check(
+    'P2：选择器整体就叫 .first 时也不加 |first',
+    sel('page.locator(".first").click();') === '.first',
+    sel('page.locator(".first").click();')
+  );
+  check(
+    'P2：.firstChild 这种前缀相同的类名不误判',
+    sel('page.locator(".firstChild").click();') === '.firstChild',
+    sel('page.locator(".firstChild").click();')
+  );
+
+  // 真链式调用仍然要认（别为了修误判把功能一起关掉）
+  check('P2：.first() 仍然 → |first', sel('page.locator(".row").first().click();') === '.row|first', sel('page.locator(".row").first().click();'));
+  check('P2：.last() 仍然 → |last', sel('page.locator(".row").last().click();') === '.row|last', sel('page.locator(".row").last().click();'));
+  check('P2：Python 属性 .first（不带括号）仍然 → |first', sel('page.locator(".row").first.click()') === '.row|first', sel('page.locator(".row").first.click()'));
+
+  // 优先级不能变：nth 比 first/last 更具体，两个都在时只认 nth
+  check(
+    'P2：.nth(1) 与 .first() 同时出现时仍然是 nth 优先',
+    sel('page.locator(".row").nth(1).first().click();') === '.row|nth=1',
+    sel('page.locator(".row").nth(1).first().click();')
+  );
+}
+
+/* ============================================================
  * 说话
  * ============================================================ */
 console.log('');

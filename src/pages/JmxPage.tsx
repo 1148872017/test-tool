@@ -38,11 +38,13 @@ const PAGE_SIZE = 50;
  */
 type ScanSlot = { data: any; error: string; detail: string; at: number };
 
+/* 健康检查的图标颜色走 :root 令牌：原来写死 #f5a623（白底 2.03:1）、#3fbf7f（2.32:1），
+   健康状态本来就是「扫一眼看颜色」，不该用不达标的色 */
 const LEVEL_ICON: Record<string, any> = {
-  error: <CloseCircleOutlined style={{ color: '#e5534b' }} />,
-  warn: <WarningOutlined style={{ color: '#f5a623' }} />,
+  error: <CloseCircleOutlined style={{ color: 'var(--danger)' }} />,
+  warn: <WarningOutlined style={{ color: 'var(--warning)' }} />,
   info: <InfoCircleOutlined style={{ color: 'var(--text-3)' }} />,
-  ok: <CheckCircleOutlined style={{ color: '#3fbf7f' }} />
+  ok: <CheckCircleOutlined style={{ color: 'var(--success)' }} />
 };
 
 const LEVEL_TEXT: Record<string, string> = { error: '有问题', warn: '待完善', info: '提示', ok: '正常' };
@@ -809,7 +811,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
               </div>
             ))}
           </div>
-          <div style={{ color: '#8a90a2', fontSize: 12, lineHeight: 1.8 }}>
+          <div style={{ color: 'var(--muted)', fontSize: 12, lineHeight: 1.8 }}>
             会先在同目录生成 .bak 备份（自动保留最近 10 份，更旧的会清掉）。
             <br />
             只改上面列出的字段，其它内容（注释 / 缩进 / 其它元件）原样保留。
@@ -933,7 +935,14 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
       render: (_: any, f: any) => (
         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
           <Tooltip title="用 JMeter 打开编辑">
-            <Button type="text" size="small" icon={<PlayCircleOutlined />} onClick={() => openGui(f)} />
+            {/* 图标按钮必须有中文 aria-label：Tooltip 的 title 读屏读不到 */}
+            <Button
+              type="text"
+              size="small"
+              icon={<PlayCircleOutlined />}
+              aria-label={'用 JMeter 打开「' + f.file + '」'}
+              onClick={() => openGui(f)}
+            />
           </Tooltip>
         </div>
       )
@@ -969,7 +978,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">压测脚本</div>
+          <h1 className="page-title">压测脚本</h1>
           <div className="page-desc">
             只读索引 jmx（{data && data.root ? data.root : '未配置目录'}），解析线程组 / 采样器 / CSV / 断言；默认只读，局部编辑要显式展开 + 确认才写回
           </div>
@@ -1158,7 +1167,9 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
         title={
           detail ? (
             <div className="jmx-drawer-title">
-              <span>{detail.file}</span>
+              {/* 抽屉标题用 Drawer 自带的 title 槽位当 h2，不在正文里另起一个标题：
+                  页头是 h1、小节是 h3，中间这层由它补齐，标题层级不跳级。 */}
+              <h2>{detail.file}</h2>
               <Tag>JMeter {detail.jmeterVersion || '?'}</Tag>
             </div>
           ) : (
@@ -1213,7 +1224,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {/* 概览：一眼看清规模（数字都来自 jmx:detail 的 summary） */}
             <section className="jmx-section">
-              <h4>概览</h4>
+              <h3>概览</h3>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '4px 20px', fontSize: 13 }}>
                 <span>
                   <b style={{ fontSize: 16 }}>{summary.threadGroups}</b> 个线程组
@@ -1240,7 +1251,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
               展开后才出现输入框；保存前还要过一道 from → to 的确认框。
             */}
             <section className="jmx-section">
-              <h4>局部编辑（会写回文件）</h4>
+              <h3>局部编辑（会写回文件）</h3>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <Button size="small" icon={<EditOutlined />} onClick={() => setEditOpen((v) => !v)}>
                   {editOpen ? '收起编辑' : '展开编辑'}
@@ -1251,7 +1262,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
                   </span>
                 ) : null}
                 {editOpen && editChanges.length ? (
-                  <span style={{ fontSize: 12, color: '#b7791f' }}>已改 {editChanges.length} 项（未保存）</span>
+                  <span style={{ fontSize: 12, color: 'var(--warning)' }}>已改 {editChanges.length} 项（未保存）</span>
                 ) : null}
                 {editOpen ? (
                   <Button size="small" icon={<ReloadOutlined />} loading={infoLoading} onClick={reloadInfo} style={{ marginInlineStart: 'auto' }}>
@@ -1312,7 +1323,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
                                       height: 6,
                                       borderRadius: '50%',
                                       flex: '0 0 auto',
-                                      background: isTouched ? '#f5a623' : 'transparent'
+                                      background: isTouched ? 'var(--warning)' : 'transparent'
                                     }}
                                   />
                                   {/* 类型徽标：线程组 / 前置(setUp) / 后置(tearDown)，以前后两类根本不出现在这里 */}
@@ -1378,7 +1389,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
                                       height: 6,
                                       borderRadius: '50%',
                                       flex: '0 0 auto',
-                                      background: isTouched ? '#f5a623' : 'transparent'
+                                      background: isTouched ? 'var(--warning)' : 'transparent'
                                     }}
                                   />
                                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={String(a.name || '')}>
@@ -1460,7 +1471,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
                                 </div>
                               ) : null}
                               {editFail.code === 'WRITE_FAILED' ? (
-                                <div style={{ marginTop: 6, color: '#8a90a2' }}>
+                                <div style={{ marginTop: 6, color: 'var(--muted)' }}>
                                   请检查文件是否只读、是否被其它程序占用，以及该目录有没有写权限。
                                 </div>
                               ) : null}
@@ -1476,7 +1487,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {tgList.length ? (
               <section className="jmx-section">
-                <h4>线程组（{tgList.length}）</h4>
+                <h3>线程组（{tgList.length}）</h3>
                 <table className="jmx-table">
                   <thead>
                     <tr>
@@ -1508,7 +1519,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {samplerList.length ? (
               <section className="jmx-section">
-                <h4>采样器（{samplerList.length}）</h4>
+                <h3>采样器（{samplerList.length}）</h3>
                 <div className="jmx-samplers">
                   {samplerList.map((s: any, i: number) => {
                     const attachCount =
@@ -1547,7 +1558,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {configList.length ? (
               <section className="jmx-section">
-                <h4>配置元件（{configList.length}）</h4>
+                <h3>配置元件（{configList.length}）</h3>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   {configList.map((c: any, i: number) => (
                     <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
@@ -1565,7 +1576,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {varList.length ? (
               <section className="jmx-section">
-                <h4>变量（{varList.length}）</h4>
+                <h3>变量（{varList.length}）</h3>
                 <div className="jmx-placeholders">
                   {varList.map((p: string) => (
                     <Tag key={p} className="mono">
@@ -1581,7 +1592,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.defaults.length ? (
               <section className="jmx-section">
-                <h4>HTTP 请求默认值</h4>
+                <h3>HTTP 请求默认值</h3>
                 {detail.defaults.map((d: any, i: number) => (
                   <div className="jmx-kv" key={i}>
                     <span className="muted">domain</span>
@@ -1597,7 +1608,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.csvs.length ? (
               <section className="jmx-section">
-                <h4>CSV 数据源（{detail.csvs.length}）</h4>
+                <h3>CSV 数据源（{detail.csvs.length}）</h3>
                 {detail.csvs.map((c: any, i: number) => (
                   <div className="jmx-csv" key={i}>
                     <div className="jmx-csv-head">
@@ -1614,7 +1625,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.variables.length ? (
               <section className="jmx-section">
-                <h4>用户定义变量</h4>
+                <h3>用户定义变量</h3>
                 <table className="jmx-table">
                   <thead>
                     <tr>
@@ -1640,7 +1651,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.headers.length ? (
               <section className="jmx-section">
-                <h4>HTTP 信息头</h4>
+                <h3>HTTP 信息头</h3>
                 {detail.headers.map((h: any, i: number) => (
                   <div className="jmx-kv" key={i}>
                     {h.headers.map((x: any, j: number) => (
@@ -1656,7 +1667,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.responseAssertions.length || detail.durationAssertions.length || detail.beanShell.assert.length ? (
               <section className="jmx-section">
-                <h4>断言细节</h4>
+                <h3>断言细节</h3>
                 {detail.responseAssertions.map((a: any, i: number) => (
                   <div className="jmx-kv" key={'r' + i}>
                     <span className="muted">响应断言</span>
@@ -1682,7 +1693,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.syncTimers.length ? (
               <section className="jmx-section">
-                <h4>集合点（同步定时器）</h4>
+                <h3>集合点（同步定时器）</h3>
                 {detail.syncTimers.map((t: any, i: number) => (
                   <div className="jmx-kv" key={i}>
                     <span className="muted">集合人数</span>
@@ -1696,7 +1707,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
 
             {detail.listeners.length ? (
               <section className="jmx-section">
-                <h4>监听器（{detail.listeners.length}）</h4>
+                <h3>监听器（{detail.listeners.length}）</h3>
                 <div className="jmx-listeners">
                   {detail.listeners.map((l: any, i: number) => (
                     <div className={'jmx-listener' + (l.enabled ? '' : ' jmx-listener-off')} key={i}>
@@ -1727,7 +1738,7 @@ export default function JmxPage({ onNavigate }: JmxPageProps = {}) {
             */}
             {detail.health && detail.health.issues.length ? (
               <section className="jmx-section">
-                <h4>健康检查</h4>
+                <h3>健康检查</h3>
                 <div className="jmx-issues">
                   {detail.health.issues.map((i: any, idx: number) => (
                     <div className={`jmx-issue jmx-issue-${i.level}`} key={idx}>

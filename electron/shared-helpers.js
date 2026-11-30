@@ -638,6 +638,131 @@ function assertPathIn(target, extraRoots, settings) {
 }
 
 /**
+ * 会被**真的当可执行文件启动**的四个设置项（v0.74.7 的 High）。
+ *
+ * 为什么单独管这四个：
+ *   设置白名单里其它键最坏也就是样式不对，这四个值会被拿去 spawn ——
+ *   jmeterPath 走本文件的 prepareLaunch / spawnJmeter，
+ *   pythonPath / mvnPath / javaHome 在 ipc-runner.js、ipc-sniff.js 里拼成路径再执行。
+ *   而 settings 是持久化的（store 的 meta 表），backup:restore 之后还会被重新读回来：
+ *   一份被改过的备份 = 往下一台机器上植入后门，所以写入和恢复两头都要过这里。
+ *
+ * 口径按现有 UI 能录进来的形态定（不要求「必须来自 pickFile」，手输也得放行）：
+ *   - jmeterPath  EnvCard 的「选择…」筛的就是 bat/cmd/sh/exe，标准用法是指到
+ *                 bin\jmeter.bat；.jar 是引擎本体，直接 spawn 不起来，所以不收；
+ *   - pythonPath  EnvCard 的下拉只列探测到的 python.exe；
+ *   - mvnPath     EnvCard 既能手输也能选，筛选器含 cmd/bat/exe；
+ *   - javaHome    EnvCard 的下拉只列 JDK 安装目录（后面要拼 bin\java.exe）。
+ *   - 空串一律放行：它表示「不指定，走自动探测」，是合法状态（不是「清除」，清除也是它）。
+ */
+const EXEC_SETTING_RULES = {
+  jmeterPath: {
+    label: 'JMeter 启动脚本',
+    dir: false,
+    expect: '要指向 JMeter 的启动脚本（一般是 …\\apache-jmeter-x.y.z\\bin\\jmeter.bat）',
+    ok: (base) => /^jmeter[\w.-]*\.(?:bat|cmd|sh|exe)$/i.test(base)
+  },
+  pythonPath: {
+    label: 'Python 可执行文件',
+    dir: false,
+    expect: '要指向 python.exe（python3.exe / python3.11.exe 这类也行）',
+    ok: (base) => /^python[\w.-]*\.exe$/i.test(base)
+  },
+  mvnPath: {
+    label: 'Maven 启动脚本',
+    dir: false,
+    expect: '要指向 mvn.cmd / mvn.bat（Windows 上的 Maven 启动脚本）',
+    ok: (base) => /^mvn[\w.-]*\.(?:cmd|bat|exe)$/i.test(base)
+  },
+  javaHome: {
+    label: 'JAVA_HOME（JDK 目录）',
+    dir: true,
+    expect: '要指向 JDK 安装目录（里面还有一层 bin\\java.exe 的那个）',
+    ok: null
+  }
+};
+
+/**
+ * 校验一个「会被执行」的路径设置项。
+ *
+ * 为什么返回对象而不是抛异常：和 assertPathIn 同一个理由 ——
+ * 这些 handler 的返回约定是 `{ ok:false, message }`，
+ * 抛出去会被 Electron 包成 "Error invoking remote method"，用户看不懂。
+ *
+ * @param {string} key EXEC_SETTING_RULES 里的键
+ * @param {unknown} value 用户填的值（空串 = 自动探测，直接放行）
+ * @returns {{ok: true, value: string} | {ok: false, code: string, message: string}}
+ */
+function checkExecSetting(key, value) {
+  const rule = EXEC_SETTING_RULES[key];
+  const raw = String(value === undefined || value === null ? '' : value).trim();
+  if (!rule) return { ok: true, value: raw };
+  if (!raw) return { ok: true, value: '' };
+
+  // 会被 cmd.exe 解释的字符（& | % ! " …）：和 jmx 脚本路径共用同一套判定
+  const cmd = assertCommandPath(raw, rule.label);
+  if (!cmd.ok) return cmd;
+  const target = cmd.value;
+
+  let st = null;
+  try {
+    st = fs.statSync(target);
+  } catch (e) {
+    st = null;
+  }
+  if (!st) {
+    return {
+      ok: false,
+      code: 'EXEC_NOT_FOUND',
+      message: '「' + rule.label + '」指向的' + (rule.dir ? '目录' : '文件') + '不存在：' + target
+    };
+  }
+  if (rule.dir) {
+    if (!st.isDirectory()) {
+      return { ok: false, code: 'EXEC_NOT_A_DIR', message: '「' + rule.label + '」必须是目录，现在指到了文件：' + target };
+    }
+    return { ok: true, value: target };
+  }
+  if (!st.isFile()) {
+    return { ok: false, code: 'EXEC_NOT_A_FILE', message: '「' + rule.label + '」必须是文件，现在指到了目录：' + target };
+  }
+  const base = path.basename(target);
+  if (!rule.ok(base)) {
+    return { ok: false, code: 'EXEC_BAD_NAME', message: '「' + rule.label + '」的文件名不对（' + base + '）：' + rule.expect };
+  }
+  return { ok: true, value: target };
+}
+
+/**
+ * 从库里读回设置之后复核一遍这四个可执行路径（backup:restore 用）。
+ *
+ * 为什么恢复之后必须复核：
+ *   恢复是把**外来的 .db** 变成当前库，里面的 settings 一个字节都没校验过。
+ *   不通过的清空（回落到自动探测），并且一定留下日志 —— 这是事后唯一能解释
+ *   「怎么 JMeter 突然要重新配」的线索。
+ *
+ * @param {object} settings 活对象（原地改，和 loadSettings 之后的调用方式一致）
+ * @returns {string[]} 被清空的键
+ */
+function recheckExecSettings(settings) {
+  const cleared = [];
+  if (!settings || typeof settings !== 'object') return cleared;
+  for (const key of Object.keys(EXEC_SETTING_RULES)) {
+    const raw = settings[key];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const res = checkExecSetting(key, raw);
+    if (res.ok) {
+      settings[key] = res.value;
+      continue;
+    }
+    console.warn('[settings] 恢复的设置项 ' + key + ' 不合规，已清空：' + res.message);
+    settings[key] = '';
+    cleared.push(key);
+  }
+  return cleared;
+}
+
+/**
  * 皮肤背景图文件名白名单。
  *
  * **这是一个真实的路径穿越点**：settings.bgImage 被 path.join(skinDir(), bgImage)
@@ -679,5 +804,8 @@ module.exports = {
   settingsRoots,
   isPathAllowed,
   assertPathIn,
+  EXEC_SETTING_RULES,
+  checkExecSetting,
+  recheckExecSettings,
   safeSkinFileName
 };

@@ -4,7 +4,7 @@ import { PlusOutlined, DeleteOutlined } from '@ant-design/icons';
 import { LOCATOR_MODES, previewLocatorCode } from '../../shared/locatorModes';
 import api from '../api';
 import SniffPanel, { type SniffBrowser, type SniffPhase, type SniffTarget } from './SniffPanel';
-import { parsePlaywrightSnippet } from '../utils/playwrightSnippet';
+import { elementNameIssue, elementIdentifier, isLegalIdentifier, parsePlaywrightSnippet } from '../utils/playwrightSnippet';
 
 import {
   blankRow,
@@ -315,8 +315,26 @@ const XPATH_HINT_STYLE: React.CSSProperties = {
   fontSize: 11,
   lineHeight: '15px',
   marginTop: 2,
-  // antd 的 orange-7，白底对比度 4.6:1，比 #fa8c16 看得清
-  color: '#d46b08'
+  /*
+   * 走项目令牌 --warning（styles.css :root 里是 #a15c00），不用硬编码色值。
+   * 之前写死的是 antd orange-7 #d46b08，注释还夸它「白底 4.6:1」——实测只有 3.56:1，
+   * 小字号正文低于 WCAG AA 的 4.5:1，属于「注释写得挺好、指标其实不达标」的典型。
+   * --warning 在**警告底 --warning-soft(#fffbe6) 上**是 4.99:1、纯白底是 5.19:1，两边都过。
+   */
+  color: 'var(--warning)'
+};
+
+/**
+ * 元素名下方那行校验提示的样式（P1 修复）。
+ *
+ * 和 XPath 那条同样走 --warning：改名**不阻断**（生成器会自动兜底成 el1/login2，
+ * 产物是能编译的），所以用警告色而不是报错红 —— 只有「根本不合法」才在输入框上标红。
+ */
+const NAME_HINT_STYLE: React.CSSProperties = {
+  fontSize: 11,
+  lineHeight: '15px',
+  marginTop: 2,
+  color: 'var(--warning)'
 };
 
 /** 顶部工具条（「按顺序校验」）的排版；样式内联，不动 styles.css */
@@ -847,6 +865,29 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
 
   const filled = rows.filter((r) => r.name.trim()).length;
 
+  /**
+   * 元素名的即时校验（P1）。
+   *
+   * 为什么要在**输入列**就提示，而不是等生成/保存时再说：用户填「用户名输入框」时
+   * 完全看不出问题，等到生成的代码里出现 `public Locator el1()` 甚至两个同名方法，
+   * 已经离开这个界面了，回头也猜不到是哪一行的锅。
+   *
+   * 这里只提示、不改数据：名字由用户自己定，生成器负责兜底改名并回报 warnings。
+   * `taken` 按行序累积，用来指出「和第几行重名」——只拿生成器那份名单的话，
+   * 用户看不到行号，仍然对不上。
+   */
+  const nameIssues: string[] = [];
+  const takenIdents: string[] = [];
+  rows.forEach((r, i) => {
+    nameIssues.push(elementNameIssue(r.name, i + 1, takenIdents));
+    takenIdents.push(elementIdentifier(r.name, i + 1));
+  });
+  /** 有几个名字会走到「自动改名」这条路（输入框标红 + 底部汇总都用它） */
+  const renamedCount = rows.filter((r) => {
+    const s = String(r.name || '').trim();
+    return !!s && !isLegalIdentifier(s);
+  }).length;
+
   return (
     <div className="page-elements-editor">
       {/* 顶部工具条：按顺序逐行高亮（进度只在内存里） */}
@@ -905,8 +946,16 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
                     className="mono"
                     value={r.name}
                     placeholder="usernameInput"
+                    // 不合法就直接标红（antd 的 status 只改边框色，不动布局）
+                    status={!isLegalIdentifier(r.name) ? 'error' : undefined}
                     onChange={(e) => setRow(i, 'name', e.target.value)}
                   />
+                  {/* 名字问题必须常驻可见：藏进 tooltip 里等于没提示（生成出来才发现就晚了） */}
+                  {nameIssues[i] ? (
+                    <div className="pe-el-name-hint" style={NAME_HINT_STYLE}>
+                      ⚠ {nameIssues[i]}
+                    </div>
+                  ) : null}
                 </td>
                 <td>
                   <Select
@@ -1006,12 +1055,14 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
                   </Button>
                 </td>
                 <td style={{ textAlign: 'center' }}>
+                  {/* 只有图标：title 悬停才出，键盘/触屏没有名字，读屏只能念「按钮」 */}
                   <Button
                     type="text"
                     size="small"
                     danger
                     icon={<DeleteOutlined />}
                     onClick={() => removeRow(i)}
+                    aria-label={'删除第 ' + (i + 1) + ' 个元素'}
                     title="删除这行"
                   />
                 </td>
@@ -1028,6 +1079,12 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
         <span className="muted" style={{ fontSize: 12 }}>
           {filled ? `${filled} 个元素` : placeholder || '至少填一个'}
         </span>
+        {/* 汇总一句就够：具体哪一行有问题，行内已经标红并写明会改成什么 */}
+        {renamedCount ? (
+          <Tag color="orange" style={{ fontSize: 11 }}>
+            {renamedCount} 个名称会被自动改名
+          </Tag>
+        ) : null}
         <Tag style={{ fontSize: 11 }}>优先用语义化定位（Role / Label / Text），data-testid 垫底</Tag>
       </Space>
 

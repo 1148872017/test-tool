@@ -53,10 +53,17 @@ export default function PageShell({
     <div className={'pg' + (fill ? ' pg--fill' : '')}>
       <header className="pg-head">
         <div className="pg-head-main">
-          <div className="pg-title">
+          {/*
+            为什么标题是 <h1> 而不是 <div>：6 个集合页是用户停留最久的页面，
+            改造前它们一个标题标签都没有，读屏用户按标题跳转只能拿到空列表。
+            <h1> 自带 UA 的 margin: .67em 0，会把 .pg-head 撑高、标题下沉 ——
+            这一层由 styles.css 的 .pg-title { margin: 0 } 压掉（字号/行高/字重
+            .pg-title 本来就有，跟 .page-title 用同一套数）。
+          */}
+          <h1 className="pg-title">
             <span className="pg-title-text">{title}</span>
             {count !== undefined ? <span className="pg-count">{count} 条</span> : null}
-          </div>
+          </h1>
           {desc ? <div className="pg-desc">{desc}</div> : null}
         </div>
         {actions ? <div className="pg-actions">{actions}</div> : null}

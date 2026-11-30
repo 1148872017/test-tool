@@ -94,11 +94,16 @@ const PATH_PARAM_CHANNELS = [
   { channel: 'projects:reveal', param: 'file', guard: 'assertPathIn', note: '在文件管理器里选中（属 ipc-projects.js）' },
   { channel: 'backup:restore', param: 'file', guard: 'assertPathIn', note: '外来 .db 覆盖整库' },
   { channel: 'data:genFile', param: 'dir', guard: 'assertPathIn', note: '往 dir 写 csv/json' },
+  {
+    channel: 'data:openWorkspace',
+    param: 'dir',
+    guard: 'assertPathIn',
+    note: '只 shell.openPath，但 openPath 对 exe/lnk 是执行，所以既要过白名单也要是目录（ipc-records.js）'
+  },
 
   /* ---- 路径来自 dialog 或自带校验 ---- */
   { channel: 'update:install', param: 'file', guard: 'updater', note: 'updater.install 校验下载目录 + sha512' },
   { channel: 'links:forCase', param: 'filePath', guard: 'none', note: '只是关联键，不碰文件系统' },
-  { channel: 'data:openWorkspace', param: 'dir', guard: 'none', note: '只 shell.openPath，不读不写（ipc-records.js，另议）' },
   { channel: 'runner:run', param: 'file', guard: 'none', note: '按设计执行用户给的代码，路径守卫在这一层没有意义' }
 ];
 

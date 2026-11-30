@@ -431,7 +431,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">测试用例</div>
+          <h1 className="page-title">测试用例</h1>
           <div className="page-desc">
             只读索引：直接读你的 markdown（{data && data.root ? data.root : '未配置目录'}），不写回任何文件
           </div>
@@ -682,7 +682,9 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
         title={
           detail ? (
             <div className="case-drawer-title">
-              <span>{detail.item.title}</span>
+              {/* 抽屉标题占 h2 这一层：页头 h1 → 抽屉 h2 → 正文小节 h3，不跳级。
+                  字号/字重靠 styles.css 的 .case-drawer-title h2 从容器继承，视觉不变。 */}
+              <h2>{detail.item.title}</h2>
               <span className="case-drawer-tags">
                 {detail.item.risk ? <Tag color={riskTone(detail.item.risk)}>{detail.item.risk}</Tag> : null}
                 {detail.item.type ? <Tag>{detail.item.type}</Tag> : null}
@@ -739,7 +741,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
             {detail.item.pre.length ? (
               <section className="case-section">
-                <h4>前置</h4>
+                <h3>前置</h3>
                 <ul className="case-list">
                   {detail.item.pre.map((x, i) => (
                     <li key={i} style={{ marginLeft: (x.depth - 1) * 14 }}>
@@ -752,7 +754,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
             {detail.item.steps.length ? (
               <section className="case-section">
-                <h4>操作</h4>
+                <h3>操作</h3>
                 <ol className="case-list">
                   {detail.item.steps.map((x, i) => (
                     <li key={i}>{x.text}</li>
@@ -763,7 +765,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
             {detail.item.expects.length ? (
               <section className="case-section">
-                <h4>预期</h4>
+                <h3>预期</h3>
                 <ul className="case-list">
                   {detail.item.expects.map((x, i) => (
                     <li key={i} style={{ marginLeft: Math.max(0, (x.depth - 1) * 14) }}>
@@ -776,7 +778,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
             {detail.item.assertions.length ? (
               <section className="case-section">
-                <h4>三维断言迹</h4>
+                <h3>三维断言迹</h3>
                 <div className="assert-list">
                   {detail.item.assertions.map((a, i) => (
                     <div className="assert-row" key={i}>
@@ -792,7 +794,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
             {detail.item.notes.length ? (
               <section className="case-section">
-                <h4>备注</h4>
+                <h3>备注</h3>
                 <ul className="case-list">
                   {detail.item.notes.map((x, i) => (
                     <li key={i}>{x.text}</li>
@@ -803,7 +805,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
 
             {detail.item.checklist.length ? (
               <section className="case-section">
-                <h4>检查项</h4>
+                <h3>检查项</h3>
                 <ul className="case-list">
                   {detail.item.checklist.map((x, i) => (
                     <li key={i}>
@@ -816,7 +818,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
             ) : null}
 
             <section className="case-section">
-              <h4>关联接口{caseLinks.length ? ` (${caseLinks.length})` : ''}</h4>
+              <h3>关联接口{caseLinks.length ? ` (${caseLinks.length})` : ''}</h3>
               {caseLinks.length ? (
                 <div className="api-link-list">
                   {caseLinks.map((l: any) => {
@@ -825,7 +827,14 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
                       return (
                         <div className="api-link-row" key={l.id}>
                           <span className="api-link-stale">已失效（接口记录已删除）</span>
-                          <Button type="text" size="small" icon={<CloseOutlined />} title="清理" onClick={() => removeCaseLink(l)} />
+                          <Button
+                            type="text"
+                            size="small"
+                            icon={<CloseOutlined />}
+                            title="清理"
+                            aria-label="清理这条已失效的接口关联"
+                            onClick={() => removeCaseLink(l)}
+                          />
                         </div>
                       );
                     }
@@ -862,6 +871,7 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
                           size="small"
                           icon={<CloseOutlined />}
                           title="取消关联"
+                          aria-label={'取消与「' + (rec ? rec.title : '这条接口') + '」的关联'}
                           onClick={(e) => {
                             e.stopPropagation();
                             removeCaseLink(l);

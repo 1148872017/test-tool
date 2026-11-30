@@ -4,7 +4,7 @@ import zhCN from 'antd/locale/zh_CN';
 import api from './api';
 import { bindMessage } from './msg';
 import Sidebar from './components/Sidebar';
-import LockScreen from './components/LockScreen';
+import LockScreen, { type UnlockResult } from './components/LockScreen';
 import ErrorBoundary from './components/feedback/ErrorBoundary';
 import CollectionPage from './components/CollectionPage';
 import StateEmpty from './components/states/StateEmpty';
@@ -317,14 +317,27 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
     };
   }, [boot]);
 
-  const onUnlock = async (pin: string) => {
-    const res = await api.unlock(pin);
-    if (res && res.ok) {
-      setLocked(false);
-      lastActive.current = Date.now();
-      return true;
+  /**
+   * 解锁：**把后端回包原样透传**给锁屏页。
+   *
+   * 为什么不再压成 boolean：主进程已经分好了
+   *   PIN_WRONG  → { remaining }        还能试几次
+   *   PIN_LOCKED → { retryAfterMs }     还要等多少毫秒
+   * 压成 true/false 之后，锁屏页只能一律说「密码不对」，
+   * 用户看不到剩余次数、也看不到倒计时，只能瞎试到越锁越久。
+   * IPC 抛错也在这里收口（不往外抛未处理拒绝），换成同样形状的失败回包。
+   */
+  const onUnlock = async (pin: string): Promise<UnlockResult> => {
+    try {
+      const res = await api.unlock(pin);
+      if (res && res.ok) {
+        setLocked(false);
+        lastActive.current = Date.now();
+      }
+      return res || { ok: false, code: 'NO_RESULT', message: '主进程没有回包，重开一次程序试试' };
+    } catch (e: any) {
+      return { ok: false, code: 'IPC_FAIL', message: '解锁失败：' + (e && e.message ? e.message : e) };
     }
-    return false;
   };
 
   const doLock = async () => {
@@ -442,7 +455,9 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
     codescan: () => <CodeScanPage onNavigate={setRoute} />,
     scriptgen: () => <ScriptGenPage onNavigate={setRoute} />,
     report: () => <ReportPage onNavigate={setRoute} />,
-    config: () => <ConfigPage />,
+    // version 一路从 app:init 递下来：生成物文件头里的「由 X 生成」就是 package.json 那个号，
+    // 不让页面自己写死（以前 ConfigPage 写死 '0.74.0'，漂了六个版本没人发现）
+    config: () => <ConfigPage version={boot && boot.version} />,
     data: () => <DataTool />,
     json: () => <JsonTool />,
     toolbox: () => <Toolbox />

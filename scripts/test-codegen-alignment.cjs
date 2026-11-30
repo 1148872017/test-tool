@@ -834,6 +834,71 @@ async function linkChecks() {
 }
 
 /* ============================================================
+ * 七、元素名治理：中文名 / 重名 / 关键字 不许再产出坏代码（P1）
+ * ============================================================
+ * 修复前的实测输入（用户报的原始 case）：
+ *   [{name:'用户名输入框',selector:'#u'}, {name:'Login',selector:'#a'}, {name:'login',selector:'#b'}]
+ * Java 生成 `public Locator 框()` + 两个 `public Locator login()`（编译不过），
+ * Python 生成两个 `def login`（后者覆盖前者，第一个元素静默消失），
+ * 而且 warnings 是空数组 —— 前端 doSave 会直接把它写进磁盘。
+ */
+{
+  const ELS = [
+    { name: '用户名输入框', selector: '#u' },
+    { name: 'Login', selector: '#a' },
+    { name: 'login', selector: '#b' }
+  ];
+  const java = codegen.generate('playwright-java', { page: { name: 'login', url: '/login', elements: ELS } });
+  const py = codegen.generate('playwright-python', { page: { name: 'login', url: '/login', elements: ELS } });
+
+  const javaNames = (String(java.code || '').match(/public Locator (\w+)\(\)/g) || []).map((s) => s.slice('public Locator '.length, -2));
+  const pyNames = (String(py.code || '').match(/def (\w+)\(self\) -> Locator/g) || []).map((s) => s.slice(4, -17));
+
+  check('P1：中文名不再被 camel 削成一个字（Java）', javaNames[0] === 'el1', javaNames);
+  check('P1：Java 三个元素就是三个不同方法（重名不会被覆盖）', new Set(javaNames).size === 3, javaNames);
+  check('P1：Python 三个元素就是三个不同方法（后者不再覆盖前者）', new Set(pyNames).size === 3 && pyNames.length === 3, pyNames);
+  check('P1：重名自动加后缀 login / login2', javaNames[1] === 'login' && javaNames[2] === 'login2', javaNames);
+  check(
+    'P1：Java 与 Python 两个目标的方法名一致（同一份 elements 构造）',
+    javaNames.join(',') === pyNames.join(','),
+    { javaNames, pyNames }
+  );
+
+  /* 改名必须说清楚：每条都带行号 + 原名 + 改成什么（前端 warnings 通道直接展示） */
+  const warns = java.warnings || [];
+  check('P1：改名有 warnings 回报（不再静默）', warns.length === 3, warns);
+  check('P1：中文名那条说清了行号与原名', warns.some((w) => w.indexOf('第 1 个元素「用户名输入框」') >= 0 && w.indexOf('el1') >= 0), warns);
+  check('P1：重名那条指出和谁撞了', warns.some((w) => w.indexOf('第 3 个元素「login」和第 2 个元素重名') >= 0 && w.indexOf('login2') >= 0), warns);
+  check('P1：Python 目标给同一批 warnings', (py.warnings || []).length === warns.length, py.warnings);
+
+  /* 原名字必须留在注释里，否则代码里只剩 el1/el2，用户对不上台账 */
+  check('P1：被改名的元素把原名写进注释（Java）', String(java.code).indexOf('原元素名：用户名输入框') >= 0, 'no origName');
+  check('P1：被改名的元素把原名写进注释（Python）', String(py.code).indexOf('原元素名：用户名输入框') >= 0, 'no origName');
+
+  /* 关键字：`class` 不能直接当方法名（Java 编译不过 / Python 语法错） */
+  const kw = codegen.generate('playwright-java', { page: { name: 'kw', url: '/k', elements: [{ name: 'class', selector: '#c' }] } });
+  check('P1：关键字元素名补下划线（class → class_）', /public Locator class_\(\)/.test(String(kw.code)), String(kw.code).slice(0, 400));
+  check('P1：关键字改名也有警告', (kw.warnings || []).some((w) => w.indexOf('关键字') >= 0), kw.warnings);
+
+  /* 后缀本身也会撞上后面元素自己起的名字：[login, login, login2] */
+  const nest = codegen.generate('playwright-java', {
+    page: { name: 'n', url: '/n', elements: [{ name: 'login', selector: '#1' }, { name: 'login', selector: '#2' }, { name: 'login2', selector: '#3' }] }
+  });
+  const nestNames = (String(nest.code || '').match(/public Locator (\w+)\(\)/g) || []).map((s) => s.slice('public Locator '.length, -2));
+  check('P1：自动后缀撞上后面的原名字时也保持唯一（login/login/login2）', new Set(nestNames).size === 3 && nestNames.length === 3, nestNames);
+
+  /* 合法名字一个都不能动（不能为了修 bug 把正常路径改坏） */
+  const ok = codegen.generate('playwright-java', {
+    page: { name: 'ok', url: '/o', elements: [{ name: 'usernameInput', selector: '#u', desc: '用户名' }, { name: 'submitBtn', selector: '#s' }] }
+  });
+  check(
+    'P1：合法名字保持原样、不产生任何警告',
+    /public Locator usernameInput\(\)/.test(String(ok.code)) && /public Locator submitBtn\(\)/.test(String(ok.code)) && (ok.warnings || []).length === 0,
+    { warnings: ok.warnings, names: String(ok.code).match(/public Locator \w+\(\)/g) }
+  );
+}
+
+/* ============================================================
  * 说话
  * ============================================================ */
 function report() {

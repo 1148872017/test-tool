@@ -756,8 +756,18 @@ export default function CollectionPage({
           el.tagName === 'SELECT' ||
           el.isContentEditable);
 
+      /*
+        Ctrl/⌘+N 的两个豁免（静默数据丢失）：
+          1) 正在输入框里打字 —— 和下面 `/` 分支同一套 typing 判据，不能只对 `/` 生效；
+          2) 表单已经打开 —— openCreate() 会 setFormSeq(n+1)，配合 RecordForm 的
+             key={...formSeq} 触发强制重挂载，等于把用户填了一半（含编辑中的记录）
+             直接换成一张空白新增表单：无确认、无提示、不可撤销。
+        表单是单例，已打开就什么都不做，别"再开一个新增"。
+        preventDefault 仍然先做：输入框里按 Ctrl+N 也不该让 Electron 新开窗口。
+      */
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
+        if (typing || formOpen) return;
         openCreate();
         return;
       }
@@ -772,7 +782,8 @@ export default function CollectionPage({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [detail]);
+    // formOpen 进依赖：Ctrl+N 的「表单已打开就跳过」判断要读到最新的值
+  }, [detail, formOpen]);
 
   /** cURL 解析完成 → 关弹窗，用解析结果预填表单 */
   const onCurlImport = (parsed: any) => {
@@ -966,7 +977,17 @@ export default function CollectionPage({
       toast('没有内容可复制', 'warning');
       return;
     }
-    await api.copy(String(text), secret);
+    /*
+      复制也必须 catch：api.copy 走 IPC，preload 缺失、剪贴板被别的进程占住时会 reject。
+      原来裸 await → unhandled rejection，而且下面那句 toast 照样报"已复制"：
+      剪贴板是空的，提示说复制好了。
+    */
+    try {
+      await api.copy(String(text), secret);
+    } catch (e: any) {
+      toast('复制失败：' + (e && e.message ? e.message : e), 'error');
+      return;
+    }
     toast(label);
   };
 
@@ -1006,6 +1027,34 @@ export default function CollectionPage({
   };
 
   /**
+   * 调主进程打开外部地址，**把返回值当结论**。
+   *
+   * 为什么不能丢返回值：主进程 shell:open 对非 http/https 的地址（file:// / javascript: 等）
+   * 直接 `return false` —— 浏览器根本没起来。旧代码把回包丢了，于是地址填
+   * `file:///C:/Windows/` 时界面弹「已用浏览器打开」，紧接着还把密码写进剪贴板说
+   * 「已打开，密码已复制」：用户手里攥着密码，屏幕上却没有那个页面。
+   *
+   * 判定写 `=== false` 而不是 `!res`：mock / 尚未升级的主进程回 undefined，
+   * 那叫「没回话」，不叫「被拒绝」，不能反过来报假失败。
+   */
+  const openExternal = async (url: string): Promise<{ ok: boolean; reason: string }> => {
+    try {
+      const res = await api.openUrl(url);
+      if (res === false) {
+        // 地址太长就截断，别让 toast 被一条 file:// 长路径撑爆
+        const shown = url.length > 60 ? url.slice(0, 60) + '…' : url;
+        return {
+          ok: false,
+          reason: `没打开：「${shown}」不是 http/https 网页地址 —— 程序只允许用浏览器打开网页`
+        };
+      }
+      return { ok: true, reason: '' };
+    } catch (e: any) {
+      return { ok: false, reason: '打开失败：' + (e && e.message ? e.message : e) };
+    }
+  };
+
+  /**
    * 用系统默认浏览器打开。
    * 浏览器不允许外部程序往页面里打字，所以这里退一步：
    * 打开的同时把密码复制到剪贴板，切过去 Ctrl+V 就行。
@@ -1027,12 +1076,9 @@ export default function CollectionPage({
 
     // 没有账号：只打开
     if (!accounts.length) {
-      try {
-        await api.openUrl(url);
-        toast('已用浏览器打开（这个站点还没记账号）');
-      } catch (e: any) {
-        toast('打开失败：' + (e && e.message ? e.message : e), 'error');
-      }
+      const opened = await openExternal(url);
+      if (!opened.ok) toast(opened.reason, 'warning');
+      else toast('已用浏览器打开（这个站点还没记账号）');
       return;
     }
 
@@ -1046,15 +1092,25 @@ export default function CollectionPage({
       if (!target) return; // 用户取消
     }
 
-    try {
-      await api.openUrl(url);
-    } catch (e: any) {
-      toast('打开失败：' + (e && e.message ? e.message : e), 'error');
+    const opened = await openExternal(url);
+    if (!opened.ok) {
+      /*
+        没打开就到此为止：**绝对不要**接着复制密码。
+        「已打开，密码已复制」这句里最坏的是前半句 —— 它让人以为站点开好了，
+        于是去别处找那个标签页；而剪贴板里躺着的密码已经被下一条复制覆盖掉。
+      */
+      toast(opened.reason, 'warning');
       return;
     }
 
     if (target.password && openCopy) {
-      await api.copy(target.password, true);
+      try {
+        await api.copy(target.password, true);
+      } catch (e: any) {
+        // 页面确实开了，只是剪贴板没写上：说清是哪一半失败，别让人以为密码在里面
+        toast('已用浏览器打开，但密码没复制成功：' + (e && e.message ? e.message : e), 'warning');
+        return;
+      }
       const who = target.label || target.account || '账号';
       toast(`已打开，${who} 的密码已复制 —— 切过去 Ctrl+V`);
     } else {
@@ -1190,6 +1246,12 @@ export default function CollectionPage({
                 className="title-report-link"
                 role="button"
                 aria-label="查看关联报告"
+                /*
+                  光有 role="button" 没有 tabIndex 是**虚假语义**：屏幕阅读器会说
+                  「这是个按钮」，键盘却永远停不到它上面（行本身可点，所以它只剩鼠标一条路）。
+                  补 tabIndex + Enter/Space 才配得上这个 role。
+                */
+                tabIndex={0}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -1203,13 +1265,38 @@ export default function CollectionPage({
                   e.stopPropagation();
                   openLinkedReport(r);
                 }}
+                onKeyDown={(e) => {
+                  /*
+                    只吞 Enter/Space：它们要开报告，冒泡到行的 onKeyDown 会顺手把详情也打开。
+                    其余键（尤其 Esc）照常冒泡，别挡住全局「Esc 关详情」。
+                  */
+                  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') e.stopPropagation();
+                  activateOnEnterSpace(e, () => openLinkedReport(r));
+                }}
               >
                 <FileTextOutlined />
               </span>
             </Tooltip>
           ) : null}
           {(r.tags || []).map((t: string) => (
-            <Tag key={t} style={{ fontSize: 11, marginInlineEnd: 0 }}>
+            /*
+              标签必须有宽度上限：父级 .title-cell 是 flex + min-width:0，overflow:hidden 只写在
+              `.t` 那一层 —— Tag 自身不限宽，长标签 / 多标签会顶出名称列、压到相邻列上。
+              行内样式而不是新类名：styles.css 不归本文件改（同 activateOnEnterSpace 的理由）。
+            */
+            <Tag
+              key={t}
+              title={t}
+              style={{
+                fontSize: 11,
+                marginInlineEnd: 0,
+                maxWidth: 120,
+                flex: '0 1 auto',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap'
+              }}
+            >
               {t}
             </Tag>
           ))}
@@ -1237,20 +1324,34 @@ export default function CollectionPage({
       width: pct(1.1),
       render: (_: any, r: any) => (
         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
+          {/*
+            这一排全是纯图标按钮：title 只在鼠标悬停时才出现，触屏和键盘用户拿不到，
+            所以每个都要有自己的中文 aria-label（title 保留，两回事不冲突）。
+            名字里点明「这条记录」——表格里每一行都是同一套按钮，读屏连读时要能听出作用对象。
+          */}
           {opensInBrowser ? (
             <Button
               type="text"
               size="small"
               icon={<GlobalOutlined />}
+              aria-label="用默认浏览器打开这条记录"
               title="用默认浏览器打开"
               onClick={() => openSite(r)}
             />
           ) : null}
-          <Button type="text" size="small" icon={<CopyOutlined />} title="复制" onClick={() => quickCopy(r)} />
+          <Button
+            type="text"
+            size="small"
+            icon={<CopyOutlined />}
+            aria-label="复制这条记录"
+            title="复制"
+            onClick={() => quickCopy(r)}
+          />
           <Button
             type="text"
             size="small"
             icon={<EditOutlined />}
+            aria-label="编辑这条记录"
             title="编辑"
             onClick={() => {
               setFormRecord(r);
@@ -1265,7 +1366,7 @@ export default function CollectionPage({
             cancelText="取消"
             onConfirm={() => remove(r)}
           >
-            <Button type="text" size="small" danger icon={<DeleteOutlined />} title="移入回收站" />
+            <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="移入回收站" title="移入回收站" />
           </Popconfirm>
         </div>
       )
@@ -1308,6 +1409,7 @@ export default function CollectionPage({
               size="small"
               className="pg-aside-toggle"
               icon={asideOpen ? <MenuFoldOutlined /> : <MenuUnfoldOutlined />}
+              aria-label={asideOpen ? '收起标签栏' : '展开标签栏'}
               title={asideOpen ? '收起标签栏' : '展开标签栏'}
               onClick={() => setAsideOpen((v) => !v)}
             />
@@ -1572,6 +1674,17 @@ export default function CollectionPage({
             }}
             onRow={(r) => ({
               onClick: () => setDetail(r),
+              /*
+                键盘用户也得进得去详情（F 类）：详情抽屉是全页信息量最大的视图
+                （只读字段、关联用例、报告入口、复制定位语句都在里面），
+                而操作列只有「编辑」没有「详情」——原来纯键盘用户能改数据、
+                却永远看不到数据。
+                配方和 .tag-item / 选账号项一致：tabIndex + Enter/Space 激活，
+                直接复用 activateOnEnterSpace，不新造焦点管理。
+                Esc 不用在这里处理：全局那段 keydown 已经负责关详情。
+              */
+              tabIndex: 0,
+              onKeyDown: (e: React.KeyboardEvent) => activateOnEnterSpace(e, () => setDetail(r)),
               style: { cursor: 'pointer' }
             })}
           />

@@ -119,10 +119,12 @@ export default function ScenePicker({ value, onChange, placeholder, readOnly }: 
           </span>
         )}
         <Tooltip title="重新扫描 jmx 目录">
+          {/* 图标按钮必须有 aria-label：Tooltip 的 title 读屏读不到 */}
           <Button
             type="text"
             size="small"
             icon={<ReloadOutlined />}
+            aria-label="重新扫描 jmx 目录"
             loading={loading}
             onClick={loadJmx}
             style={{ marginLeft: 6 }}

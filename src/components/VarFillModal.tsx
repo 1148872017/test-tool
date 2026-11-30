@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Modal, Input, Button, Alert } from 'antd';
+import { Modal, Input, Button, Alert, Popconfirm } from 'antd';
 import { CopyOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
@@ -77,8 +77,24 @@ export default function VarFillModal({ open, text, title, varsRaw, onClose }: Pr
   const missing = varNames.filter((n) => !values[n]).length;
 
   const copy = async () => {
-    await api.copy(filled, false);
-    toast('已复制（变量已替换）');
+    /*
+      复制必须 catch：api.copy 走 IPC，reject 时既不能变成 unhandled rejection，
+      更不能接着报「已复制」—— 剪贴板是空的，提示说复制好了。
+    */
+    try {
+      await api.copy(filled, false);
+    } catch (e: any) {
+      toast('复制失败：' + (e && e.message ? e.message : e), 'error');
+      return;
+    }
+    /*
+      按 missing 分支说实话：没填的变量在 filled 里仍是 {{xxx}} 原文，
+      直接扔进数据库执行会报语法错。原来不管填没填都写「变量已替换」，
+      用户以为拿到的是能直接跑的 SQL。
+    */
+    if (!varNames.length) toast('已复制（这段文本里没有变量）');
+    else if (missing) toast(`已复制，但还有 ${missing} 个变量没填（原文占位符保留）`, 'warning');
+    else toast('已复制（变量已替换）');
     onClose();
   };
 
@@ -123,16 +139,36 @@ export default function VarFillModal({ open, text, title, varsRaw, onClose }: Pr
         <Button
           key="raw"
           onClick={async () => {
-            await api.copy(text, false);
+            try {
+              await api.copy(text, false);
+            } catch (e: any) {
+              toast('复制失败：' + (e && e.message ? e.message : e), 'error');
+              return;
+            }
             toast('已复制原文');
             onClose();
           }}
         >
           复制原文
         </Button>,
-        <Button key="ok" type="primary" icon={<CopyOutlined />} onClick={copy}>
-          替换并复制
-        </Button>
+        /*
+          还有变量没填时先问一句：主按钮不该把「带 {{占位符}} 的半成品 SQL」
+          说成「已替换」直接塞进剪贴板。Popconfirm 的 disabled 让缺省路径保持一次点击
+          （全填好就直接复制，不额外拦一道）。
+        */
+        <Popconfirm
+          key="ok-confirm"
+          disabled={!missing}
+          title={`还有 ${missing} 个变量没填`}
+          description="复制出去的仍是 {{变量}} 原文，直接执行会报错。仍要复制吗？"
+          okText="仍要复制"
+          cancelText="回去填"
+          onConfirm={copy}
+        >
+          <Button type="primary" icon={<CopyOutlined />} onClick={missing ? undefined : copy}>
+            替换并复制
+          </Button>
+        </Popconfirm>
       ]}
     >
       {varNames.length === 0 ? (

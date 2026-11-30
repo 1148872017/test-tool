@@ -220,7 +220,14 @@ export default function NotesPage() {
       render: (_: any, n: any) => (
         <div className="row-actions" onClick={(e) => e.stopPropagation()}>
           <Tooltip title="打开源文件">
-            <Button type="text" size="small" icon={<FileTextOutlined />} onClick={() => api.notesOpenFile(n.fullPath)} />
+            {/* 图标按钮必须有中文 aria-label：Tooltip 的 title 读屏读不到 */}
+            <Button
+              type="text"
+              size="small"
+              icon={<FileTextOutlined />}
+              aria-label={'在编辑器里打开「' + (n.title || n.name || n.fullPath) + '」'}
+              onClick={() => api.notesOpenFile(n.fullPath)}
+            />
           </Tooltip>
         </div>
       )
@@ -238,7 +245,7 @@ export default function NotesPage() {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">测试笔记</div>
+          <h1 className="page-title">测试笔记</h1>
           <div className="page-desc">
             只读索引 markdown 笔记（{data && data.root ? data.root : '未配置目录'}），用 Typora 等专业编辑器改，平台只读
           </div>

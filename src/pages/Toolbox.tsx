@@ -123,7 +123,7 @@ export default function Toolbox() {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">工具箱</div>
+          <h1 className="page-title">工具箱</h1>
           <div className="page-desc">日常零碎转换，全部本地完成</div>
         </div>
       </div>
@@ -156,6 +156,8 @@ export default function Toolbox() {
                   size="small"
                   icon={<SwapOutlined />}
                   title="交换"
+                  /* title 只有鼠标悬停才出，读屏拿不到：补一条中文 aria-label */
+                  aria-label="交换开始时间与结束时间"
                   onClick={() => {
                     setDiffFrom(diffTo);
                     setDiffTo(diffFrom);
@@ -383,7 +385,14 @@ export default function Toolbox() {
             onChange={(e) => setTsInput(e.target.value)}
             placeholder="时间戳或日期，如 2026-10-28 19:30:00"
             suffix={
-              <Button type="text" size="small" icon={<SyncOutlined />} onClick={() => setTsInput(String(Date.now()))} />
+              /* 输入框右侧的「当前时间」按钮只有图标，没有 aria-label 时读屏只会念「按钮」 */
+              <Button
+                type="text"
+                size="small"
+                icon={<SyncOutlined />}
+                aria-label="填入当前时间戳"
+                onClick={() => setTsInput(String(Date.now()))}
+              />
             }
           />
           <Space style={{ marginTop: 8 }}>
@@ -394,7 +403,7 @@ export default function Toolbox() {
               复制
             </Button>
           </Space>
-          <div className="mono" style={{ marginTop: 10, minHeight: 20, color: '#4a5165' }}>
+          <div className="mono" style={{ marginTop: 10, minHeight: 20, color: 'var(--text-body)' }}>
             {tsOut || '支持 「1761652200」「2026-10-28 19:30:00」'}
           </div>
         </div>

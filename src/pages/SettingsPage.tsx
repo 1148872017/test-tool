@@ -359,7 +359,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
       content: (
         <div style={{ fontSize: 13, lineHeight: 1.8 }}>
           <div>安装程序会启动，当前程序将自动退出。</div>
-          <div style={{ marginTop: 8, color: '#8a90a2' }}>
+          <div style={{ marginTop: 8, color: 'var(--muted)' }}>
             安装时可能弹出 UAC 确认框，点「是」即可。
             <br />
             你的数据（密码库、用例、笔记）不受影响。
@@ -554,6 +554,23 @@ export default function SettingsPage({ boot, onChanged }: Props) {
   }, []);
 
   /**
+   * 被拒字段的提示文案。
+   *
+   * 后端的 message 已经带「「Maven 启动脚本」指向的文件不存在：…」这种完整说法，
+   * 所以这里不再拼一遍字段名，只补「未保存」的结论和错误码（code 方便对着日志查）。
+   * 多项一起被拒时逐条列出来，别糊成「部分字段未保存」——
+   * 用户得知道是哪几个框里的值没进去，才知道要改哪儿。
+   */
+  const rejectedText = (list: any[]): string => {
+    const parts = list.map((r) => {
+      const why = r && r.message ? String(r.message) : '这一项没通过校验';
+      const code = r && r.code ? '（' + r.code + '）' : '';
+      return why + code;
+    });
+    return (list.length > 1 ? list.length + ' 项设置没有保存：' : '这项设置没有保存：') + parts.join('；');
+  };
+
+  /**
    * 工作区推导结果的提示文案。
    *
    * @param sync settings:set 回执里的 dirSync：
@@ -582,15 +599,29 @@ export default function SettingsPage({ boot, onChanged }: Props) {
    * @param patch   要改的字段
    * @param silent  静默（不弹 toast）——给 debounce 自动保存用。
    *                不加这个的话，输入框每敲一下都会刷一条 toast。
+   *                「被拒」的提示不受 silent 影响：静默指的是不夸"已保存"，
+   *                不是把失败也咽下去（不然用户以为存上了）。
    * @returns       后端回执（settings:set 的返回值，改工作区时带 dirSync）；失败返回 null
    */
   const saveSettings = async (patch: any, silent = false): Promise<any> => {
     try {
       const res = await api.saveSettings(patch);
+      /*
+       * 被拒的键（jmeterPath / pythonPath / mvnPath / javaHome 四个可执行路径）：
+       * 后端一个字都没写、保留旧值，回执里带 rejected: [{key, code, message}]。
+       * 原来这里不看回执，一律 toast「已保存」—— 键没存进去却报成功，就是谎报。
+       * 现在改成警告级并把「哪一项、为什么、错误码」说全；
+       * 同时 onChanged() 会把界面刷回后端实际值（输入框是受控的），
+       * 不会继续显示用户刚输入的、其实没生效的坏值。
+       */
+      const rejected = res && Array.isArray(res.rejected) ? res.rejected : [];
+      if (rejected.length) {
+        toast(rejectedText(rejected), 'warning');
+      }
       const tip = dirSyncText(res && res.dirSync);
       if (tip) setDirSyncTip(tip);
       // 改工作区时说的是「推导/建目录」的结果，比其他字段的「已保存」有用得多
-      if (!silent) toast(tip || '已保存');
+      if (!silent && !rejected.length) toast(tip || '已保存');
       onChanged();
       return res;
     } catch (e: any) {
@@ -777,7 +808,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
     <div>
       <div className="page-head">
         <div>
-          <div className="page-title">设置</div>
+          <h1 className="page-title">设置</h1>
           <div className="page-desc">目录、环境、外观、行为、数据</div>
         </div>
       </div>
@@ -1154,7 +1185,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
           <div style={{ width: 120 }} className="muted">
             数据目录
           </div>
-          <div className="mono" style={{ flex: 1, fontSize: 12, color: '#4a5165', wordBreak: 'break-all' }}>
+          <div className="mono" style={{ flex: 1, fontSize: 12, color: 'var(--text-body)', wordBreak: 'break-all' }}>
             {info ? info.dataDir : '-'}
           </div>
           <Button size="small" icon={<FolderOpenOutlined />} onClick={() => api.openDataDir()}>
@@ -1280,7 +1311,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
                     <div>导出所有集合为 <b>JSON + 明文密码</b></div>
                     <div className="muted" style={{ fontSize: 12 }}>
                       · 只在自己机器间搬运用
-                      <br />· <b style={{ color: '#e5534b' }}>别外发、别进 git</b>
+                      <br />· <b style={{ color: 'var(--danger)' }}>别外发、别进 git</b>
                       <br />· 含 DPAPI 密文解出来的原始密码
                     </div>
                   </div>
@@ -1344,7 +1375,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
 
       <div id="sec-about" className="tool-card">
         <div className="tool-card-title">关于</div>
-        <div style={{ display: 'flex', gap: 24, fontSize: 12.5, color: '#4a5165', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 24, fontSize: 13, color: 'var(--text-body)', flexWrap: 'wrap' }}>
           <span>
             版本 <b>{boot.version}</b>
           </span>
@@ -1372,10 +1403,13 @@ export default function SettingsPage({ boot, onChanged }: Props) {
               检查更新
             </Button>
             <Tooltip title="忽略 10 分钟缓存，强制重新检查">
+              {/* 只有图标的按钮：Tooltip 的 title 不进无障碍树，读屏只会念「按钮」，
+                  所以必须另给 aria-label（内容跟 Tooltip 一致） */}
               <Button
                 size="small"
                 type="text"
                 icon={<ReloadOutlined />}
+                aria-label="重新检查更新（忽略缓存）"
                 onClick={() => doCheckUpdate(true)}
                 disabled={updating || updateState === 'downloading'}
               />
@@ -1403,7 +1437,7 @@ export default function SettingsPage({ boot, onChanged }: Props) {
               </span>
             ) : null}
             {updateState === 'failed' ? (
-              <span style={{ fontSize: 12, color: '#e05252' }}>
+              <span style={{ fontSize: 12, color: 'var(--danger)' }}>
                 下载失败{updateError ? '：' + updateError : ''}
               </span>
             ) : null}
@@ -1431,12 +1465,17 @@ export default function SettingsPage({ boot, onChanged }: Props) {
                 否则用户点下去才失败，且失败原因是二手的（「没有 sha512」）。
               */}
               {updateInfo.integrity && !updateInfo.integrity.ok ? (
+                /*
+                  --warn-bg / --warn-line 原来在 :root 里没定义，这里靠 fallback 兜白色，
+                  跟别处（styles.css / CodegenPage）落到的黄色不是同一个值。
+                  :root 补了别名之后就不再需要 fallback。
+                */
                 <div
                   style={{
                     marginBottom: 8,
                     padding: '8px 10px',
-                    background: 'var(--warn-bg, #fffbe6)',
-                    border: '1px solid var(--warn-line, #ffe58f)',
+                    background: 'var(--warn-bg)',
+                    border: '1px solid var(--warn-line)',
                     borderRadius: 6,
                     fontSize: 12,
                     lineHeight: 1.7,

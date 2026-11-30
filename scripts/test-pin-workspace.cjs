@@ -213,6 +213,40 @@ const expectPath = (ws, key) => (SUB_NAME[key] ? path.join(ws, SUB_NAME[key]) : 
   check('A20 清完 hasPin=false', (await call('settings:get')).hasPin === false);
 
   /* ============================================================
+   * A2. 三个 PIN 通道共用同一套试错节流（v0.74.7）
+   *
+   * 攻击路径：pin:set / pin:clear 验的是**同一个 PIN**，又都在 pin: 前缀白名单里
+   * （锁定态也调得动），而老实现只有 app:unlock 记账 —— 换个通道就能把 1 万种试完。
+   * 这一节逐条验「换通道没用、空输入不白记、锁定后连正确密码也进不来」。
+   * ============================================================ */
+  const set1357 = await call('pin:set', { oldPin: '', pin: '1357' });
+  check('A21 重新设一个密码（为节流测试准备）', set1357 && set1357.ok === true, set1357);
+
+  const w1 = await call('pin:set', { oldPin: '0000', pin: '2468' });
+  const w2 = await call('pin:clear', { pin: '0001' });
+  const w3 = await call('pin:set', { oldPin: '0002', pin: '2468' });
+  check(
+    'A22 pin:set 和 pin:clear 的错密码进的是同一个计数（前三次各回自己的 code）',
+    [w1.code, w2.code, w3.code].join(',') === 'PIN_OLD_WRONG,PIN_WRONG,PIN_OLD_WRONG',
+    [w1.code, w2.code, w3.code]
+  );
+
+  // 空输入不是「猜密码」，不该记账：否则用户手滑点两次移除就被锁 30 秒
+  const emptyNotCounted = await call('pin:clear', { pin: '' });
+  check('A23 空密码回 PIN_REQUIRED（不算试错）', emptyNotCounted && emptyNotCounted.code === 'PIN_REQUIRED', emptyNotCounted);
+
+  await call('pin:clear', { pin: '0003' }); // 第 4 次
+  const locked5 = await call('pin:clear', { pin: '0004' }); // 第 5 次
+  check('A24 第 5 次错 PIN（哪怕换通道）直接回 PIN_LOCKED', locked5 && locked5.code === 'PIN_LOCKED', locked5);
+  check('A25 锁定的文案里有「秒后再试」这类可操作信息', /秒/.test(String((locked5 && locked5.message) || '')), locked5 && locked5.message);
+
+  const clearWhenLocked = await call('pin:clear', { pin: '1357' });
+  check('A26 锁定期间 pin:clear 就算密码对也回 PIN_LOCKED（不泄露对错）', clearWhenLocked && clearWhenLocked.code === 'PIN_LOCKED', clearWhenLocked);
+  const setWhenLocked = await call('pin:set', { oldPin: '1357', pin: '2468' });
+  check('A27 锁定期间 pin:set 也被同一把锁拦住（改不了密码）', setWhenLocked && setWhenLocked.code === 'PIN_LOCKED', setWhenLocked);
+  check('A28 被拦的这两次没把密码改掉（hasPin 仍是 true）', (await call('settings:get')).hasPin === true);
+
+  /* ============================================================
    * B. 前端设置页（静态校验：这些是本次修的交互，跑不了 DOM 就查代码）
    * ============================================================ */
   const setSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'pages', 'SettingsPage.tsx'), 'utf8');

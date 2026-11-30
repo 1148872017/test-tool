@@ -277,6 +277,119 @@ function baseDoc() {
   }
   check('循环 $ref 不会栈溢出', loopErr === null, loopErr && loopErr.message);
 
+  /* ================= 1.4 v0.74.7：解析预算（防「小文件撑爆主进程」） =================
+   *
+   * 老实现只有 depth>12 + 「同一个 ref 不重复走」两条限制，但 YAML 锚点/别名
+   * 展开出来的是**实体副本**，几百字节的文件就能把节点数推到百万级。
+   * 这一节验两件事：超预算要抛明确失败；预算不能误伤正常文档。
+   */
+  {
+    const bombDoc = {
+      openapi: '3.0.0',
+      info: { title: 'bomb' },
+      paths: {
+        '/bomb': {
+          post: {
+            summary: '炸弹',
+            requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/Bomb' } } } },
+            responses: { 200: { description: 'ok' } }
+          }
+        }
+      },
+      components: { schemas: { Bomb: { type: 'object', properties: {} } } }
+    };
+    // 一个属性大约算 3 个节点（键 + type 键 + 值），凑到预算的 2 倍以上
+    const n = Math.ceil((openapi.MAX_RESOLVE_NODES * 2) / 3) + 100;
+    for (let i = 0; i < n; i++) bombDoc.components.schemas.Bomb.properties['f' + i] = { type: 'string' };
+
+    let bombErr = null;
+    try {
+      openapi.parseOpenApi(bombDoc);
+    } catch (e) {
+      bombErr = e;
+    }
+    check('展开节点超预算 → 抛 DOC_TOO_COMPLEX（不是把内存吃爆）', !!bombErr && bombErr.code === 'DOC_TOO_COMPLEX', bombErr && bombErr.message);
+    check('超预算的文案是「文档过于复杂」这种人话', !!bombErr && /文档过于复杂/.test(String(bombErr.message)), bombErr && bombErr.message);
+    check(
+      '预算常量是个明确数字（' + openapi.MAX_RESOLVE_NODES + ' 量级）',
+      openapi.MAX_RESOLVE_NODES >= 10000 && openapi.MAX_RESOLVE_NODES <= 200000,
+      openapi.MAX_RESOLVE_NODES
+    );
+
+    // 边界：预算内的「大但正常」文档必须照旧解析成功，否则上限就是误伤
+    const okDoc = baseDoc();
+    okDoc.components.schemas.RefundReq = { type: 'object', properties: {} };
+    for (let i = 0; i < 2000; i++) okDoc.components.schemas.RefundReq.properties['p' + i] = { type: 'string' };
+    const okParsed = openapi.parseOpenApi(okDoc);
+    check('2000 个字段的 schema 仍然解析成功（预算没误伤正常文档）', okParsed.items.length === 4, okParsed.items.length);
+  }
+
+  /* ============ 1.5 v0.74.7：openapifile 的扩展名白名单 + 别名预检 ============ */
+  {
+    const openapifile = require(path.join(proj, 'electron', 'openapifile.js'));
+    const oaDir = path.join(fileDir, 'oa');
+    fs.mkdirSync(oaDir, { recursive: true });
+
+    const goodJson = path.join(oaDir, 'good.openapi.json');
+    fs.writeFileSync(goodJson, JSON.stringify(baseDoc()), 'utf8');
+    check('扩展名白名单：.json 照常解析', openapifile.parseFile(goodJson).ok === true);
+
+    const txtFile = path.join(oaDir, 'openapi.txt');
+    fs.writeFileSync(txtFile, JSON.stringify(baseDoc()), 'utf8');
+    const txtRes = openapifile.parseFile(txtFile);
+    check('扩展名不是 .json/.yaml/.yml → 直接拒（并说清支持哪三种）', txtRes.ok === false && /\.json/.test(txtRes.message) && /\.yaml/.test(txtRes.message), txtRes);
+
+    const yamlInJson = path.join(oaDir, 'actually-yaml.json');
+    fs.writeFileSync(yamlInJson, 'openapi: 3.0.1\npaths:\n  /a:\n    get:\n      responses:\n        "200":\n          description: ok\n', 'utf8');
+    const yamlInJsonRes = openapifile.parseFile(yamlInJson);
+    check('扩展名说了 .json 就不再偷偷回落 YAML（报解析失败）', yamlInJsonRes.ok === false && /解析失败/.test(yamlInJsonRes.message), yamlInJsonRes);
+
+    // 深层级别名：600 个锚点 + 600 个别名（真解析完就已经把内存吃掉了，所以必须在 load 之前拦）
+    const lines = [
+      'openapi: 3.0.1',
+      'info:',
+      '  title: bomb',
+      '  version: 1.0.0',
+      'paths:',
+      '  /x:',
+      '    post:',
+      '      summary: x',
+      '      responses:',
+      "        '200':",
+      '          description: ok',
+      'components:',
+      '  schemas:'
+    ];
+    for (let i = 0; i < 600; i++) lines.push('    a' + i + ': &anc' + i + ' {type: string}');
+    for (let i = 0; i < 600; i++) lines.push('    b' + i + ': *anc' + i);
+    const bombYaml = path.join(oaDir, 'bomb.yaml');
+    fs.writeFileSync(bombYaml, lines.join('\n') + '\n', 'utf8');
+    const bombRes = openapifile.parseFile(bombYaml);
+    check('锚点/别名超过阈值 → yaml.load 之前就拒（DOC_TOO_COMPLEX）', bombRes.ok === false && bombRes.code === 'DOC_TOO_COMPLEX', bombRes);
+    check('拒绝文案说清是「锚点/别名太多」', /锚点\/别名/.test(String(bombRes.message || '')), bombRes.message);
+
+    // 不误杀：描述里的 markdown 加粗 / glob 写法不是别名
+    const boldYaml = path.join(oaDir, 'bold.yaml');
+    fs.writeFileSync(
+      boldYaml,
+      [
+        'openapi: 3.0.1',
+        'info:',
+        '  title: 说明里有 **重点** 和 - "*.js" 这种写法',
+        '  version: 1.0.0',
+        'paths:',
+        '  /a:',
+        '    get:',
+        '      summary: 查询 **全部** 记录',
+        '      responses:',
+        "        '200':",
+        '          description: ok'
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    check('描述里的 ** 加粗不会被当成别名（不误杀正常文档）', openapifile.parseFile(boldYaml).ok === true, openapifile.parseFile(boldYaml).message);
+  }
+
   // ================= 1.5 变更 diff（纯函数） =================
   const d1 = openapi.diffApi(
     { paramSpec: JSON.stringify([{ in: 'query', name: 'a', required: false, type: 'string' }]) },
@@ -499,6 +612,39 @@ function baseDoc() {
 
   const swag = await call('apis:sync', { file: swaggerFile });
   check('Swagger 2.0 文件给出「重新导出 OpenAPI 3」提示', swag && swag.ok === false && swag.message.indexOf('OpenAPI 3') >= 0, swag);
+
+  /* v0.74.7：超预算的文档走 IPC 也要带 code
+   * 原来 apis:sync 的 catch 只回 message，而 openapi:parseFile 已经带 code ——
+   * 同一个错误两种形状，界面就没法按类型给下一步。 */
+  {
+    const bombFile = path.join(fileDir, 'bomb.json');
+    const bombJson = {
+      openapi: '3.0.1',
+      info: { title: 'bomb', version: '1' },
+      paths: {
+        '/x': {
+          post: {
+            summary: 'x',
+            requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/B' } } } },
+            responses: { 200: { description: 'ok' } }
+          }
+        }
+      },
+      components: { schemas: { B: { type: 'object', properties: {} } } }
+    };
+    const bombN = Math.ceil((openapi.MAX_RESOLVE_NODES * 2) / 3) + 100;
+    for (let i = 0; i < bombN; i++) bombJson.components.schemas.B.properties['f' + i] = { type: 'string' };
+    fs.writeFileSync(bombFile, JSON.stringify(bombJson), 'utf8');
+
+    const bombSync = await call('apis:sync', { file: bombFile });
+    check(
+      'IPC：超预算的文档回 ok:false + code=DOC_TOO_COMPLEX（和 openapi:parseFile 同形状）',
+      !!(bombSync && bombSync.ok === false && bombSync.code === 'DOC_TOO_COMPLEX'),
+      bombSync
+    );
+    check('IPC：超预算的文案是「文档过于复杂」这种人话', /文档过于复杂/.test(String((bombSync && bombSync.message) || '')), bombSync && bombSync.message);
+    check('IPC：超预算时一条记录都没写进库（不留半成品）', store.list('apis').every((r) => r.data.url.indexOf('/x') !== 0), store.list('apis').length);
+  }
 
   // ---- body / headers 从 requestBody 的 example 和 header 参数生成 ----
   const { parseOpenApi } = require(path.join(__dirname, '..', 'electron', 'openapi.js'));

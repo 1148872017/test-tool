@@ -515,14 +515,30 @@ async function main() {
     await sleep(800);
     const lockShown = await page.locator('.lock-screen').count();
     record('点「锁定」进入锁屏', lockShown === 1, 'lock-screen 有 ' + lockShown + ' 个');
-    await page.fill('.lock-screen input', '1234');
-    await page.click('.lock-screen button', { timeout: 8000 });
+    /*
+      两条路都要能出去，按「这台机器有没有设密码」分流：
+        设了密码 → 有密码框，填完点「解锁」
+        没设密码 → **不该有密码框**（后端 app:unlock 对空 pin 直接放行，
+                   前端拿密码框拦人就是假死路），唯一入口是「进入」
+      原来这里无条件 fill 密码框：那正是「没密码时逼用户输密码」的实现，
+      本套件跑的环境没有 PIN，所以旧断言其实一直在替那个 bug 背书。
+    */
+    const pinInputs = await page.locator('.lock-screen input').count();
+    if (pinInputs > 0) {
+      await page.fill('.lock-screen input', '1234');
+      await page.click('.lock-screen button', { timeout: 8000 });
+    } else {
+      record('没设密码时锁屏页不渲染密码框', pinInputs === 0, 'input 有 ' + pinInputs + ' 个');
+      const enterBtns = await page.locator('.lock-screen button').count();
+      record('没设密码时有「进入」按钮（不是死胡同）', enterBtns === 1, 'button 有 ' + enterBtns + ' 个');
+      await page.click('.lock-screen button:has-text("进")', { timeout: 8000 });
+    }
     await sleep(900);
     const afterUnlock = await page.evaluate(() => ({
       lock: document.querySelectorAll('.lock-screen').length,
       sidebar: document.querySelectorAll('.sidebar').length
     }));
-    record('输入密码后解锁回到主界面', afterUnlock.lock === 0 && afterUnlock.sidebar === 1, JSON.stringify(afterUnlock));
+    record('解锁后回到主界面', afterUnlock.lock === 0 && afterUnlock.sidebar === 1, JSON.stringify(afterUnlock));
 
     /* ---------- 7. 全程 0 报错 ---------- */
     currentStep = '报错汇总';
