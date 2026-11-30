@@ -3677,6 +3677,193 @@ body {
   }
 }
 
+/* ===== 测试配置（v0.74.0） =====
+ *
+ * 布局照 scriptgen-page 的两栏骨架：左边填、右边看。
+ * 「改一个值立刻能在右边看到」是这个页面唯一的交互价值，
+ * 所以两栏必须同屏，不能做成「填完再点预览」的两步。
+ */
+.config-page {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 0;
+}
+.config-body {
+  display: grid;
+  grid-template-columns: 420px minmax(0, 1fr);
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.config-left,
+.config-right {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+/* 一块积木 */
+.config-section {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface);
+}
+.config-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  margin-bottom: var(--sp-2);
+}
+.config-section-desc {
+  font-size: var(--fs-sm);
+  font-weight: 400;
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+/* 勾选区 */
+.config-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.config-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  transition: all 0.15s;
+}
+.config-pick.is-on {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+.config-pick-label {
+  user-select: none;
+}
+.config-required {
+  color: #e05252;
+  font-size: var(--fs-xs);
+  margin-left: 2px;
+}
+
+/* 字段网格 */
+.config-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 10px;
+}
+.config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.config-field.is-wide {
+  grid-column: 1 / -1;
+}
+.config-field-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.config-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 1px solid var(--line-soft);
+  font-size: 10px;
+  color: var(--text-3);
+  cursor: help;
+  flex: none;
+}
+.config-note {
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+  line-height: 1.6;
+  padding: 6px 8px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+}
+
+/* 预览区 */
+.config-preview-block {
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.config-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: var(--sp-1) var(--sp-2);
+  border-bottom: 1px solid var(--line-soft);
+  font-size: var(--fs-sm);
+}
+.config-code {
+  margin: 0;
+  padding: var(--sp-2);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+  white-space: pre;
+  overflow: auto;
+  max-height: 340px;
+  background: var(--bg-subtle);
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+.config-warn {
+  padding: 6px 10px;
+  margin: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--warn-bg, #fffbe6);
+  border: 1px solid var(--warn-line, #ffe58f);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+.config-testng-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: var(--sp-2);
+}
+
+/* 窄屏：两栏叠成一栏（否则 420px 固定宽会把预览完全挤掉） */
+@media (max-width: 1100px) {
+  .config-body {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: auto;
+  }
+  .config-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .config-testng-controls {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
 /* ===== 脚本生成 ===== */
 .scriptgen-page {
   display: flex;

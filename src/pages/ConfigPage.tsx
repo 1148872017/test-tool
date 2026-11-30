@@ -1,0 +1,402 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Button, Checkbox, Input, Select, InputNumber, Switch, Tag, Tooltip, Empty, Space } from 'antd';
+import { CopyOutlined, SaveOutlined, ReloadOutlined, ScanOutlined } from '@ant-design/icons';
+import PageHeader from '../components/PageHeader';
+import api from '../api';
+import { toast } from '../msg';
+import { CONFIG_BLOCKS } from '../../shared/configBlocks';
+import { generateConfig } from '../../shared/configGen';
+import { generateTestNG } from '../../shared/testngGen';
+
+/**
+ * 测试配置页（v0.74.0 第一阶段）。
+ *
+ * ============================================================
+ * 这个页面解决什么
+ * ============================================================
+ * 代码生成产出的 Java/Python 测试，跑起来还需要两样东西：
+ *   1. 一份 `config.yaml` —— 环境地址、数据库、账号、浏览器参数；
+ *   2. 一份 `testng.xml` —— 跑哪几个类、并行几条、参数怎么传。
+ *
+ * 这两样以前都得手写，手写就会：把 baseUrl 写死在代码里（换环境要改代码）、
+ * 把包名打错一个字母（跑起来 ClassNotFound）。
+ *
+ * 这里用「积木」的方式拼：勾选需要的块 → 填值 → 预览 → 选目录落盘。
+ *
+ * ============================================================
+ * 设计约束（和项目底线一致）
+ * ============================================================
+ * · **密码永远不出真实值**：configGen 里 secret 字段只输出 `${ENV_VAR}`，
+ *   就算这里把明文传进去也会被忽略 —— 这一层是兜底，不依赖 UI 正确。
+ * · 一切写盘都要用户先选目录（走 assertPathIn 白名单），不做「默认写某处」。
+ * · 预览和生成用**同一个函数**（shared/configGen.js / shared/testngGen.js），
+ *   不存在「预览对、落盘错」的第二套实现。
+ */
+
+/** 表单里的一块积木用 Record 存值 */
+type BlockValues = Record<string, Record<string, any>>;
+
+/** 可勾选的积木（必选的那块不允许取消） */
+const OPTIONAL_KEYS = CONFIG_BLOCKS.filter((b) => !b.required).map((b) => b.key);
+
+export default function ConfigPage() {
+  /* ---------- 1. 勾选与填值 ---------- */
+  const [picked, setPicked] = useState<string[]>(() => CONFIG_BLOCKS.filter((b) => b.required).map((b) => b.key));
+  const [values, setValues] = useState<BlockValues>(() => {
+    const init: BlockValues = {};
+    for (const b of CONFIG_BLOCKS) {
+      init[b.key] = {};
+      for (const f of b.fields) {
+        if (f.default !== undefined) init[b.key][f.key] = f.default;
+      }
+    }
+    // 环境块给一份能看的默认值，省得一开始就是空表
+    init.env = { name: 'test', baseUrl: '' };
+    return init;
+  });
+
+  const setField = (blockKey: string, fieldKey: string, v: any) => {
+    setValues((prev) => ({ ...prev, [blockKey]: { ...(prev[blockKey] || {}), [fieldKey]: v } }));
+  };
+
+  /* ---------- 2. 生成物（预览即最终结果，同一个函数） ---------- */
+  const pickedBlocks = useMemo(() => {
+    const out: BlockValues = {};
+    for (const k of picked) out[k] = values[k] || {};
+    return out;
+  }, [picked, values]);
+
+  const yamlResult = useMemo(
+    () => generateConfig({ blocks: pickedBlocks, toolVersion: '0.74.0' }),
+    [pickedBlocks]
+  );
+
+  /* ---------- 3. TestNG ---------- */
+  const [outputs, setOutputs] = useState<any[]>([]);
+  const [selectedFqn, setSelectedFqn] = useState<string[]>([]);
+  const [suiteName, setSuiteName] = useState('test-tool-suite');
+  const [parallel, setParallel] = useState<'none' | 'methods' | 'tests' | 'classes'>('none');
+  const [threadCount, setThreadCount] = useState(2);
+  const [allureListener, setAllureListener] = useState(true);
+  const [scanning, setScanning] = useState(false);
+
+  const loadOutputs = async () => {
+    try {
+      const res: any = await api.codegenOutputs({});
+      setOutputs(Array.isArray(res && res.items) ? res.items : []);
+    } catch (e: any) {
+      setOutputs([]);
+    }
+  };
+
+  useEffect(() => {
+    loadOutputs();
+  }, []);
+
+  const testngResult = useMemo(
+    () =>
+      generateTestNG({
+        suiteName,
+        parallel,
+        threadCount,
+        allureListener,
+        parameters: [
+          { name: 'env', value: String((values.env && values.env.name) || 'test') },
+          { name: 'configFile', value: yamlResult.ok ? yamlResult.filename : 'config.yaml' }
+        ],
+        tests: selectedFqn.length ? [{ name: '全部用例', classes: selectedFqn }] : [],
+        toolVersion: '0.74.0'
+      }),
+    [suiteName, parallel, threadCount, allureListener, selectedFqn, values.env, yamlResult]
+  );
+
+  /* ---------- 4. 动作 ---------- */
+  const copy = async (text: string, what: string) => {
+    if (!text) return;
+    try {
+      await (window as any).api.copy(text, false);
+      toast(what + '已复制');
+    } catch (e: any) {
+      toast('复制失败：' + (e && e.message ? e.message : e), 'error');
+    }
+  };
+
+  const save = async (filename: string, content: string) => {
+    if (!content) {
+      toast('还没有可保存的内容', 'warning');
+      return;
+    }
+    try {
+      const res: any = await api.configSave({ filename, content });
+      if (res && res.ok) toast('已保存到：' + res.file);
+      else if (res && res.canceled) toast('已取消');
+      else toast((res && res.message) || '保存失败', 'error');
+    } catch (e: any) {
+      toast('保存失败：' + (e && e.message ? e.message : e), 'error');
+    }
+  };
+
+  const scanJava = async () => {
+    setScanning(true);
+    try {
+      const res: any = await api.codegenScanJava({});
+      if (res && res.ok) {
+        toast(
+          '扫描 ' + res.scanned + ' 个文件，收进台账 ' + res.written + ' 个类' + (res.truncated ? '（已达上限，先缩小目录）' : '')
+        );
+        loadOutputs();
+      } else if (res && res.canceled) {
+        toast('已取消');
+      } else {
+        toast((res && res.message) || '扫描失败', 'error');
+      }
+    } catch (e: any) {
+      toast('扫描失败：' + (e && e.message ? e.message : e), 'error');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  /* ---------- 5. 渲染 ---------- */
+  const toggleBlock = (key: string, on: boolean) => {
+    setPicked((prev) => (on ? Array.from(new Set(prev.concat([key]))) : prev.filter((k) => k !== key)));
+  };
+
+  return (
+    <div className="config-page">
+      <PageHeader
+        title="测试配置"
+        desc="勾选需要的配置块，拼出 config.yaml 与 testng.xml；密码只出环境变量占位符"
+        actions={
+          <Space size={6}>
+            <Button size="small" icon={<ReloadOutlined />} onClick={loadOutputs}>
+              刷新台账
+            </Button>
+            <Button size="small" icon={<ScanOutlined />} loading={scanning} onClick={scanJava}>
+              扫描 Java 目录
+            </Button>
+          </Space>
+        }
+      />
+
+      {/*
+        布局：左边填、右边看。两栏在同一屏，改一个值立刻能在右边看到变化，
+        不用来回切页 —— 「预览」这件事的价值就在于即时。
+      */}
+      <div className="config-body">
+        {/* ---------- 左：积木 ---------- */}
+        <div className="config-left">
+          <div className="config-section">
+            <div className="config-section-title">
+              配置块
+              <Tooltip title="勾选会在 YAML 里出现的段落。「环境与地址」是必选，其余按需。">
+                <span className="config-help">?</span>
+              </Tooltip>
+            </div>
+            <div className="config-picks">
+              {CONFIG_BLOCKS.map((b) => (
+                <label key={b.key} className={'config-pick' + (picked.indexOf(b.key) >= 0 ? ' is-on' : '')}>
+                  <Checkbox
+                    checked={picked.indexOf(b.key) >= 0}
+                    disabled={b.required}
+                    onChange={(e) => toggleBlock(b.key, e.target.checked)}
+                  />
+                  <span className="config-pick-label">{b.label}</span>
+                  {b.required ? <span className="config-required">必选</span> : null}
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {CONFIG_BLOCKS.filter((b) => picked.indexOf(b.key) >= 0).map((b) => (
+            <div className="config-section" key={b.key}>
+              <div className="config-section-title">
+                {b.label}
+                <span className="config-section-desc">{b.desc}</span>
+              </div>
+              <div className="config-fields">
+                {b.fields.map((f: any) => (
+                  <div className={'config-field' + (f.type === 'list' ? ' is-wide' : '')} key={f.key}>
+                    <label className="config-field-label">
+                      {f.label}
+                      {f.required ? <span className="config-required">*</span> : null}
+                      {f.hint ? (
+                        <Tooltip title={f.hint}>
+                          <span className="config-help">?</span>
+                        </Tooltip>
+                      ) : null}
+                    </label>
+                    {f.type === 'bool' ? (
+                      <Switch
+                        size="small"
+                        checked={values[b.key] && values[b.key][f.key] === true}
+                        onChange={(v) => setField(b.key, f.key, v)}
+                      />
+                    ) : f.type === 'number' ? (
+                      <InputNumber
+                        size="small"
+                        style={{ width: '100%' }}
+                        placeholder={f.placeholder}
+                        value={values[b.key] && values[b.key][f.key]}
+                        onChange={(v) => setField(b.key, f.key, v)}
+                      />
+                    ) : f.type === 'list' ? (
+                      <Input.TextArea
+                        rows={3}
+                        placeholder={f.placeholder}
+                        value={values[b.key] && values[b.key][f.key]}
+                        onChange={(e) => setField(b.key, f.key, e.target.value)}
+                      />
+                    ) : f.type === 'secret' ? (
+                      <Input
+                        size="small"
+                        disabled
+                        value={'${' + (f.envName || 'SECRET') + '}'}
+                        addonAfter="环境变量"
+                      />
+                    ) : f.type === 'accountRefs' ? (
+                      <div className="config-note">
+                        账号从「网站管理」的账号列表来 —— 这一块在第一阶段先手工填 envs 之外的场景，
+                        <b>自动带入账号</b>留到第二阶段（要打通集合数据读取）。
+                      </div>
+                    ) : (
+                      <Input
+                        size="small"
+                        placeholder={f.placeholder}
+                        value={values[b.key] && values[b.key][f.key]}
+                        onChange={(e) => setField(b.key, f.key, e.target.value)}
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* ---------- 右：预览 ---------- */}
+        <div className="config-right">
+          <div className="config-preview-block">
+            <div className="config-preview-head">
+              <span className="mono">{yamlResult.filename}</span>
+              <Space size={4}>
+                <Button size="small" icon={<CopyOutlined />} onClick={() => copy(yamlResult.code, '配置')}>
+                  复制
+                </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<SaveOutlined />}
+                  onClick={() => save(yamlResult.filename, yamlResult.code)}
+                >
+                  保存
+                </Button>
+              </Space>
+            </div>
+            {yamlResult.warnings.length ? (
+              <div className="config-warn">
+                {yamlResult.warnings.map((w, i) => (
+                  <div key={i}>⚠ {w}</div>
+                ))}
+              </div>
+            ) : null}
+            <pre className="config-code mono">{yamlResult.code || '（先填「根地址」）'}</pre>
+          </div>
+
+          <div className="config-preview-block">
+            <div className="config-preview-head">
+              <span className="mono">testng.xml</span>
+              <Space size={4}>
+                <Button size="small" icon={<CopyOutlined />} onClick={() => copy(testngResult.code, '套件文件')}>
+                  复制
+                </Button>
+                <Button
+                  size="small"
+                  type="primary"
+                  icon={<SaveOutlined />}
+                  disabled={!testngResult.ok}
+                  onClick={() => save(testngResult.filename, testngResult.code)}
+                >
+                  保存
+                </Button>
+              </Space>
+            </div>
+
+            <div className="config-testng-controls">
+              <div className="config-field">
+                <label className="config-field-label">套件名</label>
+                <Input size="small" value={suiteName} onChange={(e) => setSuiteName(e.target.value)} />
+              </div>
+              <div className="config-field">
+                <label className="config-field-label">并行</label>
+                <Select
+                  size="small"
+                  value={parallel}
+                  onChange={(v) => setParallel(v)}
+                  options={[
+                    { value: 'none', label: '不并行' },
+                    { value: 'methods', label: '按方法' },
+                    { value: 'classes', label: '按类' },
+                    { value: 'tests', label: '按 test 分组' }
+                  ]}
+                />
+              </div>
+              <div className="config-field">
+                <label className="config-field-label">线程数</label>
+                <InputNumber
+                  size="small"
+                  min={1}
+                  max={64}
+                  disabled={parallel === 'none'}
+                  value={threadCount}
+                  onChange={(v) => setThreadCount(Number(v) || 1)}
+                />
+              </div>
+              <div className="config-field">
+                <label className="config-field-label">Allure 监听器</label>
+                <Switch size="small" checked={allureListener} onChange={setAllureListener} />
+              </div>
+            </div>
+
+            <div className="config-field is-wide">
+              <label className="config-field-label">
+                测试类（来自生成台账 + 扫描结果）
+                <Tooltip title="平台生成代码时会自动记一条；你自己写在 IDE 里的类，用右上角「扫描 Java 目录」收进来">
+                  <span className="config-help">?</span>
+                </Tooltip>
+              </label>
+              {outputs.length ? (
+                <Select
+                  mode="multiple"
+                  size="small"
+                  style={{ width: '100%' }}
+                  placeholder="选要跑进这个套件的类"
+                  value={selectedFqn}
+                  onChange={(v) => setSelectedFqn(v as string[])}
+                  options={outputs.map((o) => ({
+                    value: o.fqn,
+                    label: o.fqn + (o.source === 'scanned' ? '（扫描）' : '')
+                  }))}
+                />
+              ) : (
+                <Empty
+                  image={Empty.PRESENTED_IMAGE_SIMPLE}
+                  description="台账还是空的：先生成一次代码，或右上角扫描目录"
+                />
+              )}
+            </div>
+
+            {testngResult.warnings.length ? (
+              <div className="config-warn">
+                {testngResult.warnings.map((w, i) => (
+                  <div key={i}>⚠ {w}</div>
+                ))}
+              </div>
+            ) : null}
+            <pre className="config-code mono">{testngResult.code || '（先选几个测试类）'}</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

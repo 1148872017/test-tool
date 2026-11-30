@@ -512,6 +512,13 @@ const TOOLS = [
   { key: 'codescan', name: '代码体检', icon: 'SafetyOutlined', desc: '接口覆盖矩阵 + 硬编码 / 脆弱定位扫描', group: '自动化' },
   { key: 'scriptgen', name: '脚本生成', icon: 'ThunderboltOutlined', desc: 'JMeter .jmx + MySQL/SQLite 快照清理 SQL', group: '自动化' },
   { key: 'report', name: '报告分析', icon: 'BarChartOutlined', desc: 'Allure 失败聚类 + Flaky 追踪', group: '自动化' },
+  {
+    key: 'config',
+    name: '测试配置',
+    icon: 'SettingOutlined',
+    desc: '按积木拼出 config.yaml 与 testng.xml，选目录直接落盘',
+    group: '自动化'
+  },
   // ---- 日常辅助 ----
   { key: 'data', name: '测试数据', icon: 'ExperimentOutlined', desc: '手机号 / 身份证 / 银行卡 / 地址…', group: '辅助' },
   { key: 'json', name: 'JSON 工具', icon: 'CodeOutlined', desc: '格式化 / 压缩 / 转义 / 校验', group: '辅助' },

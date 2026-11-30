@@ -493,7 +493,13 @@ function stripComments(src) {
    * ---------------------------------------------------------------- */
   {
     const migrations = require(path.join(ROOT, 'electron', 'migrations.js'));
-    check('SCHEMA_VERSION 涨到 8（新增 run_cases 表）', migrations.SCHEMA_VERSION === 8, migrations.SCHEMA_VERSION);
+    check(
+  /* v0.74.0：v9 新增 codegen_outputs（生成台账），run_cases 是 v8 加的；
+   * 这条只钉「schema 不会比 run_cases 更旧」，具体版本号由 test-migrate 守 */
+  'SCHEMA_VERSION >= 8（run_cases 已在该版本引入）',
+  migrations.SCHEMA_VERSION >= 8,
+  migrations.SCHEMA_VERSION
+);
     check('迁移表里有 v8（只建表，不动记录）', migrations.MIGRATIONS.some((m) => m.to === 8), migrations.MIGRATIONS.map((m) => m.to));
 
     const initSqlJs = require(path.join(ROOT, 'node_modules', 'sql.js'));
@@ -552,7 +558,13 @@ CREATE INDEX idx_records_deleted ON records(deleted_at);
     check('v7 老库打开后自动建了 run_cases 表', names.indexOf('run_cases') >= 0, names);
     check('索引 idx_run_cases_run 也建了', names.indexOf('idx_run_cases_run') >= 0, names);
     check('迁移真的跑了 v8', !!(info.migration && info.migration.ran.indexOf(8) >= 0), info.migration);
-    check('版本号升到 8', store.schemaVersion() === 8, store.schemaVersion());
+    check(
+  /* v0.74.0：schema 涨到 9（新增 codegen_outputs）。这条只要求「不低于 8」，
+   * 精确版本号归 test-migrate.cjs 守 —— 否则每加一张表都要改这里，纯噪音 */
+  '库里的 schema 版本 >= 8',
+  store.schemaVersion() >= 8,
+  store.schemaVersion()
+);
     check('原数据不丢：老归档记录还在', (store.get('r_legacy_run') || {}).title === '老归档-1120', (store.get('r_legacy_run') || {}).title);
     check('原数据不丢：老站点连同标签都在', (() => {
       const s = store.get('r_legacy_site');

@@ -238,7 +238,12 @@ for (const p of ['TrashPage', 'ReportPage', 'ScriptGenPage', 'DataTool', 'Knowle
 const collections = require('../shared/collections.js');
 check('TOOLS 有代码体检', collections.TOOLS.some((t) => t.key === 'codescan'), collections.TOOLS.map((t) => t.key));
 check('TOOLS 有 group 字段', collections.TOOLS.every((t) => !!t.group), collections.TOOLS.map((t) => t.group));
-check('TOOLS 自动化组有 5 个', collections.TOOLS.filter((t) => t.group === '自动化').length === 5, collections.TOOLS.filter((t) => t.group === '自动化').length);
+check(
+  /* v0.74.0：新增「测试配置」工具（config.yaml + testng.xml 生成），自动化组 5 → 6 */
+  'TOOLS 自动化组有 6 个',
+  collections.TOOLS.filter((t) => t.group === '自动化').length === 6,
+  collections.TOOLS.filter((t) => t.group === '自动化').map((t) => t.key)
+);
 check('TOOLS 辅助组有 3 个', collections.TOOLS.filter((t) => t.group === '辅助').length === 3, collections.TOOLS.filter((t) => t.group === '辅助').length);
 check('COLLECTIONS 用「资产」分组', collections.COLLECTIONS.every((c) => c.group === '资产'), collections.COLLECTIONS.map((c) => c.group));
 

@@ -48,6 +48,7 @@ const unit = [
   'test-codegen.cjs',
   'test-codelab.cjs',
   'test-codescan.cjs',
+  'test-config-gen.cjs',
   'test-curl.cjs',
   'test-data-safety.cjs',
   'test-debounce.cjs',

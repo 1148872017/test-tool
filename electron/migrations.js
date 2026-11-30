@@ -25,6 +25,8 @@ const { OPTION_SETS, SECRET_KEYS } = require('../shared/collections');
  * 当前数据结构版本。
  *
  * v8：新增用例级执行结果表 run_cases（评审报告 §3.2「建议的数据模型补充」）。
+ * v9：新增代码生成台账 codegen_outputs（v0.74.0，供 testng.xml 选用测试类）。
+ *     同样是**纯新增一张表**，迁移脚本只建表，records 一个字不动。
  *
  * ============================================================
  * 2026-11-29 评审批（D1~D13）**没有涨版本**，这里记一下原因，免得下次有人以为漏了
@@ -65,7 +67,7 @@ const { OPTION_SETS, SECRET_KEYS } = require('../shared/collections');
  *   两处口径必须一起前进：**加迁移时只改 SCHEMA_VERSION 一个常量**，
  *   meta 与 user_version 都由 store 自动同步，不要手写。
  */
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 /**
  * 用例级执行结果表 run_cases（唯一事实源，DDL 只写这一份）。
@@ -142,7 +144,40 @@ CREATE INDEX IF NOT EXISTS idx_records_deleted ON records(deleted_at);
 `;
 
 /**
+ * 代码生成台账（v9）。
+ *
+ * 解决什么问题：testng.xml 要列 `com.xxx.LoginTest`，但平台此前**不知道
+ * 自己生成过哪些类** —— 于是只能让人手输，手输就会打错包名，
+ * 跑起来 ClassNotFound 而 IDE 里那个类看着好好的。
+ *
+ * 两个来源都往这张表里写：
+ *   1. 代码生成时自动记一条（source = 'generated'）；
+ *   2. 扫描用户指定目录时把已有 `*Test.java` 收进来（source = 'scanned'）。
+ *
+ * 唯一键是 `fqn`：同一个类名重复生成/重复扫描都只更新最后时间，不翻倍。
+ * 唯一的注意点：SQLite 的 NULL 互不相等，所以 package_name 不允许 NULL
+ * （没有 package 的类存空串），否则唯一索引形同虚设。
+ */
+const CODEGEN_OUTPUTS_DDL = `
+CREATE TABLE IF NOT EXISTS codegen_outputs (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  fqn          TEXT NOT NULL,
+  class_name   TEXT NOT NULL,
+  package_name TEXT NOT NULL DEFAULT '',
+  language     TEXT NOT NULL DEFAULT '',
+  target       TEXT NOT NULL DEFAULT '',
+  source       TEXT NOT NULL DEFAULT 'generated',
+  source_name  TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER,
+  updated_at   INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_codegen_fqn ON codegen_outputs(fqn);
+CREATE INDEX IF NOT EXISTS idx_codegen_lang ON codegen_outputs(language);
+`;
+
+/**
  * run(api) 里可用的工具：
+ *
  *   api.records(collection)   读某个集合的记录（data 已解密，可改）
  *   api.allRecords()          读全部记录
  *   api.write(rec)            写回一条（按当前 SECRET_KEYS 重新加密，title 自动重算）
@@ -444,6 +479,20 @@ const MIGRATIONS = [
     run(api) {
       api.sql(RUN_CASES_DDL);
     }
+  },
+  {
+    to: 9,
+    /**
+     * 代码生成台账（v0.74.0）。
+     *
+     * 纯新增，同样只建表不搬数据：老库打开后 records 一个字不动。
+     * 为什么要这张表：testng.xml 需要一份「平台生成过哪些测试类」的清单，
+     * 此前完全没有这个事实源（见 CODEGEN_OUTPUTS_DDL 的注释）。
+     */
+    note: '新增代码生成台账 codegen_outputs（记录生成过的测试类，供 testng.xml 选用）',
+    run(api) {
+      api.sql(CODEGEN_OUTPUTS_DDL);
+    }
   }
 ];
 
@@ -486,4 +535,13 @@ function isPlainSecretValue(v) {
   return !(s.startsWith('enc:') || s.startsWith('raw:'));
 }
 
-module.exports = { SCHEMA_VERSION, MIGRATIONS, LINK_DDL, TRASH_DDL, RUN_CASES_DDL, plainSecretPaths, isPlainSecretValue };
+module.exports = {
+  SCHEMA_VERSION,
+  MIGRATIONS,
+  LINK_DDL,
+  TRASH_DDL,
+  RUN_CASES_DDL,
+  CODEGEN_OUTPUTS_DDL,
+  plainSecretPaths,
+  isPlainSecretValue
+};

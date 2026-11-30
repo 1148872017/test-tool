@@ -17,7 +17,8 @@ import {
   SafetyOutlined,
   FileSearchOutlined,
   LayoutOutlined,
-  DeleteOutlined
+  DeleteOutlined,
+  SettingOutlined
 } from '@ant-design/icons';
 
 const MAP: Record<string, any> = {
@@ -40,7 +41,9 @@ const MAP: Record<string, any> = {
   FileSearchOutlined,
   LayoutOutlined,
   // 回收站入口（侧栏用）
-  DeleteOutlined
+  DeleteOutlined,
+  // 测试配置（v0.74.0，自动化组）
+  SettingOutlined
 };
 
 export default function Icon({ name, style }: { name: string; style?: any }) {

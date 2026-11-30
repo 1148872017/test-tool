@@ -1188,6 +1188,59 @@ const isTrashed = (id: string) => {
     // 预览里没有真实文件系统：返回取消，界面走「没选到文件」的分支
     codegenPickClass: async () => ({ ok: false, canceled: true }),
 
+    /*
+     * v0.74.0 测试配置页（mock）
+     * 预览模式给一份**看起来真实**的台账，否则「从台账选类」那块永远是空的，
+     * 界面的排版和空态都没法看。
+     */
+    codegenOutputs: async () => ({
+      ok: true,
+      items: [
+        {
+          id: 1,
+          fqn: 'com.how2j.LoginTest',
+          className: 'LoginTest',
+          packageName: 'com.how2j',
+          language: 'java',
+          target: 'java-playwright',
+          source: 'generated',
+          sourceName: 'LoginTest.java',
+          createdAt: Date.now() - 3600000,
+          updatedAt: Date.now() - 3600000
+        },
+        {
+          id: 2,
+          fqn: 'com.how2j.api.OrderApiTest',
+          className: 'OrderApiTest',
+          packageName: 'com.how2j.api',
+          language: 'java',
+          target: 'java-restassured',
+          source: 'generated',
+          sourceName: 'OrderApiTest.java',
+          createdAt: Date.now() - 7200000,
+          updatedAt: Date.now() - 7200000
+        },
+        {
+          id: 3,
+          fqn: 'com.how2j.smoke.SmokeTest',
+          className: 'SmokeTest',
+          packageName: 'com.how2j.smoke',
+          language: 'java',
+          target: '',
+          source: 'scanned',
+          sourceName: 'D:\\proj\\src\\test\\java\\com\\how2j\\smoke\\SmokeTest.java',
+          createdAt: Date.now() - 86400000,
+          updatedAt: Date.now() - 86400000
+        }
+      ]
+    }),
+    codegenOutputRemove: async () => ({ ok: true, removed: 1 }),
+    codegenScanJava: async () => ({
+      ok: false,
+      message: '预览模式没有真实文件系统，扫描目录只在安装版里可用'
+    }),
+    configSave: async () => ({ ok: false, canceled: true }),
+
     /* ---- 皮肤（mock）---- */
     skinPickImage: async () => ({ ok: false, canceled: true }),
     skinClearImage: async () => ({ ok: true }),

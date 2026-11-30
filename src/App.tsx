@@ -14,6 +14,7 @@ import Toolbox from './pages/Toolbox';
 import CodeRunnerPage from './pages/CodeRunnerPage';
 import CodegenPage from './pages/CodegenPage';
 import ReportPage from './pages/ReportPage';
+import ConfigPage from './pages/ConfigPage';
 import CodeScanPage from './pages/CodeScanPage';
 import ScriptGenPage from './pages/ScriptGenPage';
 import SettingsPage from './pages/SettingsPage';
@@ -111,6 +112,7 @@ const TOOL_KEYS = [
   'codescan',
   'scriptgen',
   'report',
+  'config',
   'data',
   'json',
   'toolbox'
@@ -457,6 +459,7 @@ function AppBody({ boot, setBoot }: { boot: any; setBoot: (v: any) => void }) {
     codescan: () => <CodeScanPage onNavigate={setRoute} />,
     scriptgen: () => <ScriptGenPage onNavigate={setRoute} />,
     report: () => <ReportPage onNavigate={setRoute} />,
+    config: () => <ConfigPage />,
     data: () => <DataTool />,
     json: () => <JsonTool />,
     toolbox: () => <Toolbox />

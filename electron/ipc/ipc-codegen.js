@@ -149,6 +149,55 @@ function register(deps) {
     }
   }
 
+  /**
+   * 把刚生成/刚写盘的代码记进「生成台账」（v0.74.0）。
+   *
+   * 为什么在这里记：testng.xml 需要「平台生成过哪些测试类」这个清单，
+   * 而这里正好是唯一知道「刚产出了什么类」的地方。
+   * 记不上不算失败（台账是辅助信息，不能因为它挡住用户拿到文件），只 warn。
+   */
+  function recordGenerated(code, filename, targetKey) {
+    try {
+      const text = String(code || '');
+      const isPython = /\.py$/i.test(String(filename || ''));
+      let fqn = '';
+      let pkg = '';
+      let cls = '';
+      if (isPython) {
+        // Python 侧只认「类名」就够了：testng.xml 用不到它，但引擎台账里能看到生成过什么
+        const m = /\bclass\s+([A-Za-z_][\w]*)/.exec(text);
+        if (m) {
+          cls = m[1];
+          fqn = cls;
+        }
+      } else {
+        const pkgM = /\bpackage\s+([\w.]+)\s*;/.exec(text);
+        pkg = pkgM ? pkgM[1] : '';
+        const clsM =
+          /\bpublic\s+(?:final\s+|abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(text) ||
+          /\b(?:final\s+|abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(text);
+        if (clsM) {
+          cls = clsM[1];
+          fqn = pkg ? pkg + '.' + cls : cls;
+        }
+      }
+      if (!fqn) return;
+      store.upsertCodegenOutputs([
+        {
+          fqn,
+          className: cls,
+          packageName: pkg,
+          language: isPython ? 'python' : 'java',
+          target: String(targetKey || ''),
+          source: 'generated',
+          sourceName: String(filename || '')
+        }
+      ]);
+    } catch (e) {
+      console.warn('[codegen] 生成台账写入失败（不影响本次生成）：' + ((e && e.message) || e));
+    }
+  }
+
   /* ==================== 代码骨架生成 ==================== *
    * 从接口记录 / JSON / 页面元素生成 Java/Python 代码骨架。
    * 纯模板替换，不做 AST。
@@ -320,7 +369,11 @@ function register(deps) {
         dir = picked.filePaths[0];
         rememberPicked(dir);
         lastDirByTarget.set(targetKey, dir);
-        return writeCodeFile(path.join(dir, gen.filename), gen.code, gen.filename);
+        {
+          const r = writeCodeFile(path.join(dir, gen.filename), gen.code, gen.filename);
+          if (r.ok) recordGenerated(gen.code, gen.filename, targetKey);
+          return r;
+        }
       }
       // response === 0：覆盖，往下走
     }
@@ -328,7 +381,198 @@ function register(deps) {
     try {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(full, gen.code, 'utf8');
+      // v0.74.0：记进生成台账（供 testng.xml 选用）；失败不影响本次保存
+      recordGenerated(gen.code, gen.filename, targetKey);
       return { ok: true, file: full, filename: gen.filename };
+    } catch (err) {
+      return { ok: false, message: '写文件失败：' + (err && err.message) };
+    }
+  });
+
+  /* ==================== 代码生成台账（v0.74.0） ==================== *
+   * testng.xml 需要「平台生成过哪些测试类」，此前没有这个事实源。
+   * 生成时自动记（见 recordGenerated），这里再给两条读写通道 + 一条扫描。
+   * -------------------------------------------------------------- */
+
+  handle('codegen:outputs', async (e, payload = {}) => {
+    assertUnlocked();
+    const filter = {
+      language: String(payload.language || '').trim(),
+      source: String(payload.source || '').trim(),
+      limit: Number(payload.limit) || 0
+    };
+    return { ok: true, items: store.listCodegenOutputs(filter) };
+  });
+
+  handle('codegen:outputs:remove', async (e, payload = {}) => {
+    assertUnlocked();
+    return { ok: true, ...store.removeCodegenOutput(payload.id || payload.fqn) };
+  });
+
+  /**
+   * 扫描用户指定目录，把已有的 Java 测试类收进台账。
+   *
+   * 只读：不写用户的源码目录，只把「类名 + 包名」记进库。
+   * 为什么需要：有些类是**用户自己在 IDE 里写的**（不是平台生成的），
+   * testng.xml 也要能把它们排进去，否则每加一个手写用例就得手输一次类名。
+   *
+   * 安全：dir 必须已被信任（assertPathIn 与会话白名单），且有深度/数量上限，
+   * 免得选到 C:\ 就开始全盘递归。
+   */
+  handle('codegen:scanJava', async (e, payload = {}) => {
+    assertUnlocked();
+    const wantDir = String(payload.dir || '').trim();
+    let dir = wantDir;
+    if (!dir) {
+      const picked = await dialog.showOpenDialog(getWindow(), {
+        title: '选择 Java 源码目录（扫 *Test.java）',
+        properties: ['openDirectory']
+      });
+      if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true };
+      dir = picked.filePaths[0];
+      rememberPicked(dir);
+    } else {
+      const bad = assertPathIn(dir);
+      if (bad) return bad;
+    }
+
+    const MAX_DEPTH = 8;
+    const MAX_FILES = 2000;
+    const MAX_BYTES = 512 * 1024;
+    const found = [];
+    const errors = [];
+    let visited = 0;
+
+    /** 与渲染层共用同一个解析器（避免主进程再写一份，两份必然漂移） */
+    const parseJavaClass = require('../../shared/testngGen.js').parseJavaClass;
+
+    function walk(dirPath, depth) {
+      if (depth > MAX_DEPTH || visited >= MAX_FILES) return;
+      let entries = [];
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch (err) {
+        errors.push(String(dirPath) + '：' + ((err && err.message) || err));
+        return;
+      }
+      for (const ent of entries) {
+        if (visited >= MAX_FILES) return;
+        const name = ent.name;
+        // 跳过明显无关的重目录
+        if (ent.isDirectory()) {
+          if (['node_modules', '.git', 'target', 'build', 'out', 'dist', '.idea', '.gradle'].includes(name)) continue;
+          walk(path.join(dirPath, name), depth + 1);
+          continue;
+        }
+        if (!/\.java$/i.test(name)) continue;
+        // 只收像测试的类：*Test.java / *Tests.java / Test*.java
+        if (!/(Test|Tests|TestCase)s?\.java$/i.test(name) && !/^Test[\w]*\.java$/i.test(name)) continue;
+        visited += 1;
+        const full = path.join(dirPath, name);
+        try {
+          const st = fs.statSync(full);
+          if (!st.isFile() || st.size > MAX_BYTES) continue;
+          const src = fs.readFileSync(full, 'utf8');
+          const parsed = parseJavaClass ? parseJavaClass(src) : null;
+          if (parsed && parsed.fqn) {
+            found.push({
+              fqn: parsed.fqn,
+              className: parsed.className,
+              packageName: parsed.packageName,
+              language: 'java',
+              target: '',
+              source: 'scanned',
+              sourceName: full
+            });
+          }
+        } catch (err) {
+          errors.push(name + '：' + ((err && err.message) || err));
+        }
+      }
+    }
+
+    walk(dir, 0);
+
+    let written = 0;
+    let skipped = 0;
+    if (found.length) {
+      const r = store.upsertCodegenOutputs(found);
+      written = r.written;
+      skipped = r.skipped;
+    }
+    return {
+      ok: true,
+      dir,
+      scanned: visited,
+      found: found.length,
+      written,
+      skipped,
+      truncated: visited >= MAX_FILES,
+      errors: errors.slice(0, 5)
+    };
+  });
+
+  /**
+   * 保存配置文件（config.yaml / testng.xml）。
+   *
+   * 为什么不复用 codegen:save：
+   *   那个通道按 targetKey 校验扩展名（java 只收 .java、python 只收 .py），
+   *   而配置文件的扩展名是 .yaml / .xml —— 硬塞进去会撞在守卫上。
+   *   另开一条通道比放宽那条守卫安全：后者会让「代码生成」也能写出任意后缀。
+   *
+   * payload:
+   *   dir       保存目录（空 = 弹选择框）
+   *   filename  单段文件名，扩展名必须 .yaml/.yml/.xml
+   *   content   文件内容
+   */
+  handle('config:save', async (e, payload = {}) => {
+    assertUnlocked();
+    const name = String(payload.filename || '').trim();
+    if (!name) return { ok: false, message: '缺少文件名' };
+    if (/[\\/]/.test(name) || name.indexOf('..') >= 0 || name.startsWith('.')) {
+      return { ok: false, message: '文件名只能是单段名字，不能带目录' };
+    }
+    const ext = name.slice(name.lastIndexOf('.')).toLowerCase();
+    if (['.yaml', '.yml', '.xml'].indexOf(ext) < 0) {
+      return { ok: false, message: '这个通道只写 .yaml / .yml / .xml（收到 ' + ext + '）' };
+    }
+    const content = typeof payload.content === 'string' ? payload.content : '';
+    if (!content) return { ok: false, message: '内容为空，没有可写的东西' };
+
+    let dir = String(payload.dir || '').trim();
+    if (dir) {
+      const bad = assertPathIn(dir);
+      if (bad) return bad;
+    } else {
+      const picked = await dialog.showOpenDialog(getWindow(), {
+        title: '选择保存目录',
+        properties: ['openDirectory']
+      });
+      if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true };
+      dir = picked.filePaths[0];
+      rememberPicked(dir);
+    }
+
+    const full = path.join(dir, name);
+    // 覆盖前问一句：配置文件常被手改（填真实地址/密码），静默覆盖会抹掉
+    if (fs.existsSync(full)) {
+      const answer = await dialog.showMessageBox(getWindow(), {
+        type: 'warning',
+        title: '文件已存在',
+        message: '这个目录里已经有 ' + name + ' 了',
+        detail: full + '\n\n覆盖会丢掉你在这个文件里做过的修改。',
+        buttons: ['覆盖', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true
+      });
+      if (answer.response !== 0) return { ok: false, canceled: true };
+    }
+
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(full, content, 'utf8');
+      return { ok: true, file: full, filename: name };
     } catch (err) {
       return { ok: false, message: '写文件失败：' + (err && err.message) };
     }

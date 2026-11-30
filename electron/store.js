@@ -739,6 +739,8 @@ async function init(dataDir) {
      *   但都走这个函数/那两处 DDL —— 少了它，那些路径上 run_cases 会「写着写着表没了」。
      */
     db.run(migrations.RUN_CASES_DDL);
+    // v0.74.0：代码生成台账同理 —— 换库/重建空库的路径不走 migrate()，必须在这里兜住
+    db.run(migrations.CODEGEN_OUTPUTS_DDL);
 
     // 老数据库先升级结构，再写回磁盘
     if (existed) {
@@ -1229,6 +1231,7 @@ function clearLocalData() {
   db.run(migrations.LINK_DDL);
   // 清库后重建的空库同样要带 run_cases（否则归档会往一张不存在的表里写）
   db.run(migrations.RUN_CASES_DDL);
+  db.run(migrations.CODEGEN_OUTPUTS_DDL);
   setMeta('schemaVersion', migrations.SCHEMA_VERSION);
   ensureTrashSchema();
   syncUserVersion();
@@ -2089,6 +2092,139 @@ function saveRunCases(runId, cases) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 代码生成台账（codegen_outputs，表结构见 migrations.CODEGEN_OUTPUTS_DDL）
+ *
+ * 为什么需要：testng.xml 要列「跑哪几个类」，而平台此前不知道自己生成过什么。
+ * 手输包名/类名打错一个字母 → 跑起来 ClassNotFound，IDE 里那个类却好好的。
+ *
+ * 两个写入来源：
+ *   source='generated'  代码生成时自动记一条
+ *   source='scanned'    扫描用户指定目录时把已有 *Test.java 收进来
+ *
+ * 唯一键是 fqn：同一类重复生成/重复扫描只更新时间，不翻倍。
+ * ------------------------------------------------------------------ */
+
+/** 归一化一条台账条目；fqn 不合法返回 null（调用方据此跳过并计数） */
+function normalizeCodegenOutput(input) {
+  const it = input || {};
+  const fqn = String(it.fqn || '').trim();
+  if (!fqn) return null;
+  const parts = fqn.split('.');
+  if (!parts.every((p) => /^[A-Za-z_$][\w$]*$/.test(p))) return null;
+  const last = parts[parts.length - 1];
+  return {
+    fqn,
+    className: String(it.className || last).trim() || last,
+    packageName: String(it.packageName || (parts.length > 1 ? parts.slice(0, -1).join('.') : '')).trim(),
+    language: String(it.language || '').trim(),
+    target: String(it.target || '').trim(),
+    source: String(it.source || 'generated').trim() === 'scanned' ? 'scanned' : 'generated',
+    sourceName: String(it.sourceName || '').trim()
+  };
+}
+
+/**
+ * 写入/更新台账（upsert by fqn）。
+ * @param {object[]|object} entries
+ * @returns {{written:number, skipped:number}}
+ */
+function upsertCodegenOutputs(entries) {
+  if (!db) throw errWithCode('STORE_NOT_READY', '数据库还没打开，不能写生成台账');
+  const list = Array.isArray(entries) ? entries : [entries];
+  const now = Date.now();
+  const rows = [];
+  let skipped = 0;
+  for (const e of list) {
+    const r = normalizeCodegenOutput(e);
+    if (!r) {
+      skipped++;
+      continue;
+    }
+    rows.push(r);
+  }
+  if (rows.length) {
+    withTransaction(() => {
+      for (const r of rows) {
+        run(
+          'INSERT INTO codegen_outputs ' +
+            '(fqn, class_name, package_name, language, target, source, source_name, created_at, updated_at) ' +
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+            'ON CONFLICT(fqn) DO UPDATE SET ' +
+            'class_name = excluded.class_name, package_name = excluded.package_name, ' +
+            'language = excluded.language, target = excluded.target, source = excluded.source, ' +
+            'source_name = excluded.source_name, updated_at = excluded.updated_at',
+          [r.fqn, r.className, r.packageName, r.language, r.target, r.source, r.sourceName, now, now]
+        );
+      }
+    });
+    schedulePersist();
+  }
+  return { written: rows.length, skipped };
+}
+
+/**
+ * 列出台账（按最近更新优先）。
+ * @param {{language?:string, source?:string, limit?:number}} [filter]
+ */
+function listCodegenOutputs(filter) {
+  if (!db) return [];
+  const f = filter || {};
+  const where = [];
+  const params = [];
+  if (f.language) {
+    where.push('language = ?');
+    params.push(String(f.language));
+  }
+  if (f.source) {
+    where.push('source = ?');
+    params.push(String(f.source));
+  }
+  const limit = Number(f.limit);
+  const sql =
+    'SELECT id, fqn, class_name, package_name, language, target, source, source_name, created_at, updated_at ' +
+    'FROM codegen_outputs' +
+    (where.length ? ' WHERE ' + where.join(' AND ') : '') +
+    ' ORDER BY updated_at DESC' +
+    (Number.isFinite(limit) && limit > 0 ? ' LIMIT ' + Math.min(Math.floor(limit), 5000) : '');
+  const stmt = db.prepare(sql);
+  try {
+    if (params.length) stmt.bind(params);
+    const out = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject();
+      out.push({
+        id: r.id,
+        fqn: r.fqn,
+        className: r.class_name,
+        packageName: r.package_name,
+        language: r.language,
+        target: r.target,
+        source: r.source,
+        sourceName: r.source_name,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      });
+    }
+    return out;
+  } finally {
+    stmt.free();
+  }
+}
+
+/** 按 id 或 fqn 删除台账条目 */
+function removeCodegenOutput(idOrFqn) {
+  if (!db) throw errWithCode('STORE_NOT_READY', '数据库还没打开');
+  const key = String(idOrFqn === undefined || idOrFqn === null ? '' : idOrFqn).trim();
+  if (!key) return { removed: 0 };
+  if (/^\d+$/.test(key)) run('DELETE FROM codegen_outputs WHERE id = ?', [Number(key)]);
+  else run('DELETE FROM codegen_outputs WHERE fqn = ?', [key]);
+  const res = db.exec('SELECT changes() AS n');
+  const removed = res && res.length && res[0].values && res[0].values.length ? Number(res[0].values[0][0]) : 0;
+  if (removed) schedulePersist();
+  return { removed };
+}
+
+/* ------------------------------------------------------------------ *
  * 接口只读镜像（OpenAPI → apis 集合）
  *
  * 幂等 upsert，唯一键 method + url。
@@ -2806,6 +2942,7 @@ function restoreFrom(filePath) {
       next.run(migrations.LINK_DDL);
       // 外来的老库也要有 run_cases（和 init 同一个理由：换库路径不走 migrate 时兜住）
       next.run(migrations.RUN_CASES_DDL);
+      next.run(migrations.CODEGEN_OUTPUTS_DDL);
       migrated = migrate({ backup: false });
       ensureTrashSchema();
       // 迁移之后再校验一次：迁移把结构改坏也要在这里拦住
@@ -3155,6 +3292,16 @@ module.exports = {
    */
   runCases,
   saveRunCases,
+  /**
+   * 代码生成台账（codegen_outputs，v9）：
+   *   listCodegenOutputs(filter)      读台账（按最近更新优先）
+   *   upsertCodegenOutputs(entries)   写/更新（按 fqn upsert，不翻倍）
+   *   removeCodegenOutput(idOrFqn)    删一条
+   * 给 testng.xml 生成器提供「平台生成过哪些测试类」这个事实源。
+   */
+  listCodegenOutputs,
+  upsertCodegenOutputs,
+  removeCodegenOutput,
   /* ---- 事务边界（D11：persist 在事务里会抛 PERSIST_IN_TRANSACTION） ---- */
   withTransaction,
   inTransaction,

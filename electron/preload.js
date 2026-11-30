@@ -132,6 +132,11 @@ contextBridge.exposeInMainWorld('api', {
   codegenPreview: (payload) => invoke('codegen:preview', payload),
   codegenSave: (payload) => invoke('codegen:save', payload),
   codegenPickClass: () => invoke('codegen:pickClass'),
+  // v0.74.0：代码生成台账 + 扫目录 + 配置文件落盘（测试配置页用）
+  codegenOutputs: (payload) => invoke('codegen:outputs', payload),
+  codegenOutputRemove: (payload) => invoke('codegen:outputs:remove', payload),
+  codegenScanJava: (payload) => invoke('codegen:scanJava', payload),
+  configSave: (payload) => invoke('config:save', payload),
 
   // ---- 皮肤 ----
   skinPickImage: () => invoke('skin:pickImage'),
