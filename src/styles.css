@@ -2488,6 +2488,28 @@ body {
   color: var(--text-2);
 }
 
+/*
+ * v0.73.5：账号文字可点即复制。
+ *
+ * 为什么加 hover 下划线而不是一直带下划线：
+ *   这一列每行都有一条，常驻下划线会让表格看着像一堆链接，抢了「用途」的注意力。
+ * 为什么保留 :focus-visible：
+ *   它带 role="button" + tabIndex，纯键盘用户要能看到焦点在哪（U2 那批修的就是这个）。
+ */
+.accounts-table .acct-account.copyable {
+  cursor: pointer;
+}
+.accounts-table .acct-account.copyable:hover {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.accounts-table .acct-account.copyable:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 /* 选账号弹窗 */
 .account-picker {
   display: flex;

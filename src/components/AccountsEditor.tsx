@@ -216,6 +216,28 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
     toast('密码已复制，30 秒后自动清空');
   };
 
+  /**
+   * v0.73.5：点账号文字即复制（用户要求：点 admin 就复制 admin，配合复制密码更顺手）。
+   *
+   * **和密码共用同一套「定时清空剪贴板」机制**（用户明确要求）：
+   *   两个都传敏感标志 → 主进程 30 秒后清空。
+   *   账号确实不如密码敏感，但它是登录凭据的另一半，而且复制完通常立刻就粘掉了，
+   *   留在剪贴板里没有任何好处。更重要的是：一套机制比两套好维护 ——
+   *   否则以后调「清空时间」要改两处，迟早有一处忘掉。
+   *
+   * 只在**只读**视图里可点：编辑态那格是输入框，点它是为了改值。
+   */
+  const copyAccount = async (account: string) => {
+    const v = String(account || '').trim();
+    if (!v) return;
+    try {
+      await (window as any).api.copy(v, true);
+      toast('账号已复制，30 秒后自动清空');
+    } catch (e: any) {
+      toast('复制失败：' + (e && e.message ? e.message : e), 'error');
+    }
+  };
+
   // 只读：5 列表格（用途/账号 / 密码 / 角色 / 备注 / 默认）
   if (readOnly) {
     if (!rows.length) return <span className="muted">—</span>;
@@ -252,9 +274,27 @@ export default function AccountsEditor({ value, onChange, readOnly }: Props) {
                 <span className="acct-label" title={r.label || ''}>
                   {r.label || <span className="muted">—</span>}
                 </span>
-                <span className="acct-account mono" title={r.account || ''}>
-                  {r.account || '—'}
-                </span>
+                {r.account ? (
+                  <Tooltip title="点一下复制账号">
+                    <span
+                      className="acct-account mono copyable"
+                      title={r.account}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => copyAccount(r.account)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          copyAccount(r.account);
+                        }
+                      }}
+                    >
+                      {r.account}
+                    </span>
+                  </Tooltip>
+                ) : (
+                  <span className="acct-account mono">—</span>
+                )}
               </td>
               <td>
                 {r.password ? (

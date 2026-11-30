@@ -66,19 +66,17 @@ export default function OptionEditor({ only }: Props = {}) {
     applyAll().catch(() => {});
   }, []);
 
-  const save = async (key: string, items: any[], label: string) => {
-    setBusy(key);
-    try {
-      await api.saveOptions(key, items);
-      invalidateOptions();
-      await applyAll();
-      toast(label + '已保存');
-    } catch (e: any) {
-      toast('保存失败：' + (e && e.message ? e.message : e), 'error');
-    } finally {
-      setBusy('');
-    }
-  };
+  /*
+   * v0.73.5：删掉了原来的 save()。
+   *
+   * 它做的是「写盘 + invalidateOptions + applyAll（重读全部）」，只有手动点「保存」才触发。
+   * 现在添加 / 删除 / 改名（失焦）/ 改色都走 persist 即时落盘，保存按钮已按用户要求去掉，
+   * save() 就成了没人调用的死代码 —— 留着一个「看起来该用但没人用」的函数，
+   * 下次维护者会以为还有手动保存这条路。
+   *
+   * 它唯一的独特行为是 applyAll()，而那个行为现在是**有害**的（会覆盖其它组未保存的改动），
+   * 所以也没有保留的理由。
+   */
 
   const addEnv = () => {
     const label = newEnv.trim();
@@ -216,15 +214,7 @@ export default function OptionEditor({ only }: Props = {}) {
         <span>
           {cfg.title} <span className="muted">（{cfg.list.length}）</span>
         </span>
-        <Button
-          size="small"
-          type="primary"
-          ghost
-          loading={busy === cfg.key}
-          onClick={() => save(cfg.key, cfg.list, cfg.title)}
-        >
-          保存
-        </Button>
+        {/* v0.73.5：去掉「保存」按钮 —— 改名（失焦）/ 添加 / 删除都即时落盘 */}
       </div>
       {cfg.list.map((item, i) => (
         <div className="opt-row" key={i}>
@@ -235,6 +225,8 @@ export default function OptionEditor({ only }: Props = {}) {
               next[i] = e.target.value;
               cfg.setList(next);
             }}
+            /* 改名在失焦时落盘（理由同环境的 label） */
+            onBlur={() => persist(cfg.key, cfg.list, cfg.title)}
             style={{ width: 240 }}
           />
           <Button
@@ -284,9 +276,10 @@ export default function OptionEditor({ only }: Props = {}) {
           <span>
             环境 <span className="muted">（{env.length}）</span>
           </span>
-          <Button size="small" type="primary" ghost loading={busy === 'env'} onClick={() => save('env', env, '环境')}>
-            保存
-          </Button>
+          {/*
+            v0.73.5：**去掉「保存」按钮** —— 添加/删除/改名/改色现在都即时落盘，
+            留个按钮反而让人以为「不点就不生效」。用户明确要求去掉。
+          */}
         </div>
         {env.map((item, i) => (
           <div className="opt-row" key={item.value}>
@@ -297,6 +290,8 @@ export default function OptionEditor({ only }: Props = {}) {
                 next[i] = { ...item, label: e.target.value };
                 setEnv(next);
               }}
+              /* 改名在失焦时落盘：敲每个字都写盘会把「资产管理系统」拆成一串碎词 */
+              onBlur={() => persist('env', env, '环境')}
               style={{ width: 200 }}
             />
             <Select
@@ -307,6 +302,8 @@ export default function OptionEditor({ only }: Props = {}) {
                 const next = env.slice();
                 next[i] = { ...item, color: c };
                 setEnv(next);
+                /* 选颜色是一次性动作，直接存 */
+                persist('env', next, '环境');
               }}
               style={{ width: 84 }}
             />
@@ -347,9 +344,7 @@ export default function OptionEditor({ only }: Props = {}) {
           <span>
             角色 / 权限 <span className="muted">（{role.length}）</span>
           </span>
-          <Button size="small" type="primary" ghost loading={busy === 'role'} onClick={() => save('role', role, '角色')}>
-            保存
-          </Button>
+          {/* v0.73.5：去掉「保存」按钮 —— 添加 / 删除即时落盘 */}
         </div>
         <div className="opt-tags">
           {role.map((r, i) => (
@@ -391,9 +386,7 @@ export default function OptionEditor({ only }: Props = {}) {
           <span>
             标签 <span className="muted">（{tags.length}）</span>
           </span>
-          <Button size="small" type="primary" ghost loading={busy === 'tags'} onClick={() => save('tags', tags, '标签')}>
-            保存
-          </Button>
+          {/* v0.73.5：去掉「保存」按钮 —— 添加 / 删除即时落盘 */}
         </div>
         <div className="opt-tags">
           {tags.map((t, i) => (

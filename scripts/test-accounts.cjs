@@ -388,6 +388,46 @@ check('顶层 password：搜不到', !hay3.includes('secret123'), hay3);
   check('appendOptionValue 仍在 options.ts（单一事实源）', /export function appendOptionValue/.test(optSrc), 'missing');
 }
 
+/* ---------- v0.73.5：去掉「保存」按钮 + 账号可点复制 ---------- */
+{
+  const optEditorSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'OptionEditor.tsx'), 'utf8');
+  // 只数 JSX 里的按钮文字，不算注释（注释里会写「保存」二字解释为什么删）
+  const btnSaveCount = (optEditorSrc.match(/>\s*保存\s*</g) || []).length;
+  check('v0.73.5：选项配置里没有「保存」按钮了（改了就存，不留按钮）', btnSaveCount === 0, btnSaveCount);
+  check(
+    'v0.73.5：改名走失焦落盘（不是每个字符都写盘）',
+    /onBlur=\{\(\) => persist\('env'/.test(optEditorSrc) && /onBlur=\{\(\) => persist\(cfg\.key/.test(optEditorSrc),
+    '改名没有 onBlur 保存'
+  );
+  check(
+    'v0.73.5：改环境颜色立即落盘（选颜色是一次性动作）',
+    /persist\('env', next, '环境'\)/.test(optEditorSrc),
+    '改色没有即时保存'
+  );
+
+  const editorSrc3 = fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'AccountsEditor.tsx'), 'utf8');
+  check(
+    'v0.73.5：账号文字可点复制（有 copyAccount 且绑定到单元格）',
+    /const copyAccount = async/.test(editorSrc3) && /onClick=\{\(\) => copyAccount\(r\.account\)\}/.test(editorSrc3),
+    '没有点账号复制'
+  );
+  check(
+    'v0.73.5：点账号复制走 api.copy(值, true) —— 与密码共用「30 秒后自动清空」同一套机制',
+    /api\.copy\(v, true\)/.test(editorSrc3),
+    '账号复制没有共用敏感模式'
+  );
+  check(
+    'v0.73.5：账号与密码用同一个清空提示（「30 秒后自动清空」）',
+    (editorSrc3.match(/30 秒后自动清空/g) || []).length >= 2,
+    '两处提示文案不一致'
+  );
+  check(
+    'v0.73.5：账号可键盘触达（role=button + tabIndex + Enter/Space）',
+    /role="button"/.test(editorSrc3) && /tabIndex=\{0\}/.test(editorSrc3) && /e\.key === 'Enter'/.test(editorSrc3),
+    '键盘不可达'
+  );
+}
+
 /* ---------- v0.73.4：设置页「添加」要立即落盘 ---------- */
 /**
  * 用户复现路径：「设置添加角色 → 回去编辑 → 复现问题」。
