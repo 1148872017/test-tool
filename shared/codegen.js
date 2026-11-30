@@ -676,9 +676,16 @@ public abstract class <%= className %> {
 <% if (useConfig) { -%>
                         // 无头/窗口由配置决定（browser.headless），CI 上不用再记一个 -D 参数
                         .setHeadless(Config.getBool("browser.headless", false))
-                        // slowMo 是「边调边看」的调试旋钮，config.yaml 里没有这个键
-                        //（不发明配置项），所以默认不拖慢；要看执行过程仍可 -DslowMo=500
-                        .setSlowMo(Double.parseDouble(System.getProperty("slowMo", "0"))));
+                        /*
+                         * v0.74.6：slowMo 也走配置（browser.slowMo）。
+                         *
+                         * 以前它单独用 -DslowMo=500，理由是「configBlocks 里没有这个键，不发明」。
+                         * 但结果是同一个类的三个启动参数分居两处：headless / timeoutMs 在
+                         * 配置文件里，slowMo 在命令行 —— 用户想调慢一点，不知道该改哪边。
+                         * 现在 configBlocks 的 browser 段补上了 slowMo（默认 0，CI 不拖慢），
+                         * 三个参数口径统一。
+                         */
+                        .setSlowMo(Config.getInt("browser.slowMo", 0)));
 <% } else { -%>
                         // 想后台跑：-Dheadless=true（CI 上必须，否则启动即失败）
                         .setHeadless(Boolean.parseBoolean(System.getProperty("headless", "false")))
@@ -824,6 +831,19 @@ public final class Config {
      * 这样单跑一个用例（没带配置文件）也能跑起来。
      */
     public static synchronized void load(String... candidates) {
+        /*
+         * v0.74.6：无参调用**幂等** —— 已经加载过就直接返回。
+         *
+         * 为什么必须这样：load() 原来每次都重新读文件。
+         * 于是「Config.load("config-staging.yaml") 之后又 new DbHelper()」会把
+         * 预发配置**静默覆盖**成 config.yaml（DbHelper 构造函数里调的是无参 load），
+         * 用户显式指定的东西就这么没了 —— 而且没有任何提示。
+         *
+         * 边界：**显式传名字时仍然强制重读**（那是调用方的明确意图，不是碰巧）。
+         */
+        if ((candidates == null || candidates.length == 0) && !loadedFrom.isEmpty()) {
+            return;
+        }
         String[] tries;
         if (candidates != null && candidates.length > 0) {
             tries = candidates;
@@ -1146,6 +1166,11 @@ public final class LoginHelper {
             throw new IllegalArgumentException("登录：page 不能为空（先 BaseTest 里 createPage）");
         }
 
+        // v0.74.6：自己也 load 一次 —— 幂等，所以不会覆盖调用方的显式指定；
+        // 但能让「单独调用 login()」的场景有配置可读（以前它假设别人已经 load 过，
+        // 单独用时选择器全走默认值，跑到一半才失败）。
+        Config.load();
+
         String label = (accountLabel == null || accountLabel.trim().isEmpty())
                 ? Config.get("login.defaultAccount", "")
                 : accountLabel.trim();
@@ -1219,6 +1244,10 @@ def login(page, account_label: str = "") -> None:
     if page is None:
         raise ValueError("登录：page 不能为空（先在 fixture 里创建 page）")
 
+    _load_config()
+
+    # v0.74.6：自己也 load 一次（load 是幂等的，不会覆盖调用方的显式指定），
+    # 让「单独调用 login()」也有配置可读
     _load_config()
 
     label = (account_label or "").strip() or _get("login.defaultAccount", "")

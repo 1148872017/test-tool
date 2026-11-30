@@ -213,6 +213,23 @@ const CONFIG_BLOCKS = [
       { key: 'headless', label: '无头模式', type: 'bool', default: true },
       { key: 'timeoutMs', label: '默认超时（毫秒）', type: 'number', placeholder: '30000', default: 30000 },
       {
+        key: 'slowMo',
+        label: '每步间隔（毫秒）',
+        type: 'number',
+        placeholder: '0',
+        default: 0,
+        /**
+         * v0.74.6：补这个键是**为了消除一处不一致**。
+         *
+         * 之前基类里 headless / timeoutMs 读配置，唯独 slowMo 走
+         * `-DslowMo=500`（理由是「不发明配置里没有的键」）。
+         * 结果同一个类的两个参数分居两处：想调慢一点，用户不知道该改文件还是改命令行。
+         *
+         * 默认 0（不拖慢，CI 友好）；本地想「边调边看」就填 500。
+         */
+        hint: '0 = 不拖慢（CI 用）；本地调试想要「边调边看」填 500 左右'
+      },
+      {
         key: 'viewport',
         label: '视口',
         type: 'text',

@@ -321,6 +321,10 @@ function generateConfig(input = {}) {
       const n = Number(br.timeoutMs);
       out.push(line(1, 'timeoutMs', Number.isFinite(n) ? n : String(br.timeoutMs)));
     }
+    if (br.slowMo !== undefined && br.slowMo !== null && String(br.slowMo).trim() !== '') {
+      const n = Number(br.slowMo);
+      out.push(line(1, 'slowMo', Number.isFinite(n) ? n : String(br.slowMo)));
+    }
     if (String(br.viewport || '').trim()) out.push(line(1, 'viewport', String(br.viewport).trim()));
     if (br.retry !== undefined && br.retry !== null && String(br.retry).trim() !== '') {
       const n = Number(br.retry);

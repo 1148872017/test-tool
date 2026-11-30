@@ -396,13 +396,19 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
     ''
   );
   /*
-   * slowMo 是「边调边看」的调试旋钮，configBlocks 的 browser 段里**没有**这个键。
-   * 不许为了读配置去发明 browser.slowMo —— 配置键的唯一事实源是 shared/configBlocks.js，
-   * 生成器自己编一个键，config.yaml 里永远不会有它，用户会以为读到了 0。
+   * slowMo：v0.74.6 **改了设计**，这条断言跟着翻转。
+   *
+   * 以前（gen 子代理那版）：configBlocks 的 browser 段里没有 slowMo，
+   * 所以生成器读 `browser.slowMo` 属于「发明一个 config.yaml 里永远没有的键」，
+   * 用户会以为读到了 0 —— 那条断言当时是对的。
+   *
+   * 现在：为了消除「headless 在配置里、slowMo 在命令行」这种同一类参数分居两处的别扭，
+   * 我给 configBlocks 补上了 `browser.slowMo`（默认 0）。有键了，读它就是正当的。
+   * 这条断言改成守「配置块里真的有这个键」—— 否则生成器又变成在发明键。
    */
   check(
-    '基类 useConfig=true：不发明配置里没有的 browser.slowMo',
-    baseCfg.ok && baseCfg.code.indexOf('browser.slowMo') < 0,
+    'v0.74.6：基类读 browser.slowMo（前提是配置块里真有这个键）',
+    baseCfg.ok && baseCfg.code.indexOf('browser.slowMo') >= 0,
     baseCfg.ok ? baseCfg.code.split('\n').filter((l) => l.indexOf('slowMo') >= 0) : ''
   );
   check(
@@ -587,6 +593,83 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
   check(
     'v0.74.2：配置页按 wide / list / accountRefs 决定是否占整行',
     /f\.type === 'list' \|\| f\.type === 'accountRefs' \|\| f\.wide === true/.test(pageSrc),
+    ''
+  );
+}
+
+/* ============================================================
+ * 15. v0.74.6：三处职责边界修正（用户问「基类和配置读取器是否重复」引出的）
+ * ============================================================
+ * 结论是**不重复**：基类管对象生命周期，Config 管数据访问。
+ * 但顺着这个疑问挖到三个真问题，都在这里钉住。
+ */
+{
+  const codegen = require(path.join(ROOT, 'shared', 'codegen.js'));
+
+  console.log('\n--- ① Config.load() 幂等 ---');
+  const conf = codegen.generate('java-config', { className: 'Config', packageName: 'com.test' });
+  check(
+    'v0.74.6：无参调用且已加载 → 直接返回（不重读、不覆盖）',
+    /candidates\.length == 0\)\s*&&\s*!loadedFrom\.isEmpty\(\)/.test(conf.code),
+    ''
+  );
+  check(
+    'v0.74.6：显式传名字时仍强制重读（幂等 ≠ 只读一次）',
+    /candidates == null \|\| candidates\.length == 0/.test(conf.code),
+    ''
+  );
+  check(
+    'v0.74.6：注释写清了「会静默覆盖用户显式指定的配置」这个 bug',
+    conf.code.indexOf('静默覆盖') >= 0,
+    ''
+  );
+
+  console.log('\n--- ② 登录辅助自己也 load ---');
+  const loginJ = codegen.generate('java-login-helper', { className: 'LoginHelper', packageName: 'com.test' });
+  check(
+    'v0.74.6：Java 登录辅助调 Config.load()（单独用时也有配置可读）',
+    (loginJ.code.match(/^\s*Config\.load\(\);/gm) || []).length === 1,
+    ''
+  );
+  const loginP = codegen.generate('python-login-helper', { className: 'login_helper' });
+  check(
+    'v0.74.6：Python 登录辅助在 login() 里调 _load_config()',
+    /def login[\s\S]{0,900}?_load_config\(\)/.test(loginP.code),
+    ''
+  );
+
+  console.log('\n--- ③ slowMo 走配置（三个浏览器参数统一）---');
+  const baseOn = codegen.generate('java-playwright-base', { className: 'BaseTest', packageName: 'com.test', useConfig: true });
+  check('v0.74.6：开开关时 slowMo 读 browser.slowMo', baseOn.code.indexOf('browser.slowMo') >= 0, '');
+  check('v0.74.6：开开关时不再用 -D slowMo', baseOn.code.indexOf('System.getProperty("slowMo"') < 0, '');
+  check(
+    'v0.74.6：headless / timeoutMs / slowMo 三个参数都在配置里（不再分居两处）',
+    baseOn.code.indexOf('browser.headless') >= 0 &&
+      baseOn.code.indexOf('browser.timeoutMs') >= 0 &&
+      baseOn.code.indexOf('browser.slowMo') >= 0,
+    ''
+  );
+  const baseOff = codegen.generate('java-playwright-base', { className: 'BaseTest', packageName: 'com.test' });
+  check(
+    'v0.74.6：关开关时仍用 -D slowMo（该分支不读配置，行为不变）',
+    baseOff.code.indexOf('System.getProperty("slowMo"') >= 0,
+    ''
+  );
+
+  const browserBlk = CONFIG_BLOCKS.find((b) => b.key === 'browser');
+  const slowField = browserBlk && browserBlk.fields.find((f) => f.key === 'slowMo');
+  check('v0.74.6：配置块 browser 有 slowMo 字段', !!slowField, browserBlk && browserBlk.fields.map((f) => f.key));
+  check('v0.74.6：slowMo 默认 0（CI 不拖慢）', slowField && slowField.default === 0, slowField && slowField.default);
+  check(
+    'v0.74.6：slowMo 会写进 config.yaml',
+    /slowMo: 500/.test(
+      generateConfig({
+        blocks: {
+          env: { name: 'test', baseUrl: 'https://x.local' },
+          browser: { name: 'chromium', headless: true, timeoutMs: 30000, slowMo: 500 }
+        }
+      }).code
+    ),
     ''
   );
 }
