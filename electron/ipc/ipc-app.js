@@ -118,7 +118,15 @@ function register(deps) {
     encryptionAvailable: security.available(),
     backups: store.listBackups(),
     // D2：写盘状态也在这里带一份，界面首屏就能判断「上次是不是没写成功」
-    persistState: store.getPersistState()
+    persistState: store.getPersistState(),
+    /**
+     * 库体积 + 各集合条数（设置页「数据与备份」显示「当前库 12.4 MB / 1,203 条」）。
+     *
+     * 为什么放在 app:info 而不是单开一条通道：设置页本来就要调它（版本/目录/备份都在这），
+     * 多带一个轻量字段比多一条通道便宜。stats 本身是 O(1) 的（PRAGMA + COUNT(*)），
+     * 不是「导出整库量体积」那种自伤操作 —— 那正是要防的。
+     */
+    dbStats: store.dbStats()
   }));
 
   handle('app:lock', async () => {

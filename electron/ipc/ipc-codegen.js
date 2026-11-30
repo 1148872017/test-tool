@@ -8,6 +8,12 @@
  */
 const codegen = require('../../shared/codegen');
 const sqlgen = require('../../shared/sqlgen');
+/**
+ * 扫描边界集中一处（electron/limits.js）。
+ * 这三个值原先就写死在本文件的 codegen:scanJava 里，现在搬出去给知识库 / 笔记 / 用例
+ * 三处扫描共用 —— 具体数值和「为什么是这组数」写在 limits.js 的注释里，这条只是引用。
+ */
+const { MAX_DEPTH, MAX_FILES, MAX_BYTES } = require('../limits');
 
 /**
  * 积木视图直接写盘时的文件名守卫（v0.60）。
@@ -481,9 +487,7 @@ function register(deps) {
       if (bad) return bad;
     }
 
-    const MAX_DEPTH = 8;
-    const MAX_FILES = 2000;
-    const MAX_BYTES = 512 * 1024;
+    // 边界值统一走 electron/limits.js（这三个值原来就写在这个 handler 里，现在搬出去共用）
     const found = [];
     const errors = [];
     let visited = 0;

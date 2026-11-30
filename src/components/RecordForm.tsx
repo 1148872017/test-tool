@@ -24,6 +24,91 @@ import {
 import { convertSelectionToVar, VAR_NAME_PATTERN } from '../utils';
 import { DIALOG_W } from '../dialogWidth';
 
+/* ------------------------------------------------------------------ *
+ * 写库前的体积预检查（和 electron/store.js 的字节闸同一口径）
+ *
+ * 为什么前端还要算一遍：后端那道闸是**兜底**，等它回一个
+ * RECORD_TOO_LARGE / RECORD_FIELD_TOO_LARGE，用户已经等了一趟 IPC 往返，
+ * 而且提示只能说「保存失败：…」。这里在点保存之前、输入时就当场算出来，
+ * 能说清「这框超了多少 / 上限多少 / 该怎么办」。
+ *
+ * ⚠️ 两边数字必须一致：改这里要同步改 electron/store.js 顶上的
+ * RECORD_MAX_BYTES / RECORD_TEXT_FIELD_MAX_BYTES。
+ * scripts/test-data-safety.cjs 有一条断言直接把两份源码里的数字比出来，漂移会红。
+ *
+ * 拦谁：只按 type=code / textarea 判（和后端 largeTextFieldsOf 一致）——
+ * 账号列表、页面元素那类结构化字段不按 256 KB 卡，只受「整条 1 MB」约束。
+ * ------------------------------------------------------------------ */
+const RECORD_MAX_BYTES = 1024 * 1024;
+const RECORD_TEXT_FIELD_MAX_BYTES = 256 * 1024;
+
+/** UTF-8 字节数：中文一个字 3 字节，不能拿字符串长度当体积 */
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
+
+/**
+ * 快路径门槛：UTF-8 一个字符最多 4 字节，所以字符数 ≤ 上限/4 时
+ * 字节数**必然**不超限，连编码都不用做。
+ *
+ * 为什么值得：这个判断每次输入都会跑一遍。正常字段（备注、几行 SQL、头部）
+ * 为了「算个体积」每敲一个键就把整段文字 UTF-8 编码一次，纯属自找卡顿 ——
+ * 而「打字都卡」正是这一整套改动要治的病。
+ */
+const OVERSIZE_MIN_CHARS = Math.floor(RECORD_TEXT_FIELD_MAX_BYTES / 4);
+
+/**
+ * 大文本字段「超限的字节数」（没超返回 0）。
+ * 非字符串（老数据的数组 / 对象）按 JSON 算，和后端 fieldBytesOf 同一个口径。
+ */
+const oversizeFieldBytes = (value: any) => {
+  if (value === undefined || value === null) return 0;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  const s = text === undefined ? '' : String(text);
+  if (s.length <= OVERSIZE_MIN_CHARS) return 0;
+  const bytes = utf8Bytes(s);
+  return bytes > RECORD_TEXT_FIELD_MAX_BYTES ? bytes : 0;
+};
+
+/** 可读字节数（MB 保留一位小数，和后端 recordBytesText 一致） */
+const humanBytes = (n: number) => {
+  const v = Math.max(0, Number(n) || 0);
+  if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+  if (v >= 1024) return Math.round(v / 1024) + ' KB';
+  return v + ' B';
+};
+
+/**
+ * 保存前的体积问题说明（没问题返回空串）。
+ * 判定顺序和后端一致：先逐个字段（能指名是哪个框），再判整条总量。
+ */
+function payloadSizeProblem(conf: any, payload: any): string {
+  for (const f of conf.fields || []) {
+    if (f.type !== 'code' && f.type !== 'textarea') continue;
+    const bytes = oversizeFieldBytes(payload[f.key]);
+    if (!bytes) continue;
+    return (
+      `「${f.label || f.key}」有 ${humanBytes(bytes)}，超过单字段上限 ${humanBytes(RECORD_TEXT_FIELD_MAX_BYTES)}` +
+      `（多出 ${humanBytes(bytes - RECORD_TEXT_FIELD_MAX_BYTES)}）。` +
+      `响应体 / 执行日志只存摘要或前 N 条就行，完整内容留报告目录、文件或 Apifox 里 —— ` +
+      `库里存大文本会让之后每一次保存都变慢。`
+    );
+  }
+  let total = 0;
+  try {
+    total = utf8Bytes(JSON.stringify(payload || {}));
+  } catch (e) {
+    // 序列化不了（循环引用之类，正常操作不会出现）：交给后端那道闸，别在这儿编错误
+    return '';
+  }
+  if (total > RECORD_MAX_BYTES) {
+    return (
+      `这条记录一共 ${humanBytes(total)}，超过单条上限 ${humanBytes(RECORD_MAX_BYTES)}` +
+      `（多出 ${humanBytes(total - RECORD_MAX_BYTES)}）。` +
+      `把大文本换成摘要，或者拆成几条分别存 —— 库是纯内存的，每次保存都要整库重写，一条超大记录会让整个应用变卡。`
+    );
+  }
+  return '';
+}
+
 type Props = {
   open: boolean;
   conf: any;
@@ -318,6 +403,22 @@ export default function RecordForm({ open, conf, record, prefill, warnings, onCl
     }
   };
 
+  /**
+   * 当前已超限的大文本字段 → 字节数。
+   *
+   * 输入时就跟着算（而不是等点保存）：用户贴完一整个响应体，框下面立刻多一行红字，
+   * 不用先点保存、等一圈才知道存不进去。只算 type=code/textarea 的字段，见上面的说明。
+   */
+  const tooBigFields = useMemo<Record<string, number>>(() => {
+    const out: Record<string, number> = {};
+    for (const f of conf.fields || []) {
+      if (f.type !== 'code' && f.type !== 'textarea') continue;
+      const bytes = oversizeFieldBytes((data as any)[f.key]);
+      if (bytes) out[f.key] = bytes;
+    }
+    return out;
+  }, [data, conf]);
+
   const save = async () => {
     for (const f of conf.fields) {
       if (f.required && !String(data[f.key] === undefined ? '' : data[f.key]).trim()) {
@@ -355,6 +456,17 @@ export default function RecordForm({ open, conf, record, prefill, warnings, onCl
         if (path.indexOf('[].') >= 0) continue; // 嵌套路径由 store 按账号逐条合并
         const cur = payload[path];
         if (cur === undefined || cur === null || String(cur) === '') delete payload[path];
+      }
+      /**
+       * 体积先拦一道（**不等 IPC 往返**）。
+       * 放在 payload 清理之后：账号空行 / 元素空行已经去掉，量的是真正要发出去的那份。
+       * 后端 electron/store.js 里还有一道同口径的闸兜底 —— 那道管的是「别的调用方 / 导入 / 同步」，
+       * 这道管的是「用户在表单里当场就知道」。
+       */
+      const sizeProblem = payloadSizeProblem(conf, payload);
+      if (sizeProblem) {
+        toast(sizeProblem, 'error');
+        return;
       }
       // 「可选择 + 可新建」：用户输入完直接点保存、没触发失焦时，这里补一次
       for (const f of conf.fields) {
@@ -604,6 +716,18 @@ export default function RecordForm({ open, conf, record, prefill, warnings, onCl
               </div>
             ) : null}
             {f.hint ? <div className="form-hint muted">{f.hint}</div> : null}
+            {/*
+              超限提示：输入时就出现（见 tooBigFields 的说明）。
+              文案三件事都要有 —— 现在多大、上限多少、该怎么办，
+              只说「太大了」用户不知道要删到什么程度。
+            */}
+            {tooBigFields[f.key] ? (
+              <div className="form-hint" style={{ color: '#e5534b' }}>
+                这段有 {humanBytes(tooBigFields[f.key])}，超过上限 {humanBytes(RECORD_TEXT_FIELD_MAX_BYTES)}
+                （多出 {humanBytes(tooBigFields[f.key] - RECORD_TEXT_FIELD_MAX_BYTES)}）。只留摘要或前几条吧 ——
+                完整内容放报告目录、文件或 Apifox 里，太大的文本会让之后的每次保存都变慢。
+              </div>
+            ) : null}
             {f.key === conf.titleField && record && record.data && record.data.source === 'openapi' ? (
               <div className="form-hint muted">
                 这条是同步来的：名称/描述以 Apifox 为准，下次同步会覆盖；你自己的东西写在「我的备注」里

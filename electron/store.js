@@ -1777,6 +1777,116 @@ function keepUnknownFields(collection, incoming, existingData) {
   return out;
 }
 
+/* ------------------------------------------------------------------ *
+ * 写库前的字节闸（v0.75 补的，规则来自说明书 §5.3）
+ *
+ * 为什么要有这一层：
+ *   §5.3 写着「大结果 / 执行日志 / 响应体**绝不能**入库，只存摘要」，
+ *   但在此之前代码里**没有任何护栏**，纯靠约定。后果是结构性的：
+ *   sql.js 是纯内存库，persist() 每次都 db.export() 全量导出 + 整文件重写
+ *   （400ms 防抖只减少次数，不减小体积）。一条 5 MB 的响应体进来之后，
+ *   **之后每一次保存**（哪怕只改一个标签）都要导出并重写整个库；
+ *   库到 200 MB 时一次保存就是秒级同步阻塞，表现就是「打字都卡」。
+ *   而且退化不可逆 —— 只能手工去清理那条记录。
+ *
+ * 阈值为什么是这两个数：
+ *   · 单条 data 1 MB：一条接口记录的常态（URL + headers + body + 备注）实测几十 KB，
+ *     1 MB 已经给了二十倍余量；到 1 MB 基本就是「把整个响应体贴进来了」。
+ *   · 大文本字段 256 KB：足够放一份真实接口的完整 body、两百行 SQL，
+ *     也够放 Apifox 同步下来的 schema / 示例（常见 10~50 KB）。
+ *
+ * 这是**止血，不是根治**。根治只有两条路，都要动数据层，不在本次范围内：
+ *   ① 换 better-sqlite3 —— 支持真正的部分写，保存不再全量导出；
+ *   ② 把大文本外置成文件，库里只留文件名 + 摘要。
+ *
+ * 拦谁：只有 type 是 code / textarea 的字段算「大文本」，而且**按
+ * shared/collections.js 的字段定义推**，不手写清单 —— 以后给某个集合加个
+ * code 字段，自动就被这道闸管住。其余字段刻意不拦：accounts（一个站点可以有
+ * 几十个账号，密码还要加密膨胀）、elements（页面元素随页面变大而变长）、
+ * vars / metrics / change 这些结构化字段，正常使用不该被 256 KB 卡住，
+ * 它们只受「单条 1 MB」那道总闸约束。
+ * ------------------------------------------------------------------ */
+
+/** 单条 data（JSON.stringify 之后）的字节上限 */
+const RECORD_MAX_BYTES = 1024 * 1024;
+/** 单个大文本字段（type = code / textarea）的字节上限 */
+const RECORD_TEXT_FIELD_MAX_BYTES = 256 * 1024;
+
+/**
+ * 可读字节数（MB 保留一位小数）。
+ *
+ * 为什么不用 electron/limits.js 的 formatBytes：那个是目录扫描 reasons 用的整数口径
+ * （512KB / 1MB），而这里必须让用户看出「只超了一点」还是「超了好几倍」，
+ * 1.2 MB 被抹成「1MB」就判断不了。前端 RecordForm 里那句提示用的是同一套写法。
+ */
+function recordBytesText(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  if (n >= 1024) return Math.round(n / 1024) + ' KB';
+  return n + ' B';
+}
+
+/** 某集合里算「大文本」的字段；按集合缓存一次（字段定义是静态的，读完不会变） */
+const largeTextFieldsCache = new Map();
+function largeTextFieldsOf(collection) {
+  if (largeTextFieldsCache.has(collection)) return largeTextFieldsCache.get(collection);
+  const conf = COLLECTION_MAP[collection];
+  const list = ((conf && conf.fields) || []).filter((f) => f.type === 'code' || f.type === 'textarea');
+  largeTextFieldsCache.set(collection, list);
+  return list;
+}
+
+/** 字段值的字节数：非字符串（老数据里偶尔是数组 / 对象）按序列化后算，别让 JSON 逃过闸 */
+function fieldBytesOf(value) {
+  if (value === undefined || value === null) return 0;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return Buffer.byteLength(String(text === undefined ? '' : text), 'utf8');
+}
+
+/**
+ * 写库前的字节闸：超限直接抛带 code 的错误，**一个字节都不写**。
+ *
+ * 判定顺序：先逐个字段（更可操作 —— 能直接说是哪个框），再判整条总量。
+ * 所以一条全是正常字段、只是「加起来太胖」的记录会拿到 RECORD_TOO_LARGE，
+ * 而某个 body 塞了 2 MB 的会先拿到 RECORD_FIELD_TOO_LARGE。
+ *
+ * @throws code='RECORD_FIELD_TOO_LARGE' | 'RECORD_TOO_LARGE'
+ */
+function assertRecordSize(collection, data) {
+  for (const f of largeTextFieldsOf(collection)) {
+    const bytes = fieldBytesOf(data ? data[f.key] : undefined);
+    if (bytes <= RECORD_TEXT_FIELD_MAX_BYTES) continue;
+    const err = errWithCode(
+      'RECORD_FIELD_TOO_LARGE',
+      '「' + (f.label || f.key) + '」有 ' + recordBytesText(bytes) +
+        '，超过单字段上限 ' + recordBytesText(RECORD_TEXT_FIELD_MAX_BYTES) +
+        '（实测 ' + bytes + ' 字节，上限 ' + RECORD_TEXT_FIELD_MAX_BYTES + ' 字节）。' +
+        '响应体 / 执行日志请只存摘要或前 N 条，完整内容留在报告目录、文件或 Apifox 里 —— ' +
+        '库里存大文本会让之后每一次保存都变慢（每次保存都要整库重写）。'
+    );
+    // 结构化字段：前端 / 测试可以直接读，不用解析中文
+    err.field = f.key;
+    err.bytes = bytes;
+    err.limitBytes = RECORD_TEXT_FIELD_MAX_BYTES;
+    throw err;
+  }
+
+  const total = Buffer.byteLength(JSON.stringify(data || {}), 'utf8');
+  if (total > RECORD_MAX_BYTES) {
+    const err = errWithCode(
+      'RECORD_TOO_LARGE',
+      '这条记录序列化后有 ' + recordBytesText(total) +
+        '，超过单条上限 ' + recordBytesText(RECORD_MAX_BYTES) +
+        '（实测 ' + total + ' 字节，上限 ' + RECORD_MAX_BYTES + ' 字节）。' +
+        '请把大文本换成摘要，或者拆成几条分别存 —— 库是纯内存的，每次保存都要整库重写，' +
+        '一条超大记录会让整个应用变卡。'
+    );
+    err.bytes = total;
+    err.limitBytes = RECORD_MAX_BYTES;
+    throw err;
+  }
+}
+
 /**
  * 保存一条记录（新增 / 更新）。
  *
@@ -1842,6 +1952,14 @@ function save(input) {
   }
 
   const finalData = existing ? keepUnknownFields(collection, data, existing.data) : data;
+
+  /**
+   * 字节闸放在「所有校验通过之后、序列化之前」：
+   *   · 放前面 → 一条本来就不该保存的记录（RECORD_NOT_FOUND / 冲突）会先报体积，误导；
+   *   · 放序列化之后 → 那时密码字段已经加密膨胀过，量到的不是用户实际贴进去的大小。
+   * 抛错时库里一条都没写（UPDATE / INSERT 都还没执行），这就是「拒绝 = 没落库」。
+   */
+  assertRecordSize(collection, finalData);
 
   const title = String(finalData[conf.titleField] || '').trim() || '(未命名)';
   /**
@@ -1965,6 +2083,61 @@ function counts(opts = {}) {
   const out = {};
   for (const r of rows) out[r.collection] = r.n;
   return out;
+}
+
+/**
+ * 库体积 + 各集合条数（设置页「数据与备份」显示「当前库 12.4 MB / 1,203 条」用）。
+ *
+ * 为什么不用 `db.export().length` 量体积：export 会先把**整个库复制一遍**才给长度，
+ * 200 MB 的库点一下设置页就要多占 200 MB 内存 + 秒级阻塞 —— 正是这道闸要防的那类操作。
+ * `PRAGMA page_count × PRAGMA page_size` 是 SQLite 文件头里的两个读数，O(1)，不读任何数据页。
+ * （sql.js 是纯内存库，内存里的库和落盘文件是同一份字节，所以这个数 ≈ data.db 的体积；
+ *   磁盘那侧再 statSync 一次给 fileBytes，用来发现「还没落盘 / 内存和磁盘不一致」。）
+ *
+ * 条数走 COUNT(*)：SQLite 的元操作，不反序列化任何 data（不是 SELECT * + hydrate）。
+ * 这也是为什么 counts() 能直接复用 —— 它就是 GROUP BY collection 的 COUNT(*)。
+ *
+ * @returns {{bytes:number, fileBytes:number, records:number, trash:number, collections:object}}
+ *   bytes       内存库字节数（page_count × page_size）
+ *   fileBytes   磁盘上 data.db 的字节数（还没落盘过 = 0）
+ *   records     记录条数（不含回收站，和界面列表口径一致）
+ *   trash       回收站条数
+ *   collections 各集合条数（同上，不含回收站）
+ */
+function dbStats() {
+  // 库没打开（启动失败 / 测试桩里只测别的函数）时回零值，别让 app:info 跟着挂掉
+  if (!db) return { bytes: 0, fileBytes: 0, records: 0, trash: 0, collections: {} };
+
+  let bytes = 0;
+  try {
+    const pc = all('PRAGMA page_count');
+    const ps = all('PRAGMA page_size');
+    const pages = pc.length ? Number(pc[0].page_count) : 0;
+    const size = ps.length ? Number(ps[0].page_size) : 0;
+    bytes = Number.isFinite(pages) && Number.isFinite(size) ? pages * size : 0;
+  } catch (e) {
+    bytes = 0; // 读不到就报 0：统计失败不该让设置页打不开
+  }
+
+  const perCollection = counts();
+  let records = 0;
+  for (const k of Object.keys(perCollection)) records += Number(perCollection[k]) || 0;
+
+  let fileBytes = 0;
+  try {
+    fileBytes = dbPath ? fs.statSync(dbPath).size : 0;
+  } catch (e) {
+    fileBytes = 0; // 还没落过盘（新建库 / 刚清库），正常
+  }
+
+  let trash = 0;
+  try {
+    trash = countTrash();
+  } catch (e) {
+    trash = 0;
+  }
+
+  return { bytes, fileBytes, records, trash, collections: perCollection };
 }
 
 /* ------------------------------------------------------------------ *
@@ -3335,6 +3508,13 @@ function importAll(payload, only) {
       } else if (item.id && !existing) {
         const conf = COLLECTION_MAP[item.collection];
         const data = item.data || {};
+        /**
+         * 字节闸在这里也要过一遍：这条分支不走 save()（要保住原 id，所以自己 INSERT），
+         * 而**它才是导入 JSON 备份的主路径**（exportAll 导出的记录都带 id）。
+         * 不在这里拦，一个塞了 5 MB 响应体的备份照样能把库撑大 —— 那道闸就白做了。
+         * 超限会抛出去，被下面的 catch 回滚整份导入（不留半份数据）。
+         */
+        assertRecordSize(item.collection, data);
         const title = String(data[conf.titleField] || item.title || '').trim() || '(未命名)';
         const tags = Array.isArray(item.tags) ? item.tags.join(',') : String(item.tags || '');
         run(
@@ -3519,6 +3699,23 @@ module.exports = {
   hasLock,
   pruneSafetyBackups,
   counts,
+  /**
+   * 库体积 + 各集合条数（app:info 回执里带它，设置页显示「当前库 X MB / N 条」）。
+   * 轻量：PRAGMA page_count/page_size + COUNT(*)，不导出整库、不扫 data。
+   */
+  dbStats,
+  /**
+   * 写库前的字节闸（说明书 §5.3 的唯一落地点，改动前先读那段注释）：
+   *   RECORD_MAX_BYTES             单条 data 1 MB
+   *   RECORD_TEXT_FIELD_MAX_BYTES  单个大文本字段 256 KB
+   *   assertRecordSize             save() 与 importAll 都过它；超限抛带 code 的错误
+   *   largeTextFieldsOf            某集合里被算作「大文本」的字段（type=code/textarea）
+   * 前端 RecordForm 里有一份同口径的预检查（脚本里有一条断言盯着两边数字一致）。
+   */
+  RECORD_MAX_BYTES,
+  RECORD_TEXT_FIELD_MAX_BYTES,
+  assertRecordSize,
+  largeTextFieldsOf,
   links,
   syncApis,
   lastSyncChanges,

@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const knowledge = require('./knowledge');
+const { MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_TOTAL_BYTES, formatBytes } = require('./limits');
 
 /** 归档/备份目录默认跳过 */
 const SKIP_DIR_RE = /^(_archive|_review|_backup|\.)/i;
@@ -36,9 +37,25 @@ function parseNote(raw, filePath) {
   };
 }
 
-/** 扫描笔记目录 */
-function scanNotes(root) {
-  const out = { root: root || '', notes: [], totalNotes: 0, errors: [] };
+/**
+ * 扫描笔记目录
+ *
+ * 上限（深度 / 文件数 / 单文件字节）与知识库、用例同一套，见 limits.js。
+ * 这里尤其要卡：笔记正文是**连 body 一起回传**的，指错目录就是几百 MB 过 IPC。
+ *
+ * @param {string} root
+ * @param {{maxDepth?: number, maxFiles?: number, maxBytes?: number, maxTotalBytes?: number}} [opts]
+ *        这几个 max* 只给测试注入小上限用
+ */
+function scanNotes(root, opts) {
+  const options = opts || {};
+  const maxDepth = Number(options.maxDepth) > 0 ? Number(options.maxDepth) : MAX_DEPTH;
+  const maxFiles = Number(options.maxFiles) > 0 ? Number(options.maxFiles) : MAX_FILES;
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : MAX_BYTES;
+  const maxTotalBytes =
+    Number(options.maxTotalBytes) > 0 ? Number(options.maxTotalBytes) : MAX_TOTAL_BYTES;
+
+  const out = { root: root || '', notes: [], totalNotes: 0, errors: [], truncated: false, reasons: [] };
   if (!root) {
     out.error = '未配置笔记目录';
     return out;
@@ -48,7 +65,22 @@ function scanNotes(root) {
     return out;
   }
 
-  const walk = (dir, rel) => {
+  /** 真正读完内容的 md 份数（MAX_FILES 卡的是它） */
+  let scanned = 0;
+  let skippedSize = 0;
+  /** 已读进内存的累计正文字节数（MAX_TOTAL_BYTES 卡的是它） */
+  let totalBytes = 0;
+  /** 累计量触顶后要一路传上去把整棵树停掉（只在当前层 return 的话，上层循环还会继续读） */
+  let totalHit = false;
+  const addReason = (text) => {
+    if (out.reasons.indexOf(text) < 0) out.reasons.push(text);
+  };
+
+  const walk = (dir, rel, depth) => {
+    if (depth > maxDepth) {
+      addReason('目录深度达到上限 ' + maxDepth + ' 层');
+      return;
+    }
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -57,18 +89,37 @@ function scanNotes(root) {
       return;
     }
     for (const ent of entries) {
+      // 到顶就地停：已扫到的照常返回，但 truncated + reasons 必须带出去（静默截断最坑人）
+      if (totalHit) return;
+      if (scanned >= maxFiles) {
+        addReason('文件数达到上限 ' + maxFiles + ' 个');
+        return;
+      }
       const full = path.join(dir, ent.name);
       const relPath = rel ? rel + '/' + ent.name : ent.name;
       if (ent.isDirectory()) {
         if (SKIP_DIR_RE.test(ent.name)) continue;
         if (ent.name === 'node_modules') continue;
-        walk(full, relPath);
+        walk(full, relPath, depth + 1);
         continue;
       }
       if (!/\.(md|markdown)$/i.test(ent.name)) continue;
       try {
         const stat = fs.statSync(full);
+        // 先看大小再读：超限的直接跳过，不把整份正文读进内存（读了再判大小等于没限）
+        if (stat.size > maxBytes) {
+          skippedSize += 1;
+          continue;
+        }
+        // 第三道闸：累计量。笔记是连 body 一起回传的，「份数 × 单文件」无界最要命，读之前先卡。
+        if (totalBytes + stat.size > maxTotalBytes) {
+          totalHit = true;
+          addReason('累计正文达到上限 ' + formatBytes(maxTotalBytes) + '，剩余文件未索引');
+          return;
+        }
         const parsed = parseNote(fs.readFileSync(full, 'utf8'), full);
+        totalBytes += stat.size;
+        scanned += 1;
         out.notes.push({
           relPath,
           name: ent.name,
@@ -89,9 +140,11 @@ function scanNotes(root) {
     }
   };
 
-  walk(root, '');
+  walk(root, '', 0);
   out.notes.sort((a, b) => b.mtime - a.mtime);
   out.totalNotes = out.notes.length;
+  if (skippedSize) addReason(skippedSize + ' 个文件超过 ' + formatBytes(maxBytes) + ' 被跳过');
+  out.truncated = out.reasons.length > 0;
   return out;
 }
 

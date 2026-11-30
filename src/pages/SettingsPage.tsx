@@ -33,6 +33,15 @@ const fmtBytes = (n: number) => {
   return n + ' B';
 };
 
+/**
+ * 库体积提醒线（100 MB）。
+ *
+ * 为什么是 100 MB：sql.js 是纯内存库，每次保存都要全量导出 + 重写整个库
+ * （见 electron/store.js 顶部「写库前的字节闸」那段）。100 MB 时一次保存已经是
+ * 几百毫秒的同步阻塞，用户开始感觉「点一下保存要等一下」。到这个量级就该提醒清理了。
+ */
+const DB_WARN_BYTES = 100 * 1024 * 1024;
+
 /** 速度 → MB/s */
 const fmtSpeed = (bps: number) => {
   if (!bps || bps <= 0) return '';
@@ -1192,6 +1201,47 @@ export default function SettingsPage({ boot, onChanged }: Props) {
             打开
           </Button>
         </div>
+
+        {/*
+          库体积 / 条数（数据来自 app:info 的 dbStats）。
+          为什么要显示这个：库越大，每次保存的整库重写就越慢（sql.js 是纯内存库，
+          没有增量写）。以前这是个黑盒 —— 用户只知道「越用越卡」，看不到卡在哪。
+          数值是 O(1) 的（PRAGMA page_count × page_size + COUNT(*)），点开设置页没有代价。
+        */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
+          <div style={{ width: 120 }} className="muted">
+            库体积
+          </div>
+          <div style={{ flex: 1 }} className="muted">
+            {info && info.dbStats ? (
+              <>
+                当前库 <b style={{ color: 'var(--text-body)' }}>{fmtBytes(info.dbStats.bytes)}</b>
+                {' / '}
+                {Number(info.dbStats.records || 0).toLocaleString()} 条
+                {Number(info.dbStats.trash) > 0 ? `（回收站里还有 ${Number(info.dbStats.trash)} 条）` : ''}
+                <span style={{ fontSize: 12 }}>　落盘文件 {fmtBytes(info.dbStats.fileBytes)}</span>
+              </>
+            ) : (
+              // 老主进程 / 浏览器预览模式没有 dbStats：和上面「数据目录」一样显示 '-'，不硬编一个 0 骗人
+              <span>-</span>
+            )}
+          </div>
+          <Button size="small" icon={<ReloadOutlined />} onClick={refreshInfo}>
+            刷新
+          </Button>
+        </div>
+        {info && info.dbStats && Number(info.dbStats.bytes) > DB_WARN_BYTES ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginTop: 8 }}
+            message="库偏大，建议清理大文本字段"
+            description={
+              '库越大，每次保存要整库重写的时间越长（这个程序的库是纯内存的，没有增量写）。' +
+              '可以先清空回收站；接口记录里超长的 Body / 响应示例也可以换成摘要，完整内容留在报告目录或文件里。'
+            }
+          />
+        ) : null}
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, padding: '6px 0', borderTop: '1px solid var(--line-soft)' }}>
           <div style={{ width: 120 }} className="muted">

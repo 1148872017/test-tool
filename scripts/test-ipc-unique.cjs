@@ -35,10 +35,14 @@ const ELECTRON_DIR = path.join(__dirname, '..', 'electron');
  *      代码生成页「选择已有配置」读 + 忘掉一条）
  *   → 当前实际 130
  *
+ *   输出截断收尾（runner 背压改造的收口）：
+ *   +1 runner:openLog（截断后给用户打开完整日志的入口，只读 + 专用白名单）
+ *   → 当前实际 131
+ *
  * 注意：这个数字是**整个 electron/ 目录的通道总数**，多人并行改不同域时
  * 以最后一次实测为准（合并后跑一遍 node scripts/test-ipc-unique.cjs 对一下）。
  */
-const EXPECTED_CHANNELS = 130;
+const EXPECTED_CHANNELS = 131;
 
 /**
  * 递归列出 electron/ 下所有 .js。

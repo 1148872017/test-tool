@@ -235,6 +235,19 @@ export default function CodeRunnerPage() {
   /** 单文件调试时生成的文件名（Main.java / main.py…），显示在输出栏上 */
   const [runFile, setRunFile] = useState('');
 
+  /**
+   * 「输出过长已截断」提示条（来自 runner:output 里 truncated=true 的那条事件）。
+   *
+   * 为什么单独存一份 state，而不是当普通日志行塞进缓冲：
+   *   它不是「又一行输出」，而是一个**入口** —— 主进程到 16 MB 就不再推内容了，
+   *   完整日志在 %TEMP%\test-tool-runner\output-<runId>.log 里躺着。
+   *   混进输出里就是一行没人能点的死文字，用户还是拿不到全文。
+   *
+   * 同一次运行只留第一条：主进程那边已经保证只发一次，前端再幂等一次，
+   * 免得热重载 / 事件重放把提示条叠成一摞。
+   */
+  const [truncLog, setTruncLog] = useState<{ runId: string; logPath: string } | null>(null);
+
   // 首次进入的引导弹窗
   const [guideOpen, setGuideOpen] = useState(false);
   // 「记入执行账本」（写一条 runs 记录：测试执行里能看到这次跑批）
@@ -279,6 +292,8 @@ export default function CodeRunnerPage() {
     buffer.clear();
     setOutput([]);
     setDroppedLines(0);
+    // 截断提示是「某一次运行」的，换一次运行/清空输出就得跟着走，不能留到下一次
+    setTruncLog(null);
   }, [buffer]);
 
   /** 下拉里的全部选项：单文件调试语言 + 项目/框架运行器 */
@@ -381,6 +396,14 @@ export default function CodeRunnerPage() {
      * 现在 100ms 合并一批，渲染次数从「行数」降到「10 次/秒」。
      */
     const offOut = api.onRunnerOutput((d: any) => {
+      /**
+       * 截断通知**不进**输出缓冲：它带的 text 只是一句说明，真东西是 logPath。
+       * 收下 logPath、把提示条立起来，就这条事件到此为止（主进程只发一条）。
+       */
+      if (d && d.truncated) {
+        setTruncLog((cur: any) => (cur && cur.runId === d.runId ? cur : { runId: d.runId, logPath: d.logPath || '' }));
+        return;
+      }
       buffer.push(d && d.stream === 'stderr' ? 'stderr' : 'stdout', d && d.text != null ? d.text : '');
       if (flushTimer.current) return; // 这一批已经有计时器了
       flushTimer.current = setTimeout(() => {
@@ -538,6 +561,37 @@ export default function CodeRunnerPage() {
   const doClear = () => {
     resetOutput();
     setResult(null);
+  };
+
+  /**
+   * 打开这次的完整输出日志。
+   *
+   * 为什么要判这么多：
+   *   · logPath 可能为空 —— 主进程落盘失败时带的是空串（那时文件根本不存在，
+   *     说「打开失败」会误导，得直接说「没落盘」）；
+   *   · 老版本的预载没有 runnerOpenLog（预览模式也没有）—— 拿不到函数就明说，
+   *     不要在界面里抛一个 undefined is not a function。
+   * 失败一律 toast 出原因，不静默：用户点了按钮没反应等于功能不存在。
+   */
+  const openFullLog = async () => {
+    const file = String((truncLog && truncLog.logPath) || '');
+    if (!file) {
+      toast('这次运行的输出没能落盘（写临时目录失败），完整内容已经找不回来了', 'warning');
+      return;
+    }
+    const fn = (api as any).runnerOpenLog;
+    if (typeof fn !== 'function') {
+      toast('当前版本还不能打开日志，升级后可用', 'warning');
+      return;
+    }
+    try {
+      const res = await fn(file);
+      if (!res || !res.ok) {
+        toast((res && res.message) || '打开完整日志失败', 'error');
+      }
+    } catch (e: any) {
+      toast('打开完整日志失败：' + (e && e.message ? e.message : e), 'error');
+    }
   };
 
   const doCopy = async () => {
@@ -996,6 +1050,37 @@ export default function CodeRunnerPage() {
           />
         </div>
       )}
+
+      {/*
+        输出过长 → 常驻提示条（放在控制台上方，不是塞进输出里）。
+        主进程到 16 MB 就停止推送了，界面上的日志注定不全；
+        完整日志一直在临时目录，这条提示上的按钮是用户拿到全文的唯一入口，
+        所以它要常驻（不自动消失、不被后来的输出刷掉），失败也要 toast 出原因。
+      */}
+      {truncLog ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 8 }}
+          message="输出过长，已截断到这里"
+          description={
+            <span className="muted" style={{ fontSize: 12 }}>
+              完整日志存在本机临时目录里，点右边可以打开看全部内容。
+            </span>
+          }
+          action={
+            <Button
+              type="link"
+              size="small"
+              icon={<FolderOpenOutlined />}
+              onClick={() => void openFullLog()}
+              title={truncLog.logPath ? '打开完整日志：' + truncLog.logPath : '这次运行的日志没有落盘'}
+            >
+              打开完整日志
+            </Button>
+          }
+        />
+      ) : null}
 
       {/* 输出面板 */}
       <div className="runner-output-head">

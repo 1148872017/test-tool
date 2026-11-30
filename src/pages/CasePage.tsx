@@ -1,5 +1,5 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { Table, Input, Button, Tag, Drawer, Segmented, Select, Empty, Tooltip } from 'antd';
+import { Table, Input, Button, Tag, Drawer, Segmented, Select, Empty, Tooltip, Alert } from 'antd';
 import {
   ReloadOutlined,
   SearchOutlined,
@@ -9,7 +9,8 @@ import {
   FolderOutlined,
   CloseOutlined,
   ArrowRightOutlined,
-  RightOutlined
+  RightOutlined,
+  WarningOutlined
 } from '@ant-design/icons';
 import api from '../api';
 import { toast } from '../msg';
@@ -595,6 +596,28 @@ export default function CasePage({ onOpenApi, openCase, onOpenedCase }: Props) {
                 {filtered.length} / {data ? data.totalCases : 0} 条
               </span>
             </div>
+            {/*
+              截断必须如实说（和集合页「显示 X / 共 N 条，没搜到不代表库里没有」一个语气）：
+              扫描有深度 / 文件数 / 单文件大小上限，没读进来的文件里可能还有用例 ——
+              不说清，用户会以为「用例就这么些」，然后再手写一份已经有的 TC。
+            */}
+            {data && data.truncated ? (
+              /* 和上面那条就地错误条用同一个留白类（panel 本身没内边距，裸放会贴边框） */
+              <div className="panel-slot-error">
+                <Alert
+                  type="warning"
+                  showIcon
+                  icon={<WarningOutlined />}
+                  message={`只索引了前 ${data.totalFiles || 0} 份文件（${data.totalCases || 0} 条用例），结果可能不全`}
+                  description={
+                    <div style={{ fontSize: 12.5 }}>
+                      {(data.reasons || []).join('；') || '达到扫描上限'}。
+                      要看全：把用例目录拆小一点，或把用不上的历史文件挪进 _archive 再点「重新扫描」。
+                    </div>
+                  }
+                />
+              </div>
+            ) : null}
             {/*
               失败不清屏：data 还在（上一次成功的结果）就只压一条错误条，
               告诉用户「下面这堆是上次的」；没有旧结果才走 failed 空状态。

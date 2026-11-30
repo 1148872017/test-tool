@@ -1381,7 +1381,354 @@ function corruptDataRow(file, id, rawData) {
   }
 
   /* ================================================================== *
-   * 17. 收尾：把库重新开到可用状态（前面的失败用例会把 db 置空）
+   * 17. 写库前的字节闸（说明书 §5.3）+ 库体积统计
+   *
+   * 背景：sql.js 是纯内存库，persist() 每次都是「全量导出 + 整文件重写」。
+   * 一条 5 MB 的响应体入库之后，之后每一次保存（哪怕只改一个标签）都要
+   * 导出并重写整个库 —— 库到 200 MB 时一次保存就是秒级阻塞，而且不可逆。
+   * 原来代码里**一条护栏都没有**，§5.3 那句话纯靠约定。
+   *
+   * 这一节要钉住四件事：
+   *   ① 单条 / 单字段超限 → 抛带 code 的错误，且**库里一条都没多**（不是只看抛错）；
+   *   ② 正常的头部 / 多账号 / 长标题 / 恰好到阈值的 body 照旧能存（别把功能拦死）；
+   *   ③ 导入（保 id 那条路径）也过闸，不能绕过；
+   *   ④ app:info 带库体积统计，空库和有数据两种情况下数值都合理。
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'size-gate');
+    fs.mkdirSync(dir, { recursive: true });
+    const dbFile = path.join(dir, 'data.db');
+    await store.init(dir);
+    store.flushPersist(); // 起点：没有未落盘的改动，后面好判「被拒时什么都没排上」
+
+    /* ---- 17.1 阈值与「拦谁」：一处定义，按字段类型推导 ---- */
+    check(
+      '字节闸：单条上限 1 MB / 单字段上限 256 KB 写成常量并导出（前端与测试共用同一组数）',
+      store.RECORD_MAX_BYTES === 1024 * 1024 && store.RECORD_TEXT_FIELD_MAX_BYTES === 256 * 1024,
+      { record: store.RECORD_MAX_BYTES, field: store.RECORD_TEXT_FIELD_MAX_BYTES }
+    );
+
+    const apiTextKeys = store.largeTextFieldsOf('apis').map((f) => f.key);
+    const mustCover = ['body', 'respExample', 'respSchema', 'reqSchema', 'headers', 'summary', 'myNote', 'note'];
+    check(
+      '字节闸：apis 被拦的字段覆盖 body / 响应示例 / schema / 头部（按 type=code|textarea 推的，不是手写清单）',
+      mustCover.every((k) => apiTextKeys.indexOf(k) >= 0),
+      apiTextKeys
+    );
+    check(
+      '字节闸：sqls 的 sql（代码）也在闸内',
+      store.largeTextFieldsOf('sqls').some((f) => f.key === 'sql'),
+      store.largeTextFieldsOf('sqls').map((f) => f.key)
+    );
+    check(
+      '字节闸：accounts / elements 这类结构化字段不受 256 KB 单字段闸约束（多账号、大页面不该被拦）',
+      !store.largeTextFieldsOf('sites').some((f) => f.key === 'accounts') &&
+        !store.largeTextFieldsOf('pages').some((f) => f.key === 'elements'),
+      { sites: store.largeTextFieldsOf('sites').map((f) => f.key), pages: store.largeTextFieldsOf('pages').map((f) => f.key) }
+    );
+
+    /* ---- 17.2 单字段超 256 KB：抛错 + 什么都没写 ---- */
+    const marker = 'ZZ_BIG_BODY_MARKER';
+    const bigBody = marker + 'x'.repeat(300 * 1024); // 300 KB > 256 KB
+    let eField = null;
+    try {
+      store.save({
+        collection: 'apis',
+        data: { name: '大 Body 接口', url: 'https://size.test.local/api', body: bigBody },
+        tags: []
+      });
+    } catch (e) {
+      eField = e;
+    }
+    check('字节闸：单字段超 256 KB → RECORD_FIELD_TOO_LARGE（带 code）', !!eField && eField.code === 'RECORD_FIELD_TOO_LARGE', eField && eField.code);
+    check(
+      '字节闸：文案里点名是哪个字段（「Body」）',
+      !!eField && /「Body」/.test(String(eField.message)) && eField.field === 'body',
+      eField && eField.message
+    );
+    check(
+      '字节闸：文案带实测字节数与阈值（不是只说「太大了」）',
+      !!eField &&
+        String(eField.message).indexOf(String(Buffer.byteLength(bigBody, 'utf8'))) >= 0 &&
+        String(eField.message).indexOf(String(256 * 1024)) >= 0 &&
+        /KB/.test(String(eField.message)),
+      eField && eField.message
+    );
+    check(
+      '字节闸：err.bytes / err.limitBytes 是结构化字段（前端不用解析中文）',
+      !!eField && eField.bytes === Buffer.byteLength(bigBody, 'utf8') && eField.limitBytes === 256 * 1024,
+      eField && { bytes: eField.bytes, limitBytes: eField.limitBytes }
+    );
+    // 关键一条：不是「抛了错就算」——要证明库里真的没有这条
+    check('字节闸：被拒后内存库里一条都没有（不是先写后报错）', store.listPage('apis').total === 0, store.listPage('apis').total);
+    check(
+      '字节闸：被拒后没有任何未落盘的改动（连 400ms 防抖都没排上）',
+      store.getPersistState().pending === false,
+      store.getPersistState()
+    );
+
+    /* ---- 17.3 单条超 1 MB（每个字段都不超）：RECORD_TOO_LARGE ---- */
+    const chunk = (c) => c + 'y'.repeat(200 * 1024); // 每个字段 200 KB < 256 KB
+    const fatData = {
+      name: '总量超限接口',
+      url: 'https://size.test.local/fat',
+      params: chunk('p'),
+      paramTable: chunk('q'),
+      reqSchema: chunk('r'),
+      respSchema: chunk('s'),
+      respExample: chunk('t'),
+      body: chunk('u')
+    };
+    let eTotal = null;
+    try {
+      store.save({ collection: 'apis', data: fatData, tags: [] });
+    } catch (e) {
+      eTotal = e;
+    }
+    check('字节闸：单条超 1 MB → RECORD_TOO_LARGE（每个字段都没超 256 KB 也拦）', !!eTotal && eTotal.code === 'RECORD_TOO_LARGE', eTotal && eTotal.code);
+    check(
+      '字节闸：总量超限的文案也带实测字节数与阈值',
+      !!eTotal &&
+        String(eTotal.message).indexOf(String(eTotal.bytes)) >= 0 &&
+        String(eTotal.message).indexOf(String(1024 * 1024)) >= 0 &&
+        eTotal.bytes > 1024 * 1024,
+      eTotal && eTotal.message
+    );
+    check('字节闸：总量被拒的记录同样没进内存库', store.listPage('apis').total === 0, store.listPage('apis').total);
+
+    /* ---- 17.4 正常大小照旧能存：长标题 / 多账号 / 恰好到阈值的 body ---- */
+    const edgeBody = 'z'.repeat(256 * 1024); // 正好等于上限：不许拦
+    const edge = store.save({
+      collection: 'apis',
+      data: { name: '恰好 256KB 的 Body', url: 'https://size.test.local/edge', body: edgeBody },
+      tags: []
+    });
+    check('字节闸：恰好等于 256 KB 的 body 能存（阈值是「超过才拦」）', !!edge && String(edge.data.body).length === 256 * 1024, edge && edge.id);
+
+    const longTitle = '长标题-' + '标题'.repeat(50);
+    const manyAccounts = [];
+    for (let i = 0; i < 50; i++) {
+      manyAccounts.push({ label: '账号' + i, account: 'user' + i, password: 'pwd-' + i, role: ['test'], isDefault: i === 0 });
+    }
+    const siteRec = store.save({
+      collection: 'sites',
+      data: { name: longTitle, url: 'https://size.test.local/site', env: ['test'], accounts: manyAccounts, note: '多账号站点' },
+      tags: ['大账号']
+    });
+    check(
+      '字节闸：长标题 + 50 个账号的站点照旧能存（账号列表不按 256 KB 单字段卡）',
+      !!siteRec && (siteRec.data.accounts || []).length === 50 && siteRec.data.name === longTitle,
+      siteRec && { accounts: (siteRec.data.accounts || []).length, title: siteRec.data.name }
+    );
+    check('字节闸：多账号的密码照常加密（没为了过闸去动加密）', !!siteRec && siteRec.data.accounts[0].password === 'pwd-0');
+
+    /* ---- 17.5 「没落库」的硬证据：落盘文件里既没有那条记录，也没有它的内容 ---- */
+    store.flushPersist();
+    const diskAfterGate = readDbFile(dbFile);
+    const diskNames = diskAfterGate.records.map((r) => {
+      try {
+        return JSON.parse(r.data).name;
+      } catch (e) {
+        return '';
+      }
+    });
+    check(
+      '字节闸：落盘的库里没有「大 Body 接口」（被拒的那条一个字节都没进磁盘）',
+      diskNames.indexOf('大 Body 接口') < 0,
+      diskNames
+    );
+    check('字节闸：落盘的库里也没有「总量超限接口」', diskNames.indexOf('总量超限接口') < 0, diskNames);
+    check('字节闸：整个库文件里都搜不到被拒内容的标记串', diskAfterGate.raw.indexOf(marker) < 0);
+    check(
+      '字节闸：能存的那两条确实在磁盘上（证明前面「没有」不是因为写盘没跑）',
+      diskNames.indexOf('恰好 256KB 的 Body') >= 0 && diskNames.indexOf(longTitle) >= 0,
+      diskNames
+    );
+
+    /* ---- 17.6 导入那条路径也要过闸（它不走 save()，保 id 要自己 INSERT） ---- */
+    const beforeImport = store.listPage('apis').total;
+    const bigImport = {
+      records: [
+        { id: 'r_import_big_body', collection: 'apis', data: { name: '导入进来的大 Body', url: 'https://size.test.local/imp', body: bigBody } }
+      ]
+    };
+    let eImport = null;
+    try {
+      store.importAll(bigImport, null);
+    } catch (e) {
+      eImport = e;
+    }
+    check(
+      '字节闸：导入（保 id 路径）也会被拦，不能绕过闸门',
+      !!eImport && eImport.code === 'RECORD_FIELD_TOO_LARGE',
+      eImport && (eImport.code || eImport.message)
+    );
+    check(
+      '字节闸：导入被拒后库里没有这条（整份导入回滚）',
+      store.get('r_import_big_body') === null && store.listPage('apis').total === beforeImport,
+      store.listPage('apis').total
+    );
+
+    /* ---- 17.7 dbStats：轻量统计（不导出整库、不扫 data） ---- */
+    const st1 = store.dbStats();
+    check(
+      'dbStats：形状 = {bytes, fileBytes, records, trash, collections}',
+      st1 &&
+        typeof st1.bytes === 'number' &&
+        typeof st1.fileBytes === 'number' &&
+        typeof st1.records === 'number' &&
+        typeof st1.trash === 'number' &&
+        st1.collections &&
+        typeof st1.collections === 'object',
+      st1
+    );
+    check('dbStats：records 是真数（apis 1 条 + sites 1 条）', st1.records === 2, st1);
+    check('dbStats：collections 按集合分开数', st1.collections.apis === 1 && st1.collections.sites === 1, st1.collections);
+    check('dbStats：bytes 是正数（page_count × page_size）', st1.bytes > 0, st1.bytes);
+    check(
+      'dbStats：刚落过盘时 bytes 与 fileBytes 一致（量的是同一份字节，差不超过一页）',
+      Math.abs(st1.bytes - st1.fileBytes) <= 4096,
+      { bytes: st1.bytes, fileBytes: st1.fileBytes }
+    );
+    check('dbStats：trash 初始为 0', st1.trash === 0, st1.trash);
+
+    // 软删除一条 → records 少 1、trash 变 1（口径和界面一致：列表不含回收站）
+    store.remove(edge.id);
+    const st2 = store.dbStats();
+    check('dbStats：软删除后 records 减一（1 条）、trash 记 1', st2.records === 1 && st2.trash === 1, st2);
+    check(
+      'dbStats：回收站里的记录不算进 collections（apis 归零后整个键都不出现）',
+      !st2.collections.apis && st2.collections.sites === 1,
+      st2.collections
+    );
+
+    /**
+     * 体积要跟着数据涨：灌到 1 MB 量级才逼得出新数据页。
+     * 注意别拿「删了几条」要求体积变小 —— SQLite 只回收页、不缩文件，
+     * 想真的瘦下来得 VACUUM（那是另一件事，不在这次范围里）。
+     */
+    for (let i = 0; i < 150; i++) {
+      store.save({ collection: 'sqls', data: { name: '填充' + i, sql: 'select ' + i + ' -- ' + 'x'.repeat(5000) }, tags: [] });
+    }
+    const st3 = store.dbStats();
+    check('dbStats：写入更多数据后 bytes 变大', st3.bytes > st2.bytes, { before: st2.bytes, after: st3.bytes });
+    check('dbStats：collections 跟着反映新集合（sqls 150 条）', st3.collections.sqls === 150, st3.collections.sqls);
+    store.flushPersist();
+    const st4 = store.dbStats();
+    check(
+      'dbStats：落盘后 bytes 与 fileBytes 再次对齐（内存库和磁盘是同一份字节）',
+      Math.abs(st4.bytes - st4.fileBytes) <= 4096 && st4.bytes === st3.bytes,
+      { bytes: st4.bytes, fileBytes: st4.fileBytes, beforeFlush: st3.bytes }
+    );
+
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 18. app:info 把库体积报给界面（空库 / 有数据两种）
+   * ================================================================== */
+  {
+    const dir = path.join(tmpRoot, 'appinfo-stats');
+    fs.mkdirSync(dir, { recursive: true });
+    await store.init(dir);
+
+    const ipcApp = require(path.join(proj, 'electron', 'ipc', 'ipc-app.js'));
+    const appHandlers = {};
+    ipcApp.register({
+      handle: (ch, fn) => {
+        appHandlers[ch] = fn;
+      },
+      app: { getVersion: () => '0.0.0-test' },
+      store,
+      path,
+      getSettings: () => ({}),
+      saveSettings: () => {},
+      setLocked: () => {},
+      isLocked: () => false,
+      publicSettings: () => ({}),
+      detectJmeter: () => {}
+    });
+
+    const emptyInfo = await appHandlers['app:info']({});
+    check('app:info：回执里有 dbStats', !!(emptyInfo && emptyInfo.dbStats), emptyInfo && Object.keys(emptyInfo || {}));
+    check(
+      'app:info：空库时 records=0、trash=0、bytes>0（空库也有表结构页）',
+      emptyInfo.dbStats.records === 0 && emptyInfo.dbStats.trash === 0 && emptyInfo.dbStats.bytes > 0,
+      emptyInfo.dbStats
+    );
+    check(
+      'app:info：空库的收集为空对象（不是 undefined，前端不用兜）',
+      !!emptyInfo.dbStats.collections && typeof emptyInfo.dbStats.collections === 'object' && Object.keys(emptyInfo.dbStats.collections).length === 0,
+      emptyInfo.dbStats.collections
+    );
+
+    store.save({ collection: 'sqls', data: { name: '设置页显示这条', sql: 'select 1' }, tags: [] });
+    // 灌到 1 MB 量级才逼得出新数据页（页是 4 KB 一格地涨，两条小记录不会让 page_count 变）
+    for (let i = 0; i < 150; i++) {
+      store.save({ collection: 'sqls', data: { name: '设置页填充' + i, sql: 'select ' + i + ' -- ' + 'x'.repeat(5000) }, tags: [] });
+    }
+    store.flushPersist();
+    const filledInfo = await appHandlers['app:info']({});
+    check('app:info：有数据时条数对得上', filledInfo.dbStats.records === 151, filledInfo.dbStats);
+    check('app:info：有数据时体积比空库大', filledInfo.dbStats.bytes > emptyInfo.dbStats.bytes, {
+      empty: emptyInfo.dbStats.bytes,
+      filled: filledInfo.dbStats.bytes
+    });
+    check(
+      'app:info：原有的字段没被挤掉（version / dbPath / persistState / backups 都还在）',
+      !!filledInfo.version && !!filledInfo.dbPath && !!filledInfo.persistState && Array.isArray(filledInfo.backups),
+      Object.keys(filledInfo)
+    );
+    store.close();
+  }
+
+  /* ================================================================== *
+   * 19. 前端配合：阈值同源 / 提前拦 / 设置页显示
+   * ================================================================== */
+  {
+    const storeSrc = fs.readFileSync(path.join(proj, 'electron', 'store.js'), 'utf8');
+    const formSrc2 = fs.readFileSync(path.join(proj, 'src', 'components', 'RecordForm.tsx'), 'utf8');
+    const settingsSrc = fs.readFileSync(path.join(proj, 'src', 'pages', 'SettingsPage.tsx'), 'utf8');
+    const appIpcSrc = fs.readFileSync(path.join(proj, 'electron', 'ipc', 'ipc-app.js'), 'utf8');
+
+    /**
+     * 阈值只有两处（主进程闸门 + 前端预检），**必须一模一样**。
+     * 这条断言就是防漂移的：谁改了其中一处，这里立刻红。
+     */
+    const decl = (src, name) => new RegExp('const\\s+' + name + '\\s*=\\s*([^;]+);').exec(src);
+    const nums = (src, name) => {
+      const m = decl(src, name);
+      if (!m) return null;
+      const v = m[1].split('*').map((x) => Number(x.trim()));
+      return v.every((n) => Number.isFinite(n)) ? v.reduce((a, b) => a * b, 1) : null;
+    };
+    check(
+      '前端预检：单条阈值与 electron/store.js 完全一致（防两处漂移）',
+      nums(storeSrc, 'RECORD_MAX_BYTES') === nums(formSrc2, 'RECORD_MAX_BYTES') && nums(storeSrc, 'RECORD_MAX_BYTES') === 1024 * 1024,
+      { store: nums(storeSrc, 'RECORD_MAX_BYTES'), form: nums(formSrc2, 'RECORD_MAX_BYTES') }
+    );
+    check(
+      '前端预检：单字段阈值与 electron/store.js 完全一致',
+      nums(storeSrc, 'RECORD_TEXT_FIELD_MAX_BYTES') === nums(formSrc2, 'RECORD_TEXT_FIELD_MAX_BYTES') &&
+        nums(storeSrc, 'RECORD_TEXT_FIELD_MAX_BYTES') === 256 * 1024,
+      { store: nums(storeSrc, 'RECORD_TEXT_FIELD_MAX_BYTES'), form: nums(formSrc2, 'RECORD_TEXT_FIELD_MAX_BYTES') }
+    );
+
+    check('RecordForm：点保存前先算体积（不是等 IPC 被打回来）', /const sizeProblem = payloadSizeProblem\(conf, payload\)/.test(formSrc2));
+    check('RecordForm：体积预检放在 payload 清理之后（账号空行 / 元素空行已经去掉）', formSrc2.indexOf('payloadSizeProblem(conf, payload)') > formSrc2.indexOf('dropEmptyElements'));
+    check('RecordForm：预检查只在 code / textarea 字段上判单字段（和后端同一口径）', /f\.type !== 'code' && f\.type !== 'textarea'/.test(formSrc2));
+    check('RecordForm：超限时输入时就给提示（tooBigFields 渲染成红字）', /tooBigFields\[f\.key\]/.test(formSrc2) && /超过上限/.test(formSrc2));
+    check('RecordForm：提示里说清「多出多少 / 该怎么办」', /多出 \$\{humanBytes\(/.test(formSrc2) && /只留摘要/.test(formSrc2));
+
+    check('ipc-app：app:info 回执里带 dbStats', /dbStats:\s*store\.dbStats\(\)/.test(appIpcSrc));
+    check('SettingsPage：显示库体积与条数', /info\.dbStats\.bytes/.test(settingsSrc) && /info\.dbStats\.records/.test(settingsSrc));
+    check('SettingsPage：超过 100 MB 提醒清理大文本字段', /DB_WARN_BYTES/.test(settingsSrc) && /库偏大，建议清理大文本字段/.test(settingsSrc));
+    check('SettingsPage：库体积可以手动刷新（不是只在首屏取一次）', /onClick=\{refreshInfo\}/.test(settingsSrc));
+    check('store.js：dbStats 用 PRAGMA 量体积（不是 db.export()，那会把整库复制一遍）', /PRAGMA page_count/.test(storeSrc) && !/function dbStats\(\)[\s\S]{0,600}db\.export\(\)/.test(storeSrc));
+  }
+
+  /* ================================================================== *
+   * 20. 收尾：把库重新开到可用状态（前面的失败用例会把 db 置空）
    * ================================================================== */
   {
     const dir = path.join(tmpRoot, 'final');

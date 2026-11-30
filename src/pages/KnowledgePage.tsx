@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Table, Input, Button, Tag, Drawer, Segmented, Tooltip } from 'antd';
+import { Table, Input, Button, Tag, Drawer, Segmented, Tooltip, Alert } from 'antd';
 import {
   ReloadOutlined,
   SearchOutlined,
@@ -10,7 +10,8 @@ import {
   BookOutlined,
   UnorderedListOutlined,
   ReadOutlined,
-  CompressOutlined
+  CompressOutlined,
+  WarningOutlined
 } from '@ant-design/icons';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -277,6 +278,29 @@ export default function KnowledgePage() {
                 ]}
               />
             </div>
+            {/*
+              截断必须如实说（和集合页「显示 X / 共 N 条，没搜到不代表库里没有」一个语气）：
+              主进程扫描有深度 / 文件数 / 单文件大小上限，超出那部分根本没读进来。
+              不说清，用户会以为「库里就这么多」，然后再把同一份规则文档写一遍。
+            */}
+            {data && data.truncated ? (
+              /* 复用 `.panel-slot-error` 的左右留白（就地错误条那条），不新造类：panel 本身没内边距，
+                 裸放 Alert 会贴到边框上 */
+              <div className="panel-slot-error">
+                <Alert
+                  type="warning"
+                  showIcon
+                  icon={<WarningOutlined />}
+                  message={`只索引了前 ${docs.length} 篇文档，结果可能不全`}
+                  description={
+                    <div style={{ fontSize: 12.5 }}>
+                      {(data.reasons || []).join('；') || '达到扫描上限'}。
+                      要看全：把目录拆小一点，或先挪走那批超大 / 用不上的文档再点「重新扫描」。
+                    </div>
+                  }
+                />
+              </div>
+            ) : null}
             <Table
               dataSource={filtered}
               columns={columns}

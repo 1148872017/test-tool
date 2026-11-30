@@ -1099,6 +1099,18 @@ const isTrashed = (id: string) => {
     projectsReveal: async (file: string) => ({ ok: true, file: String(file || '') }),
     projectsPickDir: async () => ({ ok: false, canceled: true }),
     runnerOpenBrowserDir: async () => ({ ok: true, dir: 'C:/mock/ms-playwright' }),
+    /**
+     * 预览模式没有真实子进程，也就没有真实输出日志文件。
+     *
+     * 为什么不做成"假装成功"：预览里点「打开完整日志」若回 ok:true，
+     * 界面会以为打开了，实际什么都没发生 —— 又是一次假成功。
+     * 回一个明确的拒绝 + 原因，界面 toast 出来就是实话。
+     */
+    runnerOpenLog: async () => ({
+      ok: false,
+      code: 'LOG_NOT_ALLOWED',
+      message: '预览模式没有真实日志文件'
+    }),
     pickFile: async () => ({ ok: false, canceled: true }),
     pickDir: async () => ({ ok: false, canceled: true }),
     onRunnerOutput: () => () => {},

@@ -332,6 +332,29 @@ export default function NotesPage() {
                 ]}
               />
             </div>
+            {/*
+              截断必须如实说（和集合页「显示 X / 共 N 条，没搜到不代表库里没有」一个语气）。
+              笔记尤其要说：正文是整份回传给界面的，扫描有深度 / 文件数 / 单文件大小上限，
+              不说清，用户会以为「笔记就这么多」，转头去别处找或者重新写一遍。
+            */}
+            {data && data.truncated ? (
+              /* 复用 `.panel-slot-error` 的左右留白（就地错误条那条），不新造类：panel 本身没内边距，
+                 裸放 Alert 会贴到边框上 */
+              <div className="panel-slot-error">
+                <Alert
+                  type="warning"
+                  showIcon
+                  icon={<WarningOutlined />}
+                  message={`只索引了前 ${notes.length} 篇笔记，结果可能不全`}
+                  description={
+                    <div style={{ fontSize: 12.5 }}>
+                      {(data.reasons || []).join('；') || '达到扫描上限'}。
+                      要看全：把笔记目录拆小一点，或先挪走那批超大 / 用不上的笔记再点「重新扫描」。
+                    </div>
+                  }
+                />
+              </div>
+            ) : null}
             <Table
               dataSource={filtered}
               columns={columns}

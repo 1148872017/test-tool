@@ -107,6 +107,12 @@ contextBridge.exposeInMainWorld('api', {
   projectsTestClasses: (dir) => invoke('projects:testClasses', { dir }),
   projectsPickDir: () => invoke('projects:pickDir'),
   runnerOpenBrowserDir: () => invoke('runner:openBrowserDir'),
+  /**
+   * 打开某次运行的完整输出日志（输出超限被截断后，界面提示条上的那个按钮）。
+   * file 拿的是 runner:output 截断事件里带过来的 logPath，不是让界面自己拼路径；
+   * 主进程那边只认 %TEMP%\test-tool-runner\output-*.log（白名单，见 ipc-runner.js）。
+   */
+  runnerOpenLog: (file) => invoke('runner:openLog', { file }),
   // ---- 报告分析 → 在项目中定位失败用例的源文件（只读扫描 + 文件管理器选中）----
   // 行号不在这里返回：它来自 Allure 的失败堆栈，由界面解析后复制成「文件:行」
   projectsLocateTest: (payload) => invoke('projects:locateTest', payload),

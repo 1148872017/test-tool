@@ -82,6 +82,117 @@ check('默认不返回纯文档文件', noCase.length === 0, noCase.length);
 const withDocs = scanCases(ROOT, { includeDocs: true });
 check('includeDocs 能返回全部 md', withDocs.totalFiles > res.totalFiles, { all: withDocs.totalFiles, casesOnly: res.totalFiles });
 
+/* ---------- 上限（截断）---------- */
+/*
+ * 上限值集中在 electron/limits.js（8 层 / 2000 个 / 512KB），
+ * 这里用 options 注入小值覆盖截断分支（真造 2000 份 md 要几秒，深度形态更不好造）。
+ * 三条纪律逐条验：不抛错、truncated + reasons 要说清、已扫到的照常返回。
+ */
+const fs = require('fs');
+const { MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_TOTAL_BYTES } = require('../electron/limits.js');
+check(
+  'limits 有 MAX_DEPTH/MAX_FILES/MAX_BYTES/MAX_TOTAL_BYTES',
+  MAX_DEPTH > 0 && MAX_FILES > 0 && MAX_BYTES > 0 && MAX_TOTAL_BYTES > 0,
+  { MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_TOTAL_BYTES }
+);
+
+/** 一份能解析出 1 条标准 TC 的最小 md */
+const TC_MD = (n) => `## 模块A\n\n### 分支A\n\n#### [🟢][功能] 用小例 ${n}\n\n- 前置：无\n- 操作：打开页面\n- 预期：显示正常\n`;
+
+const limTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-cases-limits-'));
+const put = (rel, body) => {
+  const full = path.join(limTmp, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, body, 'utf8');
+  return full;
+};
+
+// a) 正常小目录：不截断，行为不变
+put('small/a.md', TC_MD(1));
+put('small/b.md', TC_MD(2));
+const small = scanCases(path.join(limTmp, 'small'), {});
+check('小目录 truncated 为假', small.truncated === false && small.reasons.length === 0, small.reasons);
+check('小目录照常出用例', small.totalCases === 2, small.totalCases);
+
+// b) 文件数到顶
+for (let i = 0; i < 5; i++) put(`many/n${i}.md`, TC_MD(i));
+const many = scanCases(path.join(limTmp, 'many'), { maxFiles: 3 });
+check('文件数超限 → truncated 为真', many.truncated === true, many.truncated);
+check('文件数超限 → reasons 有内容', /文件数达到上限 3 个/.test(many.reasons.join('；')), many.reasons);
+check('文件数超限 → 已扫到的照常返回', many.files.length === 3 && many.totalCases === 3, { files: many.files.length, cases: many.totalCases });
+check('文件数超限 → 不抛错、不返回 error', !many.error, many.error);
+
+// c) 单文件超大：跳过 + 不整份读入（一份 TC 几万字很常见，先看大小最要紧）
+const hugePath = put('big/huge.md', TC_MD(9) + '\n' + 'x'.repeat(4096));
+put('big/ok.md', TC_MD(8));
+const readCalls = [];
+const origRead = fs.readFileSync;
+fs.readFileSync = function (p, ...rest) {
+  readCalls.push(String(p));
+  return origRead.call(fs, p, ...rest);
+};
+let bigScan;
+try {
+  bigScan = scanCases(path.join(limTmp, 'big'), { maxBytes: 1024 });
+} finally {
+  fs.readFileSync = origRead;
+}
+check('超大文件被跳过', bigScan.files.every((f) => f.name !== 'huge.md'), bigScan.files.map((f) => f.name));
+check('超大文件没被整份读入', readCalls.indexOf(hugePath) < 0, readCalls);
+check('超大文件记进 reasons', /超过 1KB 被跳过/.test(bigScan.reasons.join('；')), bigScan.reasons);
+check('同目录正常文件照常返回', bigScan.files.some((f) => f.name === 'ok.md'), bigScan.files.map((f) => f.name));
+
+// d) 深度到顶
+put('deep/a.md', TC_MD(7));
+put('deep/l1/l2/l3/deep.md', TC_MD(6));
+const deep = scanCases(path.join(limTmp, 'deep'), { maxDepth: 2 });
+check('深度超限 → truncated 为真', deep.truncated === true, deep.reasons);
+check('深度超限 → reasons 有内容', /目录深度达到上限 2 层/.test(deep.reasons.join('；')), deep.reasons);
+check('深度超限 → 深层文件没进来', deep.files.every((f) => f.relPath !== 'l1/l2/l3/deep.md'), deep.files.map((f) => f.relPath));
+check('深度超限 → 浅层文件照常返回', deep.files.some((f) => f.name === 'a.md'), deep.files.map((f) => f.relPath));
+
+// e) 累计总量到顶：份数没超、单文件没超，只有「份数 × 单文件」这道闸能拦住
+const TOTAL_N = 12;
+const TOTAL_BUDGET = 8192;
+for (let i = 0; i < TOTAL_N; i++) {
+  // 文件名等长（a..l）+ 正文等长 → 每份字节数一致，才能算准「应该读进去几份」。
+  // 正文必须撑到 ~1KB：太短的 md 12 份才 1KB，压根够不到 8KB 预算，这条测试就成了空转。
+  const n = String.fromCharCode(97 + i);
+  put(
+    `total/${n}.md`,
+    `## 模块A\n\n### 分支A\n\n#### [🟢][功能] 累计量用例 ${n}\n\n- 前置：无\n- 操作：打开页面\n- 预期：显示正常${'x'.repeat(1000)}\n`
+  );
+}
+const perSize = fs.statSync(path.join(limTmp, 'total', 'a.md')).size;
+const expectRead = Math.floor(TOTAL_BUDGET / perSize);
+const totalReads = [];
+const origRead2 = fs.readFileSync;
+fs.readFileSync = function (p, ...rest) {
+  totalReads.push(String(p));
+  return origRead2.call(fs, p, ...rest);
+};
+let totalScan;
+try {
+  totalScan = scanCases(path.join(limTmp, 'total'), { maxTotalBytes: TOTAL_BUDGET });
+} finally {
+  fs.readFileSync = origRead2;
+}
+const totalDirReads = totalReads.filter((p) => p.indexOf(path.join(limTmp, 'total')) === 0);
+check('累计总量超限 → truncated 为真', totalScan.truncated === true, totalScan.truncated);
+check('累计总量超限 → reasons 有总量那条', /累计正文达到上限 8KB，剩余文件未索引/.test(totalScan.reasons.join('；')), totalScan.reasons);
+check(
+  '累计总量超限 → 已读到的份数 < 总份数',
+  totalScan.files.length === expectRead && expectRead > 0 && totalScan.files.length < TOTAL_N,
+  { got: totalScan.files.length, expect: expectRead, all: TOTAL_N }
+);
+check(
+  '累计总量触顶后不再读文件（readFileSync 打点）',
+  totalDirReads.length === expectRead && expectRead > 0 && totalDirReads.length < TOTAL_N,
+  { reads: totalDirReads.length, expect: expectRead, all: TOTAL_N }
+);
+
+fs.rmSync(limTmp, { recursive: true, force: true });
+
 const failed = results.filter((r) => !r.ok);
 console.log('\n===== 解析测试 =====');
 for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));

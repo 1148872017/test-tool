@@ -5,7 +5,12 @@
  *
  * 跑代码时输出通过事件流式推给渲染进程：
  *   runner:output  { runId, stream: 'stdout'|'stderr', text }
+ *   runner:output  { runId, stream:'stderr', text, truncated:true, logPath, forwardedBytes, totalBytes }
+ *                  ↑ 只在「本次运行输出超过 16 MB、已停止推送」时出现**一次**
  *   runner:exit    { runId, code, signal, duration, timedOut, timeoutMs, phase }
+ *
+ * 输出不再一块一条 IPC：全部经 createOutputSink 合批（8 KB / 50 ms），
+ * 超限只截「推给界面」的那条路，磁盘上的完整日志一直是全的（见下面的汇聚器注释）。
  *
  * 两种跑法：
  *   1. 运行器（runnerKey）：Groovy / Python / pytest / Maven —— 配置在 shared/runners.js
@@ -16,11 +21,20 @@
  *   否则 java 报 "class not found"，用户会去查类名，其实问题在编译。
  *   这套「语言 → 文件 + 步骤」的逻辑抽在 shared/codelab.js 里（纯函数，可单测）。
  */
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const runner = require('../runner');
 const projects = require('../projects');
 const { RUNNERS, listRunners } = require('../../shared/runners');
 const codelab = require('../../shared/codelab');
 const { acceptScanRoot } = require('../shared-helpers');
+/**
+ * 失败对象的唯一约定在 ipc-records.js 里（`{ok:false, code, message}`）。
+ * 和 ipc-app.js 一样直接 require 那一份，不在这里抄第二个 fail() ——
+ * 抄一份就会漂：改了一处、另一处还是旧文案。
+ */
+const { fail } = require('./ipc-records');
 
 /**
  * 正在跑的单文件调试任务：runId → { stepId }
@@ -34,8 +48,346 @@ const planRuns = new Map();
 /** 单文件调试的任务序号（runId 的一部分，避免同一毫秒撞名） */
 let planSeq = 0;
 
+/**
+ * 正在跑的任务的输出汇聚器：runId → sink。
+ *
+ * 为什么要有这张表：`runner.cancel()` 只是杀进程，**不会再回调 onExit**
+ * （见 electron/runner.js 的 cancel），sink 里可能还压着不到 8 KB 的尾巴、
+ * 日志流也还开着。取消时得靠这张表找到 sink 把最后一段冲出去，
+ * 否则「跑一半取消」的场景永远丢最后几行。
+ */
+const outputSinks = new Map();
+
+/* ============================================================
+ * 输出汇聚器：子进程输出 →（合批 + 背压 + 落盘）→ 渲染进程
+ * ============================================================ */
+
+/**
+ * 合批参数：攒够 8 KB 或经过 50 ms 就发一次，两者先到先发。
+ *
+ * 为什么不能「每块就发」（改造前的样子）：
+ *   mvn 碰到依赖冲突 / 编译错误能喷几万行，每来一块就 webContents.send 一次 =
+ *   一次结构化克隆 + 渲染进程一次 setState。主进程和界面一起被拖住，
+ *   子进程还在拼命吐 —— 用户看到的是「卡死」，不是「慢」。
+ *
+ * 为什么是 8 KB / 50 ms：
+ *   · 50 ms 比一帧还短，人眼看不出延迟，日志仍然「边跑边看」；
+ *   · 8 KB 让突发输出（一次刷几百行）几块就凑满立刻发，不用干等定时器；
+ *   · 两者「先到先发」，所以小输出（几行）最迟 50 ms 就到，大输出也不会被定时器拖慢。
+ */
+const OUTPUT_BATCH_BYTES = 8 * 1024;
+const OUTPUT_BATCH_MS = 50;
+
+/**
+ * 单任务转发总字节上限 16 MB。
+ *
+ * 到上限后**只停 IPC，不停落盘**：界面上的日志停在这里，磁盘上的完整日志写到底。
+ * 为什么非要留盘：mvn 的关键报错一般压在**最后几行**，
+ * 只截断不保留等于让用户丢掉真正要看的东西 —— 那这个改造就是负优化。
+ */
+const OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
+
+/** 崩溃残留清扫窗口：超过 3 天的 output-*.log 在启动时删掉（见 sweepOutputLogs） */
+const OUTPUT_LOG_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+
+/**
+ * 日志文件的硬上限 128 MB：写满之后不再写，只在文件末尾留一行说明。
+ *
+ * 为什么"完整落盘"还允许有上限：`while (true) print(...)` 这种脚本能把临时目录写到磁盘满，
+ * 那是整台机器遭殃（不只是这个应用）。128 MB 已经是转发上限的 8 倍，
+ * 真实的 mvn / pytest 输出顶多几十 MB，撞不到这条线；
+ * 万一撞到了，文件末尾会明说"后面的没记"，而不是让人以为输出就这么多。
+ */
+const OUTPUT_LOG_MAX_BYTES = 128 * 1024 * 1024;
+
+/** 把上限值写成人话（16 MB / 32 KB），截断提示里要用 */
+function limitLabel(bytes) {
+  return bytes >= 1024 * 1024 ? Math.round(bytes / (1024 * 1024)) + ' MB' : Math.round(bytes / 1024) + ' KB';
+}
+
+/**
+ * 造一个输出汇聚器。
+ *
+ * 规则（改这里之前先读一遍，每条都踩过坑）：
+ *   1. **合批**：攒够 batchBytes 或过了 batchMs 才发一次，减少 IPC 次数；
+ *   2. **单任务上限**：转发总字节到 maxBytes 就停止转发，只发一次「已截断」通知；
+ *   3. **完整落盘**：从第一块起就把**全部**输出写进 `<dir>/output-<runId>.log`，
+ *      截断之后继续写 —— 界面看不到的那部分必须能在日志里找到；
+ *   4. **三条收尾路径都要 close()**：正常退出 / 超时 kill / 用户取消，
+ *      漏一条就丢最后一段输出。
+ *
+ * 保持不变的既有语义：发给渲染进程的仍是 `{stream:'stdout'|'stderr', text}`，
+ * 多字节解码仍在 electron/runner.js 里由 StringDecoder 完成（这里只收已成形的文本）。
+ *
+ * @param {object|Function} win BrowserWindow，或返回它的函数（窗口可能被重建，用函数更稳）
+ * @param {string} runId 运行 id（也是日志文件名的一部分）
+ * @param {object} [options] 仅测试用：{batchBytes, batchMs, maxBytes, logMaxBytes, dir}
+ * @returns {{write: Function, flush: Function, close: Function, logPath: string, truncated: boolean, totalBytes: number, forwardedBytes: number}}
+ */
+function createOutputSink(win, runId, options) {
+  const opts = options || {};
+  const batchBytes = opts.batchBytes || OUTPUT_BATCH_BYTES;
+  const batchMs = opts.batchMs || OUTPUT_BATCH_MS;
+  const maxBytes = opts.maxBytes || OUTPUT_MAX_BYTES;
+  const logMaxBytes = opts.logMaxBytes || OUTPUT_LOG_MAX_BYTES;
+  // 和临时代码文件同一个约定目录（%TEMP%\test-tool-runner），生产侧显式传 app.getPath('temp')
+  const dir = opts.dir || path.join(os.tmpdir(), 'test-tool-runner');
+  const logPath = path.join(dir, 'output-' + runId + '.log');
+
+  /** 还没凑够一批的块，按到达顺序排（混流时不打乱 stdout/stderr 的先后） */
+  let pending = [];
+  let pendingBytes = 0;
+  let timer = null;
+  /** 子进程累计吐出的字节（含后面被截断、没转发的那部分） */
+  let totalBytes = 0;
+  /** 真正转发给渲染进程的字节，永远 ≤ maxBytes */
+  let forwardedBytes = 0;
+  let truncated = false;
+  let noticeSent = false;
+  let closed = false;
+
+  /** 完整日志的流（第一块输出时才建，没输出的运行不留空文件） */
+  let logStream = null;
+  let logBuf = '';
+  /** logBuf 里攒了多少字节（合批用） */
+  let logBytes = 0;
+  /** 已经决定写进日志的总字节（判 128 MB 硬上限用） */
+  let logWrittenBytes = 0;
+  let logCapped = false;
+  let logError = '';
+
+  function ensureLog() {
+    if (logStream || logError) return logStream;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      logStream = fs.createWriteStream(logPath, { flags: 'w' });
+      // 必须挂 error：临时目录满 / 被杀软锁住时，未处理的 'error' 事件会把主进程带走
+      logStream.on('error', (e) => {
+        logError = String((e && e.message) || e);
+        logStream = null;
+      });
+    } catch (e) {
+      logError = String((e && e.message) || e);
+      logStream = null;
+    }
+    return logStream;
+  }
+
+  /** 把攒着的日志刷给磁盘（异步流，不阻塞主进程） */
+  function flushLog() {
+    if (!logBuf) return;
+    const buf = logBuf;
+    logBuf = '';
+    logBytes = 0;
+    const s = ensureLog();
+    if (!s) return; // 落盘失败：只在截断提示里如实说一声，不影响运行
+    try {
+      s.write(buf);
+    } catch (e) {
+      logError = String((e && e.message) || e);
+    }
+  }
+
+  function sendNow(payload) {
+    const w = typeof win === 'function' ? win() : win;
+    if (!w || (typeof w.isDestroyed === 'function' && w.isDestroyed())) return false;
+    try {
+      w.webContents.send('runner:output', Object.assign({ runId }, payload));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 把攒下的块发出去；相邻同流的块合并，保证 lineBuffer 拿到的还是 {stream,text} */
+  function flush() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    flushLog();
+    if (!pending.length) return;
+    const batch = pending;
+    pending = [];
+    pendingBytes = 0;
+    let cur = null;
+    for (const c of batch) {
+      if (cur && cur.stream === c.stream) {
+        cur.text += c.text;
+        continue;
+      }
+      if (cur) sendNow({ stream: cur.stream, text: cur.text });
+      cur = { stream: c.stream, text: c.text };
+    }
+    if (cur) sendNow({ stream: cur.stream, text: cur.text });
+  }
+
+  function schedule() {
+    if (timer || closed) return;
+    timer = setTimeout(() => {
+      timer = null;
+      flush();
+    }, batchMs);
+    // 合批定时器不该拖住进程退出（应用退到 0 个任务时尤其明显）
+    if (timer.unref) timer.unref();
+  }
+
+  /**
+   * 到了上限：先按顺序把「没超限」的那批发完，再发一次截断通知，之后的只落盘。
+   * 只发一次（noticeSent 兜住），否则界面会被几百条「已截断」刷屏。
+   */
+  function markTruncated() {
+    if (truncated) return;
+    truncated = true;
+    flush();
+    if (noticeSent) return;
+    noticeSent = true;
+    const where = logError ? '；**日志落盘失败**：' + logError : '；完整日志：' + logPath;
+    sendNow({
+      stream: 'stderr',
+      text:
+        '\n[输出过长：已转发 ' + forwardedBytes + ' 字节后停止推送（上限 ' + limitLabel(maxBytes) + '）' +
+        where +
+        ']\n',
+      // 标记字段：界面据 truncated=true 决定「显示截断提示 / 提供打开完整日志的入口」，
+      // 同时 logPath 带过去，免得再去猜路径
+      truncated: true,
+      logPath: logError ? '' : logPath,
+      forwardedBytes,
+      totalBytes
+    });
+  }
+
+  /**
+   * 收一块输出。
+   * @param {{stream?: 'stdout'|'stderr', text?: string}} chunk
+   */
+  function write(chunk) {
+    if (closed) return;
+    const text = chunk && chunk.text !== undefined && chunk.text !== null ? String(chunk.text) : '';
+    if (!text) return;
+    const stream = chunk && chunk.stream === 'stderr' ? 'stderr' : 'stdout';
+    const bytes = Buffer.byteLength(text, 'utf8');
+    totalBytes += bytes;
+
+    // 落盘先做，而且**不管有没有超限都做**：截断只截「推给界面」的那条路
+    if (logWrittenBytes < logMaxBytes) {
+      logBuf += text;
+      logBytes += bytes;
+      logWrittenBytes += bytes;
+    } else if (!logCapped) {
+      // 只在刚撞线时记一行（见 OUTPUT_LOG_MAX_BYTES 的注释），之后彻底停写
+      logCapped = true;
+      logBuf += '\n[日志已达 ' + limitLabel(logMaxBytes) + ' 上限，之后的输出没有写进这个文件]\n';
+    }
+
+    if (!truncated) {
+      if (totalBytes > maxBytes) {
+        // 这一块就是越线的那块：不转发，只落盘 + 报截断
+        markTruncated();
+      } else {
+        pending.push({ stream, text });
+        pendingBytes += bytes;
+        forwardedBytes += bytes;
+      }
+    }
+
+    if (pendingBytes >= batchBytes || logBytes >= batchBytes) flush();
+    else schedule();
+  }
+
+  /**
+   * 收尾：把最后一批发出去、把日志写完关掉。可重复调用（后来的 no-op）。
+   * **正常退出 / 超时 kill / 用户取消 三条路都必须调它。**
+   */
+  function close() {
+    if (closed) return;
+    flush();
+    closed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const s = logStream;
+    logStream = null;
+    if (!s) return;
+    try {
+      s.end();
+    } catch (e) {
+      /* 关不上就算了，系统临时目录会自己清 */
+    }
+  }
+
+  return {
+    write,
+    flush,
+    close,
+    logPath,
+    get truncated() {
+      return truncated;
+    },
+    get totalBytes() {
+      return totalBytes;
+    },
+    get forwardedBytes() {
+      return forwardedBytes;
+    }
+  };
+}
+
+/**
+ * 启动清扫：删掉 3 天前的 `output-*.log`。
+ *
+ * 为什么要清：日志是「跑一次产一个」，正常路径 close() 之后文件就没人再用了；
+ * 但**崩溃 / 断电 / 被任务管理器强杀**时没人调 close()，文件会长期躺在临时目录里。
+ *
+ * 为什么按 mtime 而不是全删：上次崩溃前那份日志可能正是用户在查的证据，
+ * 一启动就抹掉太狠。3 天足够覆盖「今天崩了明天来看」。
+ */
+function sweepOutputLogs(dir, maxAgeMs) {
+  let removed = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    return removed; // 目录都还没建：没什么可清的
+  }
+  const deadline = Date.now() - (maxAgeMs || OUTPUT_LOG_MAX_AGE_MS);
+  for (const ent of entries) {
+    if (!ent.isFile() || !/^output-.+\.log$/.test(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    try {
+      if (fs.statSync(full).mtimeMs > deadline) continue;
+      fs.rmSync(full, { force: true });
+      removed += 1;
+    } catch (e) {
+      /* 别的进程还开着 / 权限不足：跳过，下次启动再清 */
+    }
+  }
+  return removed;
+}
+
 function register(deps) {
   const { handle, dialog, shell, app, fs, path, getWindow, getSettings, assertUnlocked, assertPathIn, rememberPicked } = deps;
+
+  /**
+   * 输出日志目录：和临时代码文件同一个约定（`%TEMP%\test-tool-runner`，
+   * app.getPath('temp') 在 Windows 上就是 %TEMP%），跑完不删 —— 界面要靠它打开完整日志。
+   */
+  const outputDir = path.join(app.getPath('temp'), 'test-tool-runner');
+
+  /**
+   * 造一个汇聚器。窗口用**函数**传进去：win 会被重建（macOS activate），
+   * 捕获当时的引用会在窗口重建后把输出发进已经销毁的 webContents。
+   */
+  const makeSink = (runId) => createOutputSink(getWindow, runId, { dir: outputDir });
+
+  // 启动时清掉崩溃残留的旧日志（只清 3 天前的，见 sweepOutputLogs 的注释）
+  try {
+    sweepOutputLogs(outputDir);
+  } catch (e) {
+    /* 清不掉不影响启动，下次再来 */
+  }
 
   /**
    * 探测单文件调试需要的运行时。
@@ -127,8 +479,20 @@ function register(deps) {
 
     const send = (channel, data) => sendToWindow(channel, Object.assign({ runId }, data));
 
+    /**
+     * 单文件调试的输出也走汇聚器：一段 Java 跑两次 spawn（javac + java），
+     * 输出同样可能很多，而且「取消」时最容易丢最后几行。
+     * 日志按**整段任务**一个文件（runId 是任务 id，不是某一步的进程 id）。
+     */
+    const sink = makeSink(runId);
+    outputSinks.set(runId, sink);
+
     const finish = (result) => {
       planRuns.delete(runId);
+      // 先收尾输出再报结束：否则渲染层收到 runner:exit 时最后一批还没到，
+      // 它会先把「已结束」的界面刷出来，尾巴再冒出来就很怪
+      outputSinks.delete(runId);
+      sink.close();
       send(
         'runner:exit',
         Object.assign({ timeoutMs: timeoutMs, phase: 'run', canceled: entry.canceled }, result)
@@ -150,7 +514,7 @@ function register(deps) {
           env: step.env,
           // 剩余预算：Java 两步共享同一个超时，编译吃掉的要从运行里扣
           timeout: Math.max(1, deadline - Date.now()),
-          onData: (chunk) => send('runner:output', chunk),
+          onData: (chunk) => sink.write(chunk),
           onExit: (result) => resolve(result)
         });
         entry.stepId = id;
@@ -162,7 +526,7 @@ function register(deps) {
     (async () => {
       // ---- 1. 编译（只有 Java 有这一步）----
       for (const step of steps.compile) {
-        send('runner:output', { stream: 'stdout', text: '$ ' + codelab.stepCommandLine(step) + '\n' });
+        sink.write({ stream: 'stdout', text: '$ ' + codelab.stepCommandLine(step) + '\n' });
         if (deadline - Date.now() <= 0) {
           finish({ code: -1, signal: null, duration: Date.now() - started, timedOut: true, phase: 'compile' });
           return;
@@ -178,7 +542,7 @@ function register(deps) {
         }
         if (r.code !== 0) {
           // 关键：编译不过就**不再运行**，否则只会看到 "class not found"
-          send('runner:output', {
+          sink.write({
             stream: 'stderr',
             text: '\n[编译失败，已停止运行] javac 报错说明代码本身有问题；继续跑只会得到 "class not found"，所以这里不再执行。\n'
           });
@@ -197,7 +561,7 @@ function register(deps) {
       // ---- 2. 运行 ----
       let last = { code: 0, signal: null, timedOut: false };
       for (const step of steps.run) {
-        send('runner:output', { stream: 'stdout', text: '$ ' + codelab.stepCommandLine(step) + '\n' });
+        sink.write({ stream: 'stdout', text: '$ ' + codelab.stepCommandLine(step) + '\n' });
         if (deadline - Date.now() <= 0) {
           finish({ code: -1, signal: null, duration: Date.now() - started, timedOut: true, phase: 'run' });
           return;
@@ -294,6 +658,81 @@ function register(deps) {
       return { ok: true, dir: pw.dir };
     } catch (e) {
       return { ok: false, message: String(e && e.message) };
+    }
+  });
+
+  /**
+   * 打开「完整输出日志」—— 输出超限被截断后，用户拿到全文的**唯一**入口。
+   *
+   * 为什么必须白名单，而且**不能**用 assertPathIn：
+   *   1. `shell.openPath` 对 .exe/.bat/.lnk 是**执行**而不是「打开」。
+   *      渲染进程能直接给路径，不拦就等于开了一个任意程序执行口
+   *      —— 同一个坑 v0.74.7 在 data:openWorkspace 上修过一次（见 ipc-records.js 的注释）；
+   *   2. 但 assertPathIn 在这里会 100% 越界：它校验的是「会话可信根」
+   *      （用户扫过 / 用 dialog 选过的目录），而 %TEMP%\test-tool-runner 是
+   *      **应用自己的**临时目录，从来不是扫描根、也永远不会进 rememberPicked。
+   *      走那条路 = 这个功能永远打不开日志，等于白做。
+   *   所以这里用一条**专用**白名单：只认这个目录 + 这个文件名形状，两条都过才交给 openPath。
+   *
+   * 校验顺序（每一步堵的不是同一件事，别合并成一条）：
+   *   给路径了吗 → 文件名形状对吗 → 规范化后在不在输出目录里 → 到底是不是文件。
+   */
+  handle('runner:openLog', async (e, payload = {}) => {
+    assertUnlocked();
+    const raw = String((payload && payload.file) || '').trim();
+    if (!raw) return fail('LOG_NOT_ALLOWED', '没给日志路径');
+
+    let target = '';
+    let logRoot = '';
+    try {
+      // resolve 会顺手把 `..\..\evil.log` 这类穿越消掉，之后比较的是真实落点
+      target = path.resolve(raw);
+      logRoot = path.resolve(outputDir);
+    } catch (err) {
+      return fail('LOG_NOT_ALLOWED', '日志路径不合法：' + raw);
+    }
+
+    /**
+     * 文件名白名单：只放行汇聚器造得出来的名字 `output-<runId>.log`。
+     * runId 里有 `-` 和字母数字（sink-100k / codelab-1759...-3），所以是 [A-Za-z0-9_-]；
+     * 其余一律拒 —— cmd.exe / evil.log / output-x.log.bat 都死在这一步。
+     */
+    if (!/^output-[A-Za-z0-9_-]+\.log$/.test(path.basename(target))) {
+      return fail('LOG_NOT_ALLOWED', '只能打开本程序生成的 output-*.log，已拒绝：' + raw);
+    }
+
+    /**
+     * 目录落点比对，两个细节都不能省：
+     *   · 先统一大小写 —— Windows 路径不区分大小写，直接比会假拒（用户从别处复制来的路径大小写不一定一致）；
+     *   · 前缀必须**带结尾分隔符** —— 不带的话 `...\test-tool-runner-evil\output-x.log`
+     *     也会命中，那正是「前缀比对写成 startsWith 就完事」的经典翻车点。
+     * 另外只认输出目录**第一层**：子目录里的同名文件不是汇聚器写的，没理由替它打开。
+     */
+    const ci = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const rootWithSep = ci(logRoot).replace(/[\\/]+$/, '') + path.sep;
+    if (ci(target).indexOf(rootWithSep) !== 0 || ci(path.dirname(target)) !== ci(logRoot)) {
+      return fail('LOG_NOT_ALLOWED', '只允许打开输出目录里的日志，已拒绝：' + raw);
+    }
+
+    let stat = null;
+    try {
+      stat = fs.statSync(target);
+    } catch (err) {
+      stat = null;
+    }
+    if (!stat) {
+      return fail('LOG_NOT_FOUND', '这份日志已经不在了（临时目录会被系统清理），没找到：' + target);
+    }
+    if (!stat.isFile()) return fail('LOG_NOT_ALLOWED', '不是文件，已拒绝：' + target);
+
+    try {
+      const openErr = await shell.openPath(target);
+      // openPath 成功回空串、失败回一句错误说明。吞掉它界面就只能说「失败了」，
+      // 说清是「没有关联程序」还是「文件被占用」用户才知道下一步做什么
+      if (openErr) return fail('LOG_OPEN_FAILED', '打开失败：' + openErr);
+      return { ok: true, file: target };
+    } catch (err) {
+      return fail('LOG_OPEN_FAILED', '打开失败：' + String((err && err.message) || err));
     }
   });
 
@@ -422,6 +861,20 @@ function register(deps) {
 
     // 先占位 runId，runner.run 内部会生成真正的 id
     let realRunId = '';
+    /**
+     * 汇聚器要等 runner.run() 返回才拿得到真 runId，但这个函数**可能同步**回调 onExit
+     * （spawn 直接抛异常那条路），所以做成惰性创建：第一块输出 / 收尾时才建，
+     * 而那时 realRunId 一定已经赋值了。
+     */
+    let sink = null;
+    const sinkOf = () => {
+      if (!sink) {
+        sink = makeSink(realRunId);
+        outputSinks.set(realRunId, sink);
+      }
+      return sink;
+    };
+
     realRunId = runner.run({
       cmd: built.cmd,
       args: built.args,
@@ -430,9 +883,14 @@ function register(deps) {
       env: env.javaHome ? { JAVA_HOME: env.javaHome } : undefined,
       timeout: timeoutMs,
       onData: (chunk) => {
-        sendToWindow('runner:output', { runId: realRunId, ...chunk });
+        sinkOf().write(chunk);
       },
       onExit: (result) => {
+        // 正常退出 / 超时 kill 最终都走到这里：先把尾巴冲出去、日志关掉，再报结束
+        if (sink) {
+          outputSinks.delete(realRunId);
+          sink.close();
+        }
         sendToWindow('runner:exit', { runId: realRunId, ...result, timeoutMs, phase: 'run' });
         if (tmpFile) {
           try {
@@ -453,17 +911,41 @@ function register(deps) {
     const id = String(runId || '');
     if (!id) return { ok: false };
 
+    /**
+     * 取消 = 第三条收尾路径。
+     *
+     * runner.cancel() 只负责杀进程树，**不会再回调 onExit**，
+     * 所以汇聚器里压着的最后一段（可能不到 8 KB、定时器还没到）必须在这里手动冲出去，
+     * 日志流也要在这里关掉 —— 否则「跑一半取消」永远丢尾巴，日志文件还一直挂着句柄。
+     */
+    const closeSink = (key) => {
+      const s = outputSinks.get(key);
+      if (!s) return;
+      outputSinks.delete(key);
+      s.close();
+    };
+
     // 运行器模式：runId 就是进程 id
-    if (runner.cancel(id)) return { ok: true };
+    if (runner.cancel(id)) {
+      closeSink(id);
+      return { ok: true };
+    }
 
     // 单文件调试：runId 是整段任务的 id，真正在跑的是「当前那一步」
     const entry = planRuns.get(id);
     if (entry && entry.stepId) {
       entry.canceled = true;
-      return { ok: runner.cancel(entry.stepId) };
+      const killed = runner.cancel(entry.stepId);
+      // 日志按整段任务的 id 记（sink 也按它注册）；随后 finish() 还会再 close 一次，
+      // close() 可重复调用，那边是 no-op
+      closeSink(id);
+      return { ok: killed };
     }
+
+    // 进程已经自己退了（或根本不存在）：sink 若还在就顺手收尾，别留悬挂的日志流
+    closeSink(id);
     return { ok: false };
   });
 }
 
-module.exports = { register };
+module.exports = { register, createOutputSink, sweepOutputLogs };

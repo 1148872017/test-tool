@@ -497,6 +497,397 @@ check('preload 暴露 pickFile', /pickFile: \(payload\)/.test(preloadSrc2), 'not
     check('输出里没有 U+FFFD 替换符', out.indexOf('\uFFFD') < 0, JSON.stringify(out));
   }
 
+  /* ---- 22. 输出汇聚器：合批 / 截断 / 完整落盘 / 实时性 ----
+   *
+   * 被测对象是 electron/ipc/ipc-runner.js 的 createOutputSink（纯 Node 模块，
+   * 不 require electron，所以这里能直接跑）。判定口径：
+   *   · IPC 次数必须是**几十量级**，不能跟 chunk 数走（否则 mvn 几万行就卡死界面）；
+   *   · 单任务转发字节有上限，超限**只发一次**通知；
+   *   · 但**日志必须是全的**（截断后界面看不到的，用户还能从日志里查到）；
+   *   · 小输出不能被合批拖慢（100 ms 内必须到）。
+   */
+  {
+    const ipcRunner = require('../electron/ipc/ipc-runner.js');
+    const { createOutputSink } = ipcRunner;
+    check('ipc-runner 导出 createOutputSink（可单测）', typeof createOutputSink === 'function', typeof createOutputSink);
+
+    const logDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'runner-sink-'));
+    /** 假窗口：只记 webContents.send 的调用（真 BrowserWindow 起不来，也不需要） */
+    const fakeWin = (bag) => ({
+      isDestroyed: () => false,
+      webContents: {
+        send: (ch, data) => bag.push({ ch, data })
+      }
+    });
+
+    /**
+     * 等日志真正落到磁盘：close() 走的是 WriteStream.end()，刷盘是异步的，
+     * 立刻 readFileSync 可能读到半截 —— 这里等「两次读到的 size 相同」再收工。
+     */
+    async function waitLog(file, ms) {
+      const deadline = Date.now() + (ms || 3000);
+      let prev = -1;
+      while (Date.now() < deadline) {
+        let size = -1;
+        try {
+          size = fs.statSync(file).size;
+        } catch (e) {
+          size = -1;
+        }
+        if (size >= 0 && size === prev) return true;
+        prev = size;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return fs.existsSync(file);
+    }
+
+    /* 22.1 假进程喷 10 万个 chunk：IPC 次数必须是几十量级，内容一个字节都不能少 */
+    {
+      const sent = [];
+      const sink = createOutputSink(fakeWin(sent), 'sink-100k', { dir: logDir });
+      const N = 100000;
+      let expect = '';
+      let realBytes = 0;
+      for (let i = 0; i < N; i += 1) {
+        const text = i + '\n';
+        expect += text;
+        realBytes += Buffer.byteLength(text, 'utf8');
+        sink.write({ stream: 'stdout', text });
+      }
+      sink.close();
+
+      check('10 万 chunk → IPC 次数是几十量级（远小于 chunk 数）', sent.length > 0 && sent.length <= 300, sent.length);
+      check(
+        '10 万 chunk 没被误截断（转发字节 = 真实字节）',
+        sink.truncated === false && sink.forwardedBytes === realBytes,
+        { truncated: sink.truncated, forwarded: sink.forwardedBytes, real: realBytes }
+      );
+      const got = sent.map((s) => s.data.text).join('');
+      check('转发内容与真实输出逐字符一致（没丢没重、顺序不乱）', got === expect, { got: got.length, expect: expect.length });
+      check(
+        '每条消息仍是 {runId, stream, text} 形状（lineBuffer 依赖它）',
+        sent.every(
+          (s) =>
+            s.ch === 'runner:output' &&
+            s.data.runId === 'sink-100k' &&
+            s.data.stream === 'stdout' &&
+            typeof s.data.text === 'string'
+        ),
+        'shape broken'
+      );
+      check('日志文件名带 runId', /output-sink-100k\.log$/.test(sink.logPath), sink.logPath);
+
+      await waitLog(sink.logPath);
+      check('完整日志已落盘', fs.existsSync(sink.logPath), sink.logPath);
+      const log = fs.readFileSync(sink.logPath, 'utf8');
+      const logLines = log.split('\n').length - 1;
+      check('日志行数 = 真实输出行数（10 万行，一行不少）', logLines === N, logLines);
+      check('日志尾部不丢（最后一行是 99999）', /\n99999\n$/.test(log), JSON.stringify(log.slice(-16)));
+    }
+
+    /* 22.2 超上限：只发一次截断通知，但日志照样写全 */
+    {
+      const sent = [];
+      const maxBytes = 32 * 1024;
+      const sink = createOutputSink(fakeWin(sent), 'sink-trunc', { dir: logDir, maxBytes });
+      const line = 'x'.repeat(199) + '\n'; // 一行正好 200 字节
+      const N = 1000; // 200 KB，远超 32 KB 上限
+      for (let i = 0; i < N; i += 1) sink.write({ stream: 'stdout', text: line });
+      sink.close();
+
+      const notices = sent.filter((s) => s.data && s.data.truncated === true);
+      check('超限后收到且仅收到一次「已截断」通知', notices.length === 1, notices.length);
+      check(
+        '截断通知带 truncated 标记 + logPath（界面靠它给「打开完整日志」入口）',
+        !!(notices[0] && notices[0].data.truncated === true && /output-sink-trunc\.log$/.test(String(notices[0].data.logPath))),
+        notices[0] && notices[0].data
+      );
+      const forwarded = sent
+        .filter((s) => !s.data.truncated)
+        .reduce((a, s) => a + Buffer.byteLength(s.data.text, 'utf8'), 0);
+      check('转发字节不超过上限', forwarded <= maxBytes, forwarded);
+      check(
+        '超限之后不再转发内容（截断通知是最后一条消息）',
+        sent.length > 0 && sent[sent.length - 1].data.truncated === true,
+        sent.length
+      );
+
+      await waitLog(sink.logPath);
+      const log = fs.readFileSync(sink.logPath, 'utf8');
+      check('截断后完整日志仍是全量（1000 行 × 200 字节都在）', log.length === 200 * N, log.length);
+    }
+
+    /* 22.2b 日志硬上限（防「无限 print 把临时目录写爆」的安全阀，正常跑撞不到） */
+    {
+      const sent = [];
+      const sink = createOutputSink(fakeWin(sent), 'sink-logcap', { dir: logDir, maxBytes: 1024 * 1024, logMaxBytes: 1024 });
+      for (let i = 0; i < 100; i += 1) sink.write({ stream: 'stdout', text: 'z'.repeat(99) + '\n' }); // 10 KB
+      sink.close();
+      await waitLog(sink.logPath);
+      const log = fs.readFileSync(sink.logPath, 'utf8');
+      check('日志撞到硬上限后停写并留下说明（不是静默截断）', /日志已达 1 KB 上限/.test(log), JSON.stringify(log.slice(-60)));
+      check('日志硬上限生效（10 KB 输入只留 ~1 KB）', log.length < 1200, log.length);
+      check('日志上限不影响 IPC 转发（界面该看到的一行不少）', sent.map((s) => s.data.text).join('').length === 100 * 100, 'ipc short');
+    }
+
+    /* 22.3 小输出：不能因为合批变慢（100 ms 内到），内容与顺序不变 */
+    {
+      const sent = [];
+      const t0 = Date.now();
+      let firstAt = -1;
+      const win = {
+        isDestroyed: () => false,
+        webContents: {
+          send: (ch, data) => {
+            if (firstAt < 0) firstAt = Date.now() - t0;
+            sent.push({ ch, data });
+          }
+        }
+      };
+      const sink = createOutputSink(win, 'sink-small', { dir: logDir });
+      sink.write({ stream: 'stdout', text: 'line1\n' });
+      sink.write({ stream: 'stdout', text: 'line1b\n' });
+      sink.write({ stream: 'stderr', text: 'line2\n' });
+      await new Promise((r) => setTimeout(r, 120));
+
+      check('小输出 100 ms 内到达（合批不应该让人干等）', sent.length > 0 && firstAt >= 0 && firstAt <= 100, firstAt);
+      check('小输出只发两条（stdout 合并成一条 + stderr 一条）', sent.length === 2, sent.length);
+      check(
+        '小输出内容完整、顺序与到达一致',
+        sent.map((s) => s.data.text).join('') === 'line1\nline1b\nline2\n',
+        sent.map((s) => s.data.text)
+      );
+      check('stderr 流标记没被抹掉', sent.some((s) => s.data.stream === 'stderr'), sent.map((s) => s.data.stream));
+
+      sink.close();
+      await waitLog(sink.logPath);
+      check('小输出的日志也完整', fs.readFileSync(sink.logPath, 'utf8') === 'line1\nline1b\nline2\n', 'log mismatch');
+    }
+
+    /* 22.4 真子进程端到端：StringDecoder 出来的块过汇聚器 → 日志尾部不丢 */
+    {
+      const sent = [];
+      const sink = createOutputSink(fakeWin(sent), 'sink-real', { dir: logDir });
+      await new Promise((resolve) => {
+        runner.run({
+          cmd: process.execPath,
+          args: ['-e', 'for (let i = 0; i < 500; i++) console.log("ok-" + i)'],
+          timeout: 20000,
+          onData: (chunk) => sink.write(chunk),
+          onExit: () => {
+            // 生产代码里这里是 onExit → sink.close()（正常退出那条收尾路径）
+            sink.close();
+            resolve();
+          }
+        });
+      });
+
+      await waitLog(sink.logPath);
+      const log = fs.readFileSync(sink.logPath, 'utf8');
+      const lines = log.split('\n').filter((l) => l.length > 0);
+      check('真子进程：500 行全在日志里（尾部不丢）', lines.length === 500 && /ok-499\n$/.test(log), [lines.length, JSON.stringify(log.slice(-20))]);
+      check('真子进程：IPC 消息数远小于行数（合批生效）', sent.length > 0 && sent.length < 50, sent.length);
+    }
+
+    /* 22.5 接线守卫：三条收尾路径都要 close（静态断言，行为已在上面覆盖） */
+    {
+      const src = require('./_electron-src.cjs').readElectronSource();
+      check('runner:run 的输出走汇聚器（不再直接 send）', /onData: \(chunk\) => \{\s*\n\s*sinkOf\(\)\.write\(chunk\)/.test(src), 'not wired');
+      check('正常退出/超时 kill 的 onExit 里 close sink', /if \(sink\) \{\s*\n\s*outputSinks\.delete\(realRunId\);\s*\n\s*sink\.close\(\);/.test(src), 'no flush on exit');
+      check('取消路径也 flush sink（runner.cancel 不会回调 onExit）', /if \(runner\.cancel\(id\)\) \{\s*\n\s*closeSink\(id\);/.test(src), 'no flush on cancel');
+      check('单文件调试的 finish 里 close sink', /sink\.close\(\);\s*\n\s*send\(\s*\n\s*'runner:exit'/.test(src), 'no flush on codelab finish');
+      check('单文件调试的输出也走汇聚器', /onData: \(chunk\) => sink\.write\(chunk\)/.test(src), 'codelab not wired');
+      check('启动时清扫崩溃残留日志', /sweepOutputLogs\(outputDir\)/.test(src), 'no sweep');
+      check('日志落盘中途不因为超限停写', /logBuf \+= text;/.test(src) && /截断只截/.test(src), 'log stops at cap');
+    }
+
+    /* 22.6 真注册一遍 IPC 域，走「取消」这条收尾路径（第三条 flush 路径）
+     *
+     * 为什么非要用假 deps 真跑 register()：
+     *   取消时 runner.cancel() 只杀进程、**不回调 onExit**，
+     *   汇聚器里不到 8 KB 的尾巴只能靠 runner:cancel 里那句 closeSink() 冲出去。
+     *   这条路径光看源码不可靠（顺序错一行就丢尾），所以真造一条命令、真取消、真读日志。
+     */
+    {
+      const ipcDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'runner-cancel-'));
+      const sent = [];
+      const handlers = {};
+
+      // 假 python：先吐一行，然后挂住 8 秒（node 当睡眠用），留出「取消」的时间窗
+      const fakePy = path.join(ipcDir, 'slow.cmd');
+      fs.writeFileSync(
+        fakePy,
+        '@echo off\r\necho first-line\r\n"' + process.execPath + '" -e "setTimeout(()=>{},8000)"\r\necho never\r\n',
+        'utf8'
+      );
+
+      const deps = {
+        handle: (ch, fn) => {
+          handlers[ch] = fn;
+        },
+        dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+        shell: { openPath: async () => '' },
+        app: { getPath: () => ipcDir },
+        fs,
+        path,
+        getWindow: () => ({ isDestroyed: () => false, webContents: { send: (ch, d) => sent.push({ ch, d }) } }),
+        getSettings: () => ({ pythonPath: fakePy }),
+        assertUnlocked: () => {},
+        assertPathIn: () => null,
+        rememberPicked: () => {}
+      };
+      require('../electron/ipc/ipc-runner.js').register(deps);
+      check('注册后 runner:run / runner:cancel 都在', typeof handlers['runner:run'] === 'function' && typeof handlers['runner:cancel'] === 'function', Object.keys(handlers));
+
+      const started = await handlers['runner:run']({}, { runnerKey: 'python', code: 'print(1)', timeout: 60000 });
+      check('runner:run 起得来（走 runnerKey 那条生产路径）', !!(started && started.ok && started.runId), started);
+
+      // 等第一行到（别用固定 sleep，机器慢一点就假红）
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !sent.some((s) => s.ch === 'runner:output' && /first-line/.test(String(s.d.text)))) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      check('子进程输出经汇聚器到达（合批后仍能边跑边看）', sent.some((s) => /first-line/.test(String(s.d.text))), sent.map((s) => s.d.text));
+
+      const cancelRes = await handlers['runner:cancel']({}, { runId: started.runId });
+      check('runner:cancel 回 ok:true', !!(cancelRes && cancelRes.ok), cancelRes);
+
+      // 取消那一刻就把尾巴冲出去了：日志里必须有 first-line（而不是随进程一起丢）
+      const logFile = path.join(ipcDir, 'test-tool-runner', 'output-' + started.runId + '.log');
+      check('取消后日志文件已建（含已转发的 first-line）', fs.existsSync(logFile) && /first-line/.test(fs.readFileSync(logFile, 'utf8')), logFile);
+
+      // 句柄也要松开：日志流不关的话 Windows 上这个目录删不掉
+      await new Promise((r) => setTimeout(r, 200));
+      let released = true;
+      try {
+        fs.rmSync(path.join(ipcDir, 'test-tool-runner'), { recursive: true, force: true });
+      } catch (e) {
+        released = false;
+      }
+      check('取消后日志流已关闭（目录能删掉 = 句柄已释放）', released, 'handle leaked');
+      await removeTempDirWithRetry(ipcDir, '取消路径测试的假 python');
+    }
+
+    /* ---- 22.7 runner:openLog 白名单（截断后「打开完整日志」的唯一入口）----
+     *
+     * 这条通道紧贴 shell.openPath，而 openPath 对 .exe/.bat/.lnk 是**执行**不是「打开」。
+     * 白名单漏一处，渲染进程就能让用户「点一下日志按钮」跑起任意程序
+     * （同一个坑 v0.74.7 在 data:openWorkspace 上修过一次）。
+     * 所以两个方向都验：该放的能放；不该放的**被拒且一个都没交给 openPath**。
+     */
+    {
+      const openLogDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'runner-openlog-'));
+      // 汇聚器的目录约定：<temp>\test-tool-runner（见 ipc-runner.js 的 outputDir）
+      const logRoot = path.join(openLogDir, 'test-tool-runner');
+      fs.mkdirSync(logRoot, { recursive: true });
+
+      const openedPaths = [];
+      const logHandlers = {};
+      require('../electron/ipc/ipc-runner.js').register({
+        handle: (ch, fn) => {
+          logHandlers[ch] = fn;
+        },
+        dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+        shell: {
+          openPath: async (p) => {
+            openedPaths.push(p);
+            return '';
+          }
+        },
+        // app.getPath('temp') 就是它 → 输出目录 = openLogDir\test-tool-runner
+        app: { getPath: () => openLogDir },
+        fs,
+        path,
+        getWindow: () => ({ isDestroyed: () => false, webContents: { send() {} } }),
+        getSettings: () => ({}),
+        assertUnlocked: () => {},
+        assertPathIn: () => null,
+        rememberPicked: () => {}
+      });
+      const openLog = logHandlers['runner:openLog'];
+      check('注册后有 runner:openLog', typeof openLog === 'function', Object.keys(logHandlers));
+
+      /* 22.7.1 系统可执行文件：这一步挡不住就等于开了任意程序执行口 */
+      {
+        const before = openedPaths.length;
+        const r = await openLog({}, { file: 'C:\\Windows\\System32\\cmd.exe' });
+        check('openLog：传 cmd.exe → LOG_NOT_ALLOWED', !!(r && r.ok === false && r.code === 'LOG_NOT_ALLOWED'), r);
+        check('openLog：cmd.exe 被拒时**没有**调用 shell.openPath', openedPaths.length === before, openedPaths);
+      }
+
+      /* 22.7.2 目录穿越 */
+      {
+        const before = openedPaths.length;
+        const r = await openLog({}, { file: '..\\..\\evil.log' });
+        check('openLog：传 ..\\..\\evil.log → 被拒', !!(r && r.ok === false && r.code === 'LOG_NOT_ALLOWED'), r);
+        check('openLog：穿越路径被拒时没有调用 shell.openPath', openedPaths.length === before, openedPaths);
+      }
+
+      /* 22.7.3 兄弟目录：test-tool-runner-evil —— 前缀比对不带分隔符就会在这里假放行 */
+      {
+        const sibling = path.join(openLogDir, 'test-tool-runner-evil', 'output-x.log');
+        fs.mkdirSync(path.dirname(sibling), { recursive: true });
+        fs.writeFileSync(sibling, 'x', 'utf8');
+        const before = openedPaths.length;
+        const r = await openLog({}, { file: sibling });
+        check(
+          'openLog：兄弟目录 test-tool-runner-evil 里的同名文件被拒（前缀必须带结尾分隔符）',
+          !!(r && r.ok === false && r.code === 'LOG_NOT_ALLOWED'),
+          r
+        );
+        check('openLog：兄弟目录被拒时没有调用 shell.openPath', openedPaths.length === before, openedPaths);
+      }
+
+      /* 22.7.4 后缀伪装：output-x.log.bat */
+      {
+        const fake = path.join(logRoot, 'output-x.log.bat');
+        fs.writeFileSync(fake, '@echo off\r\nexit /b 0\r\n', 'utf8');
+        const before = openedPaths.length;
+        const r = await openLog({}, { file: fake });
+        check('openLog：output-x.log.bat 被拒（后缀伪装）', !!(r && r.ok === false && r.code === 'LOG_NOT_ALLOWED'), r);
+        check('openLog：伪装文件被拒时没有调用 shell.openPath', openedPaths.length === before, openedPaths);
+      }
+
+      /* 22.7.5 正例：真实存在的 output-xxx.log → 放行，且交给 openPath 的就是它 */
+      const realLog = path.join(logRoot, 'output-sink-demo.log');
+      fs.writeFileSync(realLog, 'hello\n', 'utf8');
+      {
+        const r = await openLog({}, { file: realLog });
+        check('openLog：真实存在的 output-xxx.log → ok:true', !!(r && r.ok === true), r);
+        check('openLog：交给 shell.openPath 的正是这份日志', openedPaths[openedPaths.length - 1] === realLog, openedPaths);
+      }
+
+      /* 22.7.6 名字对但文件已经不在了（临时目录被清过）→ 明确文案，不是「假成功」 */
+      {
+        const before = openedPaths.length;
+        const r = await openLog({}, { file: path.join(logRoot, 'output-gone.log') });
+        check(
+          'openLog：文件不存在 → LOG_NOT_FOUND + 明确文案',
+          !!(r && r.ok === false && r.code === 'LOG_NOT_FOUND' && /不在了|没找到/.test(String(r.message))),
+          r
+        );
+        check('openLog：文件不存在时没有调用 shell.openPath', openedPaths.length === before, openedPaths);
+      }
+
+      /* 22.7.7 Windows 路径不区分大小写：同一份日志换个大小写也得能开（别假拒） */
+      if (process.platform === 'win32') {
+        const r = await openLog({}, { file: path.join(logRoot.toUpperCase(), 'output-sink-demo.log') });
+        check('openLog：Windows 下大小写不同的同一份日志照样放行', !!(r && r.ok === true), r);
+      }
+
+      /* 22.7.8 空路径 */
+      {
+        const r = await openLog({}, {});
+        check('openLog：没给路径 → LOG_NOT_ALLOWED（不是崩）', !!(r && r.ok === false && r.code === 'LOG_NOT_ALLOWED'), r);
+      }
+
+      await removeTempDirWithRetry(openLogDir, 'runner:openLog 白名单测试');
+    }
+
+    // 清掉测试造的日志（刚 close 完，句柄可能还没松手 → 复用重试逻辑）
+    await removeTempDirWithRetry(logDir, '输出汇聚器测试日志');
+  }
+
   const failed = results.filter((r) => !r.ok);
   console.log('===== 代码调试测试 =====');
   for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));

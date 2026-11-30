@@ -248,6 +248,46 @@ const key = (k, mods) => Object.assign({ key: k, ctrlKey: false, metaKey: false,
 }
 
 /* ============================================================
+ * 10. 后端「输出已截断」通知 → 渲染层环形缓冲（跨端契约）
+ *
+ * 主进程的汇聚器（electron/ipc/ipc-runner.js 的 createOutputSink）在输出超上限时会发一条
+ * **带附加字段**的消息：{stream:'stderr', text, truncated:true, logPath, ...}。
+ * 这里真造一条那样的载荷（不手写 JSON，直接让汇聚器发），确认渲染层现有的
+ * `buffer.push(d.stream, d.text)` 能原样吃下去：
+ *   · 附加字段不能污染 RunnerLine（行对象只该有 id / stream / text）；
+ *   · 通知要排在「已转发内容」之后（顺序不能乱）；
+ *   · 文案里带上日志路径，用户才知道去哪找完整输出。
+ * ============================================================ */
+{
+  const { createOutputSink } = require(path.join(root, 'electron', 'ipc', 'ipc-runner.js'));
+  const os = require('os');
+
+  const sent = [];
+  const win = { isDestroyed: () => false, webContents: { send: (ch, data) => sent.push(data) } };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'linebuf-sink-'));
+  const sink = createOutputSink(win, 'linebuf-trunc', { dir, maxBytes: 4096 });
+  for (let i = 0; i < 100; i += 1) sink.write({ stream: 'stdout', text: 'y'.repeat(99) + '\n' }); // 10 KB，超 4 KB
+  sink.close();
+
+  const buf = createLineBuffer(2000);
+  // 和 CodeRunnerPage 的订阅回调一模一样的写法
+  for (const d of sent) buf.push(d && d.stream === 'stderr' ? 'stderr' : 'stdout', d && d.text != null ? d.text : '');
+  const lines = buf.lines();
+  const notice = sent[sent.length - 1] || {};
+
+  check('截断通知带 truncated 标记', notice.truncated === true, Object.keys(notice));
+  check('截断通知带 logPath（界面据此给「打开完整日志」入口）', /output-linebuf-trunc\.log$/.test(String(notice.logPath)), notice.logPath);
+  check('截断通知能作为一行进缓冲（文案提到输出过长）', lines.length > 0 && /输出过长/.test(lines[lines.length - 1].text), lines.length && lines[lines.length - 1]);
+  check('截断通知排在已转发内容之后', lines.length === sent.length, [lines.length, sent.length]);
+  check(
+    '附加字段没污染行对象（仍只有 id / stream / text）',
+    Object.keys(lines[lines.length - 1]).sort().join(',') === 'id,stream,text',
+    Object.keys(lines[lines.length - 1])
+  );
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* ============================================================
  * 9. runner.js：error / close 只收尾一次（真跑子进程）
  * ============================================================ */
 /** 等一 waitMs，让 error / close 两个事件都走完 */

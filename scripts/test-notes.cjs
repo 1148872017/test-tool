@@ -114,6 +114,109 @@ check('未配置目录返回 error', !!empty.error, empty.error);
 const bad = scanNotes(path.join(tmp, '不存在'));
 check('目录不存在返回 error', !!bad.error, bad.error);
 
+/* ---------- 5. 上限（截断）---------- */
+/*
+ * 上限值集中在 electron/limits.js（8 层 / 2000 个 / 512KB），
+ * 这里用 options 注入小值覆盖截断分支：真造 2000 份 md 要几秒，
+ * 「深度到顶」用真实语料更不好造。
+ * 三条纪律逐条验：不抛错、truncated + reasons 要说清、已扫到的照常返回。
+ */
+const { MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_TOTAL_BYTES } = require('../electron/limits.js');
+check(
+  'limits 有 MAX_DEPTH/MAX_FILES/MAX_BYTES/MAX_TOTAL_BYTES',
+  MAX_DEPTH > 0 && MAX_FILES > 0 && MAX_BYTES > 0 && MAX_TOTAL_BYTES > 0,
+  { MAX_DEPTH, MAX_FILES, MAX_BYTES, MAX_TOTAL_BYTES }
+);
+
+const limTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-notes-limits-'));
+const put = (rel, body) => {
+  const full = path.join(limTmp, rel);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  fs.writeFileSync(full, body, 'utf8');
+  return full;
+};
+
+// a) 正常小目录：不截断，行为不变
+put('small/a.md', '# 笔记A\n\n内容');
+put('small/b.md', '# 笔记B\n\n内容');
+const small = scanNotes(path.join(limTmp, 'small'));
+check('小目录 truncated 为假', small.truncated === false && small.reasons.length === 0, small.reasons);
+check('小目录照常出笔记', small.totalNotes === 2, small.totalNotes);
+
+// b) 文件数到顶
+for (let i = 0; i < 5; i++) put(`many/n${i}.md`, `# 第 ${i} 篇\n\n内容`);
+const many = scanNotes(path.join(limTmp, 'many'), { maxFiles: 3 });
+check('文件数超限 → truncated 为真', many.truncated === true, many.truncated);
+check('文件数超限 → reasons 有内容', /文件数达到上限 3 个/.test(many.reasons.join('；')), many.reasons);
+check('文件数超限 → 已扫到的照常返回', many.totalNotes === 3, many.totalNotes);
+check('文件数超限 → 不抛错、不返回 error', !many.error, many.error);
+
+// c) 单文件超大：跳过 + 不整份读入（笔记是连 body 一起回传的，这里最要紧）
+const hugePath = put('big/huge.md', '# 大笔记\n\n' + 'x'.repeat(4096));
+put('big/ok.md', '# 正常\n\n内容');
+const readCalls = [];
+const origRead = fs.readFileSync;
+fs.readFileSync = function (p, ...rest) {
+  readCalls.push(String(p));
+  return origRead.call(fs, p, ...rest);
+};
+let bigScan;
+try {
+  bigScan = scanNotes(path.join(limTmp, 'big'), { maxBytes: 1024 });
+} finally {
+  fs.readFileSync = origRead;
+}
+check('超大文件被跳过', bigScan.notes.every((n) => n.name !== 'huge.md'), bigScan.notes.map((n) => n.name));
+check('超大文件没被整份读入', readCalls.indexOf(hugePath) < 0, readCalls);
+check('超大文件记进 reasons', /超过 1KB 被跳过/.test(bigScan.reasons.join('；')), bigScan.reasons);
+check('同目录正常文件照常返回', bigScan.notes.some((n) => n.name === 'ok.md'), bigScan.notes.map((n) => n.name));
+
+// d) 深度到顶
+put('deep/a.md', '# 根层\n\n内容');
+put('deep/l1/l2/l3/deep.md', '# 深\n\n内容');
+const deep = scanNotes(path.join(limTmp, 'deep'), { maxDepth: 2 });
+check('深度超限 → truncated 为真', deep.truncated === true, deep.reasons);
+check('深度超限 → reasons 有内容', /目录深度达到上限 2 层/.test(deep.reasons.join('；')), deep.reasons);
+check('深度超限 → 深层文件没进来', deep.notes.every((n) => n.relPath !== 'l1/l2/l3/deep.md'), deep.notes.map((n) => n.relPath));
+check('深度超限 → 浅层文件照常返回', deep.notes.some((n) => n.name === 'a.md'), deep.notes.map((n) => n.relPath));
+
+// e) 累计总量到顶：份数没超、单文件没超，只有「份数 × 单文件」这道闸能拦住
+const TOTAL_N = 12;
+const TOTAL_BUDGET = 8192;
+for (let i = 0; i < TOTAL_N; i++) {
+  // 文件名等长（a..l）+ 正文等长 → 每份字节数一致，才能算准「应该读进去几份」
+  put(`total/${String.fromCharCode(97 + i)}.md`, '# 等长正文\n\n' + 'x'.repeat(1100));
+}
+const perSize = fs.statSync(path.join(limTmp, 'total', 'a.md')).size;
+const expectRead = Math.floor(TOTAL_BUDGET / perSize);
+const totalReads = [];
+const origRead2 = fs.readFileSync;
+fs.readFileSync = function (p, ...rest) {
+  totalReads.push(String(p));
+  return origRead2.call(fs, p, ...rest);
+};
+let totalScan;
+try {
+  totalScan = scanNotes(path.join(limTmp, 'total'), { maxTotalBytes: TOTAL_BUDGET });
+} finally {
+  fs.readFileSync = origRead2;
+}
+const totalDirReads = totalReads.filter((p) => p.indexOf(path.join(limTmp, 'total')) === 0);
+check('累计总量超限 → truncated 为真', totalScan.truncated === true, totalScan.truncated);
+check('累计总量超限 → reasons 有总量那条', /累计正文达到上限 8KB，剩余文件未索引/.test(totalScan.reasons.join('；')), totalScan.reasons);
+check(
+  '累计总量超限 → 已读到的份数 < 总份数',
+  totalScan.totalNotes === expectRead && expectRead > 0 && totalScan.totalNotes < TOTAL_N,
+  { got: totalScan.totalNotes, expect: expectRead, all: TOTAL_N }
+);
+check(
+  '累计总量触顶后不再读文件（readFileSync 打点）',
+  totalDirReads.length === expectRead && expectRead > 0 && totalDirReads.length < TOTAL_N,
+  { reads: totalDirReads.length, expect: expectRead, all: TOTAL_N }
+);
+
+fs.rmSync(limTmp, { recursive: true, force: true });
+
 fs.rmSync(tmp, { recursive: true, force: true });
 
 const failed = results.filter((r) => !r.ok);

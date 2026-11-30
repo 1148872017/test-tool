@@ -104,7 +104,16 @@ const PATH_PARAM_CHANNELS = [
   /* ---- 路径来自 dialog 或自带校验 ---- */
   { channel: 'update:install', param: 'file', guard: 'updater', note: 'updater.install 校验下载目录 + sha512' },
   { channel: 'links:forCase', param: 'filePath', guard: 'none', note: '只是关联键，不碰文件系统' },
-  { channel: 'runner:run', param: 'file', guard: 'none', note: '按设计执行用户给的代码，路径守卫在这一层没有意义' }
+  { channel: 'runner:run', param: 'file', guard: 'none', note: '按设计执行用户给的代码，路径守卫在这一层没有意义' },
+  {
+    channel: 'runner:openLog',
+    param: 'file',
+    guard: 'none',
+    note:
+      '校验在 handler 内（ipc-runner.js）：只认 %TEMP%\\test-tool-runner 下的 output-*.log（目录 + 文件名双白名单）。' +
+      '走不了 assertPathIn —— 那个校验的是会话可信根（用户扫过/选过的目录），' +
+      'temp 下的应用自有目录永远不在里面，用它会把这个功能彻底拦死'
+  }
 ];
 
 /** 锁定态也允许调用的通道（精确匹配） */
