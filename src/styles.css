@@ -3773,6 +3773,21 @@ body {
   gap: 3px;
   min-width: 0;
 }
+/*
+ * v0.74.2：开关在「竖排字段」里会被拉成一根长条。
+ *
+ * 实测：`.config-field` 是 flex-direction: column，默认 align-items: stretch，
+ * 于是 antd 的 Switch（本来 28×16）被横向拉到和字段一样宽（190×16），
+ * 看起来像一根红色/紫色的横条，完全不像开关。
+ *
+ * 修法：只让这一个子元素按自身宽度排列，不参与横向拉伸。
+ * ⚠️ 只加在 .config-field 作用域内 —— 项目里其他开关都在 flex row 或普通 block 里，
+ * 不会被拉伸，全局改 .ant-switch 反而可能影响别处的对齐。
+ */
+.config-field > .ant-switch {
+  align-self: flex-start;
+  flex: none;
+}
 .config-field.is-wide {
   grid-column: 1 / -1;
 }

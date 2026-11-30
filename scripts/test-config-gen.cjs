@@ -365,6 +365,44 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
   );
 }
 
+/* ============================================================
+ * 14. v0.74.2：UI 布局的两个坑（开关被拉伸、URL 输入框太窄）
+ * ============================================================ */
+{
+  const css = fs.readFileSync(path.join(ROOT, 'src', 'styles.css'), 'utf8');
+  const pageSrc = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'ConfigPage.tsx'), 'utf8');
+
+  /*
+   * 实测坑：`.config-field` 是 flex-direction: column，默认 align-items: stretch，
+   * 于是 antd Switch（本该 28×16）被拉到和字段一样宽（190×16），像一根横条。
+   * 修法是让开关按自身宽度排列 —— 这条断言守的就是那一行 CSS 别被删掉。
+   */
+  const fieldBlock = (() => {
+    const i = css.indexOf('.config-field {');
+    return i >= 0 ? css.slice(i, i + 1200) : '';
+  })();
+  check(
+    'v0.74.2：.config-field 里的 Switch 不参与横向拉伸（align-self: flex-start）',
+    /\.config-field\s*>\s*\.ant-switch\s*\{[^}]*align-self:\s*flex-start/.test(css),
+    fieldBlock.slice(0, 200)
+  );
+  check(
+    'v0.74.2：Switch 同时排除了 flex-grow（flex: none）',
+    /\.config-field\s*>\s*\.ant-switch\s*\{[^}]*flex:\s*none/.test(css),
+    ''
+  );
+
+  /* URL 类字段在 420px 左栏里两列排会只剩 ~190px，连 placeholder 都显示不全 */
+  const envBlock = CONFIG_BLOCKS.find((b) => b.key === 'env');
+  const baseUrlField = envBlock && envBlock.fields.find((f) => f.key === 'baseUrl');
+  check('v0.74.2：根地址字段标了 wide（占满整行）', !!(baseUrlField && baseUrlField.wide === true), baseUrlField && baseUrlField.wide);
+  check(
+    'v0.74.2：配置页按 wide / list / accountRefs 决定是否占整行',
+    /f\.type === 'list' \|\| f\.type === 'accountRefs' \|\| f\.wide === true/.test(pageSrc),
+    ''
+  );
+}
+
 /* ---------- 汇总 ---------- */
 const failed = results.filter((r) => !r.ok);
 console.log('===== 测试配置生成器测试 =====');

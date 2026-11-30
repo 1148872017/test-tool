@@ -306,7 +306,14 @@ export default function ConfigPage() {
               </div>
               <div className="config-fields">
                 {b.fields.map((f: any) => (
-                  <div className={'config-field' + (f.type === 'list' ? ' is-wide' : '')} key={f.key}>
+                  <div
+                    className={
+                      'config-field' +
+                      /* 列表 / 账号选择器 / 显式标了 wide 的字段占满整行（v0.74.2） */
+                      (f.type === 'list' || f.type === 'accountRefs' || f.wide === true ? ' is-wide' : '')
+                    }
+                    key={f.key}
+                  >
                     <label className="config-field-label">
                       {f.label}
                       {f.required ? <span className="config-required">*</span> : null}

@@ -68,6 +68,14 @@ const CONFIG_BLOCKS = [
         required: true,
         placeholder: 'https://test.example.com',
         hint: '接口测 baseURI、UI 测起点都从这里拼接',
+        /**
+         * v0.74.2：占满整行。
+         *
+         * 左栏 420px 分两列后每列只剩 ~190px，
+         * 而 https://test.asset.local/admin 这种地址在 190px 里连 placeholder 都显示不全，
+         * 填的时候基本看不见自己在输什么。
+         */
+        wide: true,
         autofill: 'sites.url'
       },
       {
@@ -75,7 +83,8 @@ const CONFIG_BLOCKS = [
         label: '接口前缀（可选）',
         type: 'text',
         placeholder: '/api/v1',
-        hint: '不填就只用 baseUrl'
+        hint: '不填就只用 baseUrl',
+        wide: true
       }
     ]
   },
