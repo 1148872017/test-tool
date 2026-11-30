@@ -263,6 +263,108 @@ check('不是 Java 源码时返回 null', parseJavaClass('hello world') === null
   check('mockApi 实现了 4 个新方法（预览模式不炸）', ['codegenOutputs', 'codegenOutputRemove', 'codegenScanJava', 'configSave'].every((m) => new RegExp(m + ':').test(mock)), '');
 }
 
+/* ============================================================
+ * 12. v0.74.1 第二阶段：生成的代码改成读配置
+ * ============================================================ */
+{
+  const codegen = require(path.join(ROOT, 'shared', 'codegen.js'));
+
+  /** 只检查代码行：注释里写「以前是 System.getProperty(...)」是说明文字，不算违规 */
+  const codeOnly = (text) =>
+    String(text || '')
+      .split('\n')
+      .filter((l) => !/^\s*(\*|\/\/|#)/.test(l))
+      .join('\n');
+
+  const apiInput = {
+    api: {
+      name: '创建订单',
+      method: 'POST',
+      url: '/order',
+      module: '订单',
+      paramTable: '[]',
+      body: '{}',
+      bodyType: 'json'
+    }
+  };
+
+  const java = codegen.generate('java-restassured', apiInput);
+  check('Java REST Assured 仍能生成', java.ok === true, java);
+  check('Java 从 Config 读 baseUrl', java.ok && java.code.indexOf('Config.get("env.baseUrl"') >= 0, '');
+  check('Java 调用了 Config.load()', java.ok && java.code.indexOf('Config.load()') >= 0, '');
+  check(
+    'Java 代码行里没有硬编码 baseUrl（注释里提到旧写法是允许的）',
+    java.ok && codeOnly(java.code).indexOf('System.getProperty("baseUrl') < 0,
+    ''
+  );
+
+  const py = codegen.generate('python-pytest', apiInput);
+  check('Python pytest 仍能生成', py.ok === true, py);
+  check('Python import config_loader', py.ok && /from config_loader import/.test(py.code), '');
+  check('Python 从 cfg_get 读 BASE_URL', py.ok && py.code.indexOf('cfg_get("env.baseUrl"') >= 0, '');
+  check('Python 代码行里没有硬编码 BASE_URL', py.ok && codeOnly(py.code).indexOf('BASE_URL = "http://localhost') < 0, '');
+
+  /* 两个配置读取器本身 */
+  const jc = codegen.generate('java-config', { className: 'Config', packageName: 'com.how2j.config' });
+  check('java-config 产出 Config.java', jc.ok === true && jc.filename === 'Config.java', jc.filename);
+  check('Config.java 有 snakeyaml import', jc.ok && jc.code.indexOf('org.yaml.snakeyaml.Yaml') >= 0, '');
+  check('Config.java 带 Maven 依赖说明', jc.ok && /<artifactId>snakeyaml<\/artifactId>/.test(jc.code), '');
+  /*
+   * Java 里要的是 "\\." （两个反斜杠）—— 少一层就变成 "\.，javac 直接报
+   * illegal escape character。模板的转义层级很容易差一层，这里钉死。
+   */
+  const splitLine = (jc.code.split('\n').find((l) => l.indexOf('path.split') >= 0) || '').trim();
+  check(
+    'Config.java 的 split 正则用两个反斜杠（少一层 javac 就报 illegal escape）',
+    splitLine.indexOf('"\\\\"'.slice(0, 0) + 'split("\\\\.")') >= 0,
+    splitLine
+  );
+  check(
+    'Config.java 有 get / getInt / getBool 三个取值口',
+    jc.ok && ['get(', 'getInt(', 'getBool('].every((m) => jc.code.indexOf(m) >= 0),
+    ''
+  );
+
+  const pc = codegen.generate('python-config', { className: 'config_loader' });
+  check('python-config 产出 config_loader.py', pc.ok === true && pc.filename === 'config_loader.py', pc.filename);
+  check('config_loader.py 有 import yaml', pc.ok && pc.code.indexOf('import yaml') >= 0, '');
+  check(
+    'config_loader.py 有 load/get/get_int/get_bool',
+    pc.ok && ['def load', 'def get', 'def get_int', 'def get_bool'].every((m) => pc.code.indexOf(m) >= 0),
+    ''
+  );
+  check('缺 pyyaml 时给出 pip install 指引（不是裸 ImportError）', pc.ok && /pip install pyyaml/.test(pc.code), '');
+
+  /* 目标登记 */
+  const targets = codegen.listTargets();
+  check('生成目标 9 个（原 7 + 两个配置读取器）', targets.length === 9, targets.length);
+  check('java-config 是 base 类（不需要数据源）', targets.some((t) => t.key === 'java-config' && t.kind === 'base'), '');
+  check('python-config 是 base 类', targets.some((t) => t.key === 'python-config' && t.kind === 'base'), '');
+}
+
+/* ============================================================
+ * 13. v0.74.1：账号从「网站管理」带入时的数据形态
+ * ============================================================ */
+{
+  const pageSrc = fs.readFileSync(path.join(ROOT, 'src', 'pages', 'ConfigPage.tsx'), 'utf8');
+  check('配置页读 sites 集合来带账号', /api\.records\('sites'\)/.test(pageSrc), '');
+  check(
+    '配置页兼容 accounts 的两种形态（数组 / JSON 字符串）',
+    /typeof raw === 'string'/.test(pageSrc) && /JSON\.parse\(raw\)/.test(pageSrc),
+    ''
+  );
+  check(
+    '带账号时不读密码字段（配置里只有占位符）',
+    !/a\.password|\.password\b/.test(pageSrc) || /不读密码/.test(pageSrc),
+    '可能读了密码'
+  );
+  check(
+    '勾选结果写回 items（configGen 认的形态）',
+    /items:.*siteAccounts/.test(pageSrc) || /setValues\(\(prev\) => \(\{ \.\.\.prev, accounts:/.test(pageSrc),
+    ''
+  );
+}
+
 /* ---------- 汇总 ---------- */
 const failed = results.filter((r) => !r.ok);
 console.log('===== 测试配置生成器测试 =====');

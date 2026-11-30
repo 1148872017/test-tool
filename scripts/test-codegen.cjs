@@ -9,7 +9,18 @@ const check = (name, cond, extra) => results.push({ name, ok: !!cond, extra: con
 const cg = require('../shared/codegen.js');
 const targets = cg.listTargets();
 
-check('有 7 个生成目标（v0.64 新增测试基类）', targets.length === 7, targets.length);
+/* v0.74.1：新增两个配置读取器（java-config / python-config），目标 7 → 9 */
+check('有 9 个生成目标（v0.64 测试基类 + v0.74.1 两个配置读取器）', targets.length === 9, targets.length);
+check(
+  '有 Java 配置读取器（读 config.yaml 的 Config 类）',
+  targets.some((t) => t.key === 'java-config' && t.kind === 'base'),
+  targets.map((t) => t.key + ':' + t.kind)
+);
+check(
+  '有 Python 配置读取器（config_loader 模块）',
+  targets.some((t) => t.key === 'python-config' && t.kind === 'base'),
+  targets.map((t) => t.key + ':' + t.kind)
+);
 check(
   '有 Java Playwright 测试基类（不需要数据源的那个）',
   targets.some((t) => t.key === 'java-playwright-base' && t.kind === 'base'),
@@ -324,18 +335,22 @@ check('有 codegen:save', /handle\('codegen:save'/.test(mainSrc), 'no save');
 
 /* ---------- 9.6 v0.65：生成目标排序（语言分组 + 接口 → POJO → UI） ---------- */
 {
+  /**
+   * v0.74.1：新增两个配置读取器（java-config / python-config），kind 都是 'base'，
+   * 所以顺序变成 Java 5 个、Python 4 个，base 排在各自组末尾。
+   */
   const order = cg.listTargets().map((t) => t.lang + ':' + t.kind);
   check(
-    '目标顺序：Java 全在前，组内 接口 → POJO → UI → 基类',
-    order.slice(0, 4).join(',') === 'java:api,java:model,java:page,java:base',
+    '目标顺序：Java 全在前，组内 接口 → POJO → UI → 基类（含配置读取器）',
+    order.slice(0, 5).join(',') === 'java:api,java:model,java:page,java:base,java:base',
     order
   );
   check(
-    '目标顺序：Python 组在 Java 之后，组内 接口 → POJO → UI',
-    order.slice(4).join(',') === 'python:api,python:model,python:page',
+    '目标顺序：Python 组在 Java 之后，组内 接口 → POJO → UI → 基类',
+    order.slice(5).join(',') === 'python:api,python:model,python:page,python:base',
     order
   );
-  check('排序不丢目标（7 个都在）', order.length === 7, order.length);
+  check('排序不丢目标（9 个都在）', order.length === 9, order.length);
 }
 
 const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'preload.js'), 'utf8');

@@ -36,6 +36,55 @@ import { generateTestNG } from '../../shared/testngGen';
 /** 表单里的一块积木用 Record 存值 */
 type BlockValues = Record<string, Record<string, any>>;
 
+/** 从「网站管理」记录里摊平出来的一个可勾选账号 */
+type SiteAccount = {
+  /** 唯一键：站点记录 id + 账号在列表里的下标 */
+  uid: string;
+  siteName: string;
+  label: string;
+  account: string;
+  role: string[];
+  isDefault: boolean;
+};
+
+/**
+ * 把一条 sites 记录的 accounts 字段读成数组。
+ *
+ * ⚠️ 必须同时吃两种形态：库里存的是**数组**（迁移 v5 时代的形态），
+ * 而 AccountsEditor 内部用 JSON 字符串。v0.73.4 就在这上面栽过一次
+ * （详情页 `String(raw)` 把数组变成 `"[object Object],..."`）。
+ * 这里不碰密码字段 —— 配置里只留占位符，读明文既没必要也不安全。
+ */
+function readSiteAccounts(rec: any): SiteAccount[] {
+  const data = (rec && rec.data) || {};
+  let raw = data.accounts;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch (e) {
+      raw = [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const siteName = String(data.name || rec.title || '').trim() || '(未命名站点)';
+  const out: SiteAccount[] = [];
+  raw.forEach((a: any, i: number) => {
+    if (!a || typeof a !== 'object') return;
+    const account = String(a.account || '').trim();
+    const label = String(a.label || '').trim();
+    if (!account && !label) return;
+    out.push({
+      uid: String(rec.id || '') + '#' + i,
+      siteName,
+      label: label || account,
+      account,
+      role: Array.isArray(a.role) ? a.role.map(String) : [],
+      isDefault: !!a.isDefault
+    });
+  });
+  return out;
+}
+
 /** 可勾选的积木（必选的那块不允许取消） */
 const OPTIONAL_KEYS = CONFIG_BLOCKS.filter((b) => !b.required).map((b) => b.key);
 
@@ -58,6 +107,47 @@ export default function ConfigPage() {
   const setField = (blockKey: string, fieldKey: string, v: any) => {
     setValues((prev) => ({ ...prev, [blockKey]: { ...(prev[blockKey] || {}), [fieldKey]: v } }));
   };
+
+  /* ---------- 1.5 账号自动带入（v0.74.1） ---------- */
+  /**
+   * 为什么要有：配置里的 accounts 段只有真正接上「网站管理」才有意义，
+   * 否则用户还得手抄一遍账号名 —— 而账号名抄错和类名抄错一样，
+   * 到跑测试时才炸。
+   *
+   * 只读 label / account / role，**不读密码**：配置里密码永远是占位符。
+   */
+  const [siteAccounts, setSiteAccounts] = useState<SiteAccount[]>([]);
+  const [accountLoading, setAccountLoading] = useState(false);
+  const [accountPick, setAccountPick] = useState<string[]>([]);
+
+  const loadSiteAccounts = async () => {
+    setAccountLoading(true);
+    try {
+      const res: any = await api.records('sites');
+      const items = Array.isArray(res && res.items) ? res.items : [];
+      const flat: SiteAccount[] = [];
+      for (const rec of items) {
+        for (const a of readSiteAccounts(rec)) flat.push(a);
+      }
+      setSiteAccounts(flat);
+    } catch (e: any) {
+      setSiteAccounts([]);
+    } finally {
+      setAccountLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadSiteAccounts();
+  }, []);
+
+  /** 勾选变化 → 直接写回 values.accounts.items（configGen 只认 [{label, account}]） */
+  useEffect(() => {
+    const items = siteAccounts
+      .filter((a) => accountPick.indexOf(a.uid) >= 0)
+      .map((a) => ({ label: a.label, account: a.account }));
+    setValues((prev) => ({ ...prev, accounts: { ...(prev.accounts || {}), items } }));
+  }, [accountPick, siteAccounts]);
 
   /* ---------- 2. 生成物（预览即最终结果，同一个函数） ---------- */
   const pickedBlocks = useMemo(() => {
@@ -255,9 +345,62 @@ export default function ConfigPage() {
                         addonAfter="环境变量"
                       />
                     ) : f.type === 'accountRefs' ? (
-                      <div className="config-note">
-                        账号从「网站管理」的账号列表来 —— 这一块在第一阶段先手工填 envs 之外的场景，
-                        <b>自动带入账号</b>留到第二阶段（要打通集合数据读取）。
+                      /*
+                       * v0.74.1：接上「网站管理」的真实账号。
+                       * 只展示 label/account/role，密码不读也不显示 ——
+                       * 配置产物里它永远是 ${ACCOUNT_xxx} 占位符。
+                       */
+                      <div className="config-account-picker">
+                        {accountLoading ? (
+                          <div className="config-note">正在读「网站管理」…</div>
+                        ) : siteAccounts.length ? (
+                          <>
+                            <div className="config-account-tools">
+                              <Button
+                                size="small"
+                                type="link"
+                                onClick={() => setAccountPick(siteAccounts.map((a) => a.uid))}
+                              >
+                                全选
+                              </Button>
+                              <Button size="small" type="link" onClick={() => setAccountPick([])}>
+                                清空
+                              </Button>
+                              {accountPick.length ? (
+                                <span className="config-note-inline">已选 {accountPick.length} 个</span>
+                              ) : null}
+                            </div>
+                            <div className="config-account-list">
+                              {siteAccounts.map((a) => (
+                                <label
+                                  key={a.uid}
+                                  className={'config-account' + (accountPick.indexOf(a.uid) >= 0 ? ' is-on' : '')}
+                                >
+                                  <Checkbox
+                                    checked={accountPick.indexOf(a.uid) >= 0}
+                                    onChange={(e) =>
+                                      setAccountPick((prev) =>
+                                        e.target.checked ? prev.concat([a.uid]) : prev.filter((x) => x !== a.uid)
+                                      )
+                                    }
+                                  />
+                                  <span className="config-account-site">{a.siteName}</span>
+                                  <span className="config-account-label">{a.label}</span>
+                                  <span className="config-account-name mono">{a.account || '—'}</span>
+                                  {a.isDefault ? <span className="config-account-def">默认</span> : null}
+                                </label>
+                              ))}
+                            </div>
+                            <div className="config-note">
+                              密码不会写进 YAML，只留 <code>{'${ACCOUNT_XXX}'}</code> 占位符。
+                            </div>
+                          </>
+                        ) : (
+                          <div className="config-note">
+                            「网站管理」里还没有带账号的记录。先去「资产 → 网站管理」给站点添加账号，
+                            或者这一块先不勾（配置里就不会有 accounts 段）。
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <Input

@@ -10,8 +10,8 @@
 
 | 项 | 值 |
 |---|---|
-| 当前版本 | **v0.74.0** |
-| 测试基线 | **71 个套件**（unit 66 + env 5）；unit 档 5702 项判定 / 5 项显式跳过，本机实测约 74s |
+| 当前版本 | **v0.74.1** |
+| 测试基线 | **71 个套件**（unit 66 + env 5）；unit 档 5737 项判定 / 5 项显式跳过，本机实测约 74s |
 | 运行环境 | Windows 10/11（x64），安装包约 120 MB |
 | 数据位置 | `%APPDATA%\测试工作台\` |
 
@@ -823,7 +823,31 @@ public class PetApiTest {
 点右上角「扫描 Java 目录」收进来。**不需要手输包名** —— 输错一个字母的代价是运行时 ClassNotFound，
 而这个错在 IDE 里完全看不出来。
 
-> 第一阶段只做**生成**。让生成的代码去读这份配置（改造现有 5 个模板）是第二阶段。
+### 生成的代码怎么用这份配置
+
+v0.74.1 起，生成的测试类**不再硬编码地址**，而是读 config.yaml：
+
+```java
+// 以前：System.getProperty("baseUrl", "http://localhost:8080")
+Config.load();
+RestAssured.baseURI = Config.get("env.baseUrl", "http://localhost:8080");
+```
+
+```python
+# 以前：BASE_URL = "http://localhost:8080"
+from config_loader import load as load_config, get as cfg_get
+load_config()
+BASE_URL = cfg_get("env.baseUrl", "http://localhost:8080")
+```
+
+> ⚠️ **顺序别搞反**：先生成「Java · 配置读取器」/「Python · 配置读取器」放进工程，
+> 再生成测试类。否则测试类找不到 `Config` / `config_loader`，编译不过。
+>
+> 两个读取器都会在文件头写清要加的依赖（Java 是 SnakeYAML、Python 是 pyyaml）。
+
+**账号也是自动带入的**：勾上「测试账号」会列出「网站管理」里所有站点的账号，
+勾选即写进 YAML —— 但**密码永远只是占位符**，不读明文。
+
 
 
 ## 六、执行与检查

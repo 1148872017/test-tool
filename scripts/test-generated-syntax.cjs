@@ -243,7 +243,10 @@ const EXTERNAL_PACKAGES = [
   'io.qameta.allure',
   'org.openqa.selenium',
   'org.jsoup',
-  'com.alibaba.fastjson'
+  'com.alibaba.fastjson',
+  /* v0.74.1：Java 配置读取器（Config.java）读 YAML 用 SnakeYAML，属正常外部依赖。
+   * 漏了它这一条会被判成「产物缺 import」的 product 错误 —— 而事实是用户工程没带 jar。 */
+  'org.yaml.snakeyaml'
 ];
 
 /*

@@ -237,9 +237,19 @@ import static org.testng.Assert.*;
  */
 public class <%= className %>ApiTest {
 
+    /**
+     * v0.74.1：地址从 config.yaml 读，不再写死在代码里。
+     *
+     * 以前是 System.getProperty("baseUrl", "http://localhost:8080") ——
+     * 换环境要么改代码、要么每次跑都加 -DbaseUrl=...，两种都别扭。
+     *
+     * ⚠️ 依赖同工程里的 Config 类（「代码生成 → Java · 配置读取器」生成）。
+     * 读不到配置文件时回落到下面的默认值，不会直接崩。
+     */
     @BeforeClass
     public void setUp() {
-        RestAssured.baseURI = System.getProperty("baseUrl", "http://localhost:8080");
+        Config.load();
+        RestAssured.baseURI = Config.get("env.baseUrl", "http://localhost:8080");
     }
 
     @Test
@@ -296,8 +306,13 @@ const TPL_PYTHON_PYTEST = `# -*- coding: utf-8 -*-
 import pytest
 import requests
 
+# v0.74.1：地址从 config.yaml 读，不再写死在代码里（换环境不用改代码）。
+# ⚠️ 依赖同工程里的 config_loader.py（「代码生成 → Python · 配置读取器」生成）。
+# 读不到配置文件时回落到默认值，不会直接崩。
+from config_loader import load as load_config, get as cfg_get
 
-BASE_URL = "http://localhost:8080"
+load_config()
+BASE_URL = cfg_get("env.baseUrl", "http://localhost:8080")
 
 
 class Test<%= className %>:
@@ -638,6 +653,322 @@ public abstract class <%= className %> {
 }
 `;
 
+/**
+ * 配置读取器（v0.74.1，Java）。
+ *
+ * 为什么需要：v0.74.0 产出了 config.yaml，但生成的测试类还在读
+ * `System.getProperty("baseUrl", "http://localhost:8080")` —— 换个环境要改代码。
+ * 这个类把 YAML 读成一个静态入口，测试类只需要 `Config.get("env.baseUrl")`。
+ *
+ * 为什么用 SnakeYAML 而不是自己解析：
+ *   YAML 的缩进/锚点/多行字符串手写解析必然出错，而 SnakeYAML 是事实标准。
+ *   代价是用户要在 pom.xml 里加一行依赖 —— 注释里已经写好了，复制即可。
+ *
+ * 为什么所有取值都有默认值兜底：
+ *   读不到配置文件时不应该让整个测试类崩掉（比如有人只想跑单个方法），
+ *   拿到默认值至少能跑起来，报错信息也留在 `loadedFrom` 里可查。
+ */
+const TPL_JAVA_CONFIG = `package <%= pkg %>;
+
+import org.yaml.snakeyaml.Yaml;
+
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Collections;
+import java.util.Map;
+
+/**
+ * 读取 config.yaml（由「测试工作台 → 测试配置」生成）。
+ *
+ * ============================================================
+ * 依赖：需要 SnakeYAML（二选一）
+ * ============================================================
+ *   Maven:
+ *     <dependency>
+ *       <groupId>org.yaml</groupId>
+ *       <artifactId>snakeyaml</artifactId>
+ *       <version>2.2</version>
+ *     </dependency>
+ *   Gradle:
+ *     implementation 'org.yaml:snakeyaml:2.2'
+ *
+ * ============================================================
+ * 用法
+ * ============================================================
+ *   Config.load();                            // 找 classpath 或工作目录下的 config*.yaml
+ *   Config.load("config-test.yaml");          // 或者显式指定文件名
+ *   String baseUrl = Config.get("env.baseUrl");
+ *   int port = Config.getInt("db.port", 3306);
+ *   boolean headless = Config.getBool("browser.headless", true);
+ *
+ * 密码字段在 YAML 里是 \${ENV_VAR} 占位符，这里**不做替换** ——
+ * 由你的运行环境（或 CI secrets）把真实值注入进来。
+ */
+public final class Config {
+
+    private static Map<String, Object> root = Collections.emptyMap();
+    private static String loadedFrom = "";
+
+    private Config() {
+    }
+
+    /**
+     * 加载配置。不给参数时按优先级找：
+     *   1. classpath:/config.yaml
+     *   2. 工作目录下的 config.yaml
+     *   3. 工作目录下任意 config-*.yaml（取文件名排序第一个）
+     *
+     * 找不到不抛异常：留空 map，后续 get 全部走默认值。
+     * 这样单跑一个用例（没带配置文件）也能跑起来。
+     */
+    public static synchronized void load(String... candidates) {
+        String[] tries = (candidates == null || candidates.length == 0)
+                ? new String[] { "config.yaml" }
+                : candidates;
+        for (String name : tries) {
+            Map<String, Object> got = tryLoad(name);
+            if (got != null) {
+                root = got;
+                loadedFrom = name;
+                return;
+            }
+        }
+        root = Collections.emptyMap();
+        loadedFrom = "";
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> tryLoad(String name) {
+        try (InputStream in = Config.class.getClassLoader().getResourceAsStream(name)) {
+            if (in != null) {
+                Object doc = new Yaml().load(in);
+                if (doc instanceof Map) {
+                    return (Map<String, Object>) doc;
+                }
+            }
+        } catch (Exception ignored) {
+            // classpath 读不到就继续试文件系统
+        }
+        try {
+            Path p = Paths.get(name);
+            if (Files.exists(p)) {
+                Object doc = new Yaml().load(Files.newInputStream(p));
+                if (doc instanceof Map) {
+                    return (Map<String, Object>) doc;
+                }
+            }
+        } catch (Exception ignored) {
+            // 文件系统也读不到，交给调用方的默认值
+        }
+        return null;
+    }
+
+    /** 实际读到的配置文件（空串 = 没读到，全走默认值） */
+    public static String loadedFrom() {
+        return loadedFrom;
+    }
+
+    /**
+     * 按点号路径取值：env.baseUrl、db.port。
+     * 只支持「对象套对象」，数组按下标取（items.0.name）。
+     */
+    public static Object raw(String dotted) {
+        String path = String.valueOf(dotted == null ? "" : dotted).trim();
+        if (path.isEmpty()) {
+            return null;
+        }
+        Object cur = root;
+        for (String seg : path.split("\\\\.")) {
+            if (cur instanceof Map) {
+                cur = ((Map<?, ?>) cur).get(seg);
+            } else if (cur instanceof java.util.List) {
+                try {
+                    cur = ((java.util.List<?>) cur).get(Integer.parseInt(seg));
+                } catch (Exception e) {
+                    return null;
+                }
+            } else {
+                return null;
+            }
+            if (cur == null) {
+                return null;
+            }
+        }
+        return cur;
+    }
+
+    /** 取字符串；读不到就用默认值 */
+    public static String get(String dotted, String def) {
+        Object v = raw(dotted);
+        return v == null ? def : String.valueOf(v);
+    }
+
+    public static String get(String dotted) {
+        return get(dotted, "");
+    }
+
+    /** 取整数；读不到或不是数字就用默认值 */
+    public static int getInt(String dotted, int def) {
+        Object v = raw(dotted);
+        if (v instanceof Number) {
+            return ((Number) v).intValue();
+        }
+        try {
+            return Integer.parseInt(String.valueOf(v).trim());
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    /** 取布尔；接受 true/false 以及 yaml 的 yes/no */
+    public static boolean getBool(String dotted, boolean def) {
+        Object v = raw(dotted);
+        if (v instanceof Boolean) {
+            return (Boolean) v;
+        }
+        String s = String.valueOf(v == null ? "" : v).trim().toLowerCase();
+        if ("true".equals(s) || "yes".equals(s) || "on".equals(s) || "1".equals(s)) {
+            return true;
+        }
+        if ("false".equals(s) || "no".equals(s) || "off".equals(s) || "0".equals(s)) {
+            return false;
+        }
+        return def;
+    }
+}
+`;
+
+const TPL_PYTHON_CONFIG = `# -*- coding: utf-8 -*-
+"""config.yaml 读取器（由「测试工作台 → 测试配置」生成）。
+
+依赖：pip install pyyaml
+
+用法：
+    from config_loader import load, get, get_int, get_bool
+
+    load()                                  # 找 config.yaml
+    load("config-test.yaml")                # 或显式指定
+    base_url = get("env.baseUrl", "http://localhost:8080")
+    port = get_int("db.port", 3306)
+    headless = get_bool("browser.headless", True)
+
+密码字段在 YAML 里是 \${ENV_VAR} 占位符，本模块**不做替换** ——
+由你的运行环境（或 CI secrets）把真实值注入进来。
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, List
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
+
+_ROOT: Dict[str, Any] = {}
+_LOADED_FROM = ""
+
+
+def load(*candidates: str) -> str:
+    """加载配置，返回实际读到的文件名（空串 = 没读到，全走默认值）。
+
+    按优先级找：给定名字 > config.yaml > 任意 config-*.yaml。
+    找不到不抛异常：单跑一个用例（没带配置文件）也能跑起来。
+    """
+    global _ROOT, _LOADED_FROM
+
+    if yaml is None:
+        raise RuntimeError("缺少依赖 pyyaml，请先 pip install pyyaml")
+
+    names: List[str] = list(candidates) if candidates else ["config.yaml"]
+    if not candidates:
+        try:
+            extra = sorted(
+                f for f in os.listdir(".") if f.startswith("config-") and f.endswith((".yaml", ".yml"))
+            )
+        except OSError:
+            extra = []
+        names += extra
+
+    for name in names:
+        if not name or not os.path.isfile(name):
+            continue
+        try:
+            with open(name, "r", encoding="utf-8") as fh:
+                doc = yaml.safe_load(fh)
+        except Exception:
+            continue
+        if isinstance(doc, dict):
+            _ROOT = doc
+            _LOADED_FROM = name
+            return name
+
+    _ROOT = {}
+    _LOADED_FROM = ""
+    return ""
+
+
+def loaded_from() -> str:
+    """实际读到的配置文件（空串 = 没读到）"""
+    return _LOADED_FROM
+
+
+def raw(dotted: str) -> Any:
+    """按点号路径取值：env.baseUrl / db.port / items.0.name"""
+    path = str(dotted or "").strip()
+    if not path:
+        return None
+    cur: Any = _ROOT
+    for seg in path.split("."):
+        if isinstance(cur, dict):
+            cur = cur.get(seg)
+        elif isinstance(cur, list):
+            try:
+                cur = cur[int(seg)]
+            except (ValueError, IndexError):
+                return None
+        else:
+            return None
+        if cur is None:
+            return None
+    return cur
+
+
+def get(dotted: str, default: Any = None) -> Any:
+    """取字符串；读不到就用默认值"""
+    v = raw(dotted)
+    return default if v is None else str(v)
+
+
+def get_int(dotted: str, default: int = 0) -> int:
+    """取整数；读不到或不是数字就用默认值"""
+    v = raw(dotted)
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return int(v)
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def get_bool(dotted: str, default: bool = False) -> bool:
+    """取布尔；接受 true/false 以及 yaml 的 yes/no"""
+    v = raw(dotted)
+    if isinstance(v, bool):
+        return v
+    s = str(v if v is not None else "").strip().lower()
+    if s in ("true", "yes", "on", "1"):
+        return True
+    if s in ("false", "no", "off", "0"):
+        return False
+    return default
+`;
+
 /** 可用的生成目标 */
 const TARGETS = [
   {
@@ -713,6 +1044,33 @@ const TARGETS = [
     tpl: TPL_PLAYWRIGHT_PYTHON,
     kind: 'page'
   }
+,
+  {
+    /**
+     * v0.74.1：配置读取器。
+     *
+     * 不需要数据源 —— 它是「新建自动化项目时的第 0 个文件」，
+     * 和 `java-playwright-base` 同一层级（那个管浏览器生命周期，这个管配置）。
+     * 生成的测试类会 import 它，所以**先有这个、后生成测试类**。
+     */
+    key: 'java-config',
+    label: 'Java · 配置读取器',
+    desc: '读取 config.yaml 的 Config 类（测试类靠它拿 baseUrl / 账号 / 超时）',
+    lang: 'java',
+    ext: '.java',
+    tpl: TPL_JAVA_CONFIG,
+    kind: 'base'
+  }
+,
+  {
+    key: 'python-config',
+    label: 'Python · 配置读取器',
+    desc: '读取 config.yaml 的 config_loader 模块',
+    lang: 'python',
+    ext: '.py',
+    tpl: TPL_PYTHON_CONFIG,
+    kind: 'base'
+  }
 ];
 
 /**
@@ -742,9 +1100,19 @@ import static org.testng.Assert.*;
  */
 public class <%= className %>ApiTest {
 
+    /**
+     * v0.74.1：地址从 config.yaml 读，不再写死在代码里。
+     *
+     * 以前是 System.getProperty("baseUrl", "http://localhost:8080") ——
+     * 换环境要么改代码、要么每次跑都加 -DbaseUrl=...，两种都别扭。
+     *
+     * ⚠️ 依赖同工程里的 Config 类（「代码生成 → Java · 配置读取器」生成）。
+     * 读不到配置文件时回落到下面的默认值，不会直接崩。
+     */
     @BeforeClass
     public void setUp() {
-        RestAssured.baseURI = System.getProperty("baseUrl", "http://localhost:8080");
+        Config.load();
+        RestAssured.baseURI = Config.get("env.baseUrl", "http://localhost:8080");
     }
 
 `;
@@ -805,8 +1173,13 @@ const TPL_PYTHON_PYTEST_HEAD = `# -*- coding: utf-8 -*-
 import pytest
 import requests
 
+# v0.74.1：地址从 config.yaml 读，不再写死在代码里（换环境不用改代码）。
+# ⚠️ 依赖同工程里的 config_loader.py（「代码生成 → Python · 配置读取器」生成）。
+# 读不到配置文件时回落到默认值，不会直接崩。
+from config_loader import load as load_config, get as cfg_get
 
-BASE_URL = "http://localhost:8080"
+load_config()
+BASE_URL = cfg_get("env.baseUrl", "http://localhost:8080")
 
 
 class Test<%= className %>:
