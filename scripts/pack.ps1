@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
   打包「测试工作台」安装包（含全量测试 + 安装包一致性校验）。
