@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
   打包「测试工作台」安装包（含全量测试 + 安装包一致性校验）。
@@ -148,7 +148,8 @@ if ($ymlVersion -and $ymlVersion -ne $version) {
 Write-Host ''
 Write-Host '  发版还有两步（本脚本不做，避免误发）：'
 Write-Host '    npm run package:docs'
-Write-Host '    node _scratch\<日期>\release-vXXXX.cjs   # 会真的往 GitHub 发 release'
+Write-Host '    node scripts/release.cjs --note   →  --check  →  真发  →  --verify'
+Write-Host '    （说明正文在 scripts/release-notes/v<版本>.md）'
 
 if (-not $NoPause -and -not [Console]::IsInputRedirected) { Read-Host '按回车退出' | Out-Null }
 exit 0
