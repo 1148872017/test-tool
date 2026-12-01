@@ -39,10 +39,14 @@ const ELECTRON_DIR = path.join(__dirname, '..', 'electron');
  *   +1 runner:openLog（截断后给用户打开完整日志的入口，只读 + 专用白名单）
  *   → 当前实际 131
  *
+ *   接口记录的批量能力（数据层，前端后续接入）：
+ *   +2 records:removeMany（批量软删除，一个事务）/ records:conflicts（导入前冲突预检，只读）
+ *   → 当前实际 133
+ *
  * 注意：这个数字是**整个 electron/ 目录的通道总数**，多人并行改不同域时
  * 以最后一次实测为准（合并后跑一遍 node scripts/test-ipc-unique.cjs 对一下）。
  */
-const EXPECTED_CHANNELS = 131;
+const EXPECTED_CHANNELS = 133;
 
 /**
  * 递归列出 electron/ 下所有 .js。

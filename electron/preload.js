@@ -64,6 +64,21 @@ contextBridge.exposeInMainWorld('api', {
    */
   saveRecord: (record) => invoke('records:save', record),
   removeRecord: (id) => invoke('records:remove', { id }),
+  /**
+   * 批量软删除（语义同 removeRecord，只是批量）。
+   * 直接传数组：通道那头要的就是 id 数组，包成 {ids} 只会多一处拆包写错的机会。
+   * 返回 `{ok:true, removed}`，removed 是**真的移入回收站的条数**
+   * （重复 id / 无效 id / 已经在回收站里的都不计），界面文案按它写。
+   */
+  removeRecords: (ids) => invoke('records:removeMany', ids),
+  /**
+   * 批量导入前的冲突预检（只读）。
+   * payload: { collection, items:[{identity, title?}] }
+   *   identity 由调用方用 shared/apiIdentity.js 的 apiIdentityOf 算好传进来。
+   * 返回 { ok:true, conflicts:[{identity, existing:{id,title,data,updatedAt}, existingCount}] }，
+   * 没冲突的 identity 不会出现在结果里（= 可以放心新建）。
+   */
+  findApiConflicts: (payload) => invoke('records:conflicts', payload),
 
   /**
    * D2：写盘状态（只读）。

@@ -111,6 +111,74 @@ const multiD = `curl -X POST 'https://a.com/x' -d 'a=1' -d 'b=2'`;
 const r9 = parseCurl(multiD);
 check('多个 -d 用 & 拼接', r9.body === 'a=1&b=2', r9.body);
 
+/* ============================================================
+ * v0.74.9：多条 curl 批量导入 + 导出结构
+ * ============================================================ */
+const { splitCurlCommands, parseCurlBatch } = require('../shared/curl.js');
+
+console.log('\n--- 切分多条（正例）---');
+const cnt = (t) => splitCurlCommands(t).length;
+check('两条连续行', cnt(["curl 'https://a.com/1'", "curl 'https://b.com/2'"].join('\n')) === 2);
+check(
+  '带空行 + 续行',
+  cnt(["curl 'https://a.com/1' \\", "  -H 'x: 1'", '', "curl 'https://b.com/2' \\", "  -H 'y: 2'"].join('\n')) === 2
+);
+check('分号分隔（同一行）', cnt("curl 'https://a.com/1' ; curl 'https://b.com/2'") === 2);
+check('&& 分隔', cnt("curl 'https://a.com/1' && curl 'https://b.com/2'") === 2);
+check('三条', cnt(['a', 'b', 'c'].map((x) => "curl 'https://" + x + ".com/1'").join('\n')) === 3);
+check('CRLF 换行', cnt("curl 'https://a.com/1'\r\ncurl 'https://b.com/2'") === 2);
+check('Windows 续行 ^', cnt(["curl 'https://a.com/1' ^", "  -H 'x: 1'", "curl 'https://b.com/2'"].join('\n')) === 2);
+check('带缩进的 curl', cnt(["  curl 'https://a.com/1'", "  curl 'https://b.com/2'"].join('\n')) === 2);
+
+console.log('\n--- 切分多条（反例：绝不能切）---');
+check('URL 里有 curl 字样', cnt("curl 'https://a.com/search?q=curl'") === 1);
+check('body 里有 curl 字样', cnt(`curl 'https://a.com/1' -d '{"tool":"curl"}'`) === 1);
+check('body 里有分号', cnt(`curl 'https://a.com/1' -d '{"a":"x;y"}'`) === 1);
+check('单条多行续行', cnt(["curl 'https://a.com/1' \\", "  -H 'x: 1' \\", "  -d '{}'"].join('\n')) === 1);
+check('双引号 body 里带转义引号', cnt('curl "https://a.com/1" -d "{\\"a\\":1}"') === 1);
+check('空文本切出 0 条', cnt('') === 0);
+check('只有空白切出 0 条', cnt('   \n\n  ') === 0);
+
+console.log('\n--- 缺 URL 必须判失败（v0.74.9 修的真 bug）---');
+/*
+ * 以前 parseCurl 对「没有 URL」的输入返回 ok:true、url 空串 ——
+ * 单条导入会生成一条没有地址的记录，批量导入会一次塞进好几条空记录。
+ */
+check('只有 header 没有 URL → 失败', parseCurl("curl -H 'x: 1'").ok === false);
+check('只有方法 → 失败', parseCurl('curl -X POST').ok === false);
+check('光一个 curl → 失败', parseCurl('curl').ok === false);
+check('失败时带 message', typeof parseCurl('curl -X POST').message === 'string');
+check('正常 URL 仍然成功', parseCurl("curl 'https://a.com/1'").ok === true);
+
+console.log('\n--- parseCurlBatch ---');
+const MIX = [
+  "curl 'https://api.x.com/v1/order' -X POST -H 'Content-Type: application/json' -d '{\"a\":1}'",
+  "curl 'https://api.x.com/v1/user?page=2' -H 'x-token: abc'",
+  "curl 'https://api.x.com/v1/item/9' -X DELETE"
+].join('\n');
+const batch = parseCurlBatch(MIX);
+check('切出 3 条', batch.total === 3, batch.total);
+check('全部成功', batch.okCount === 3, batch.okCount);
+check('失败 0 条', batch.failCount === 0, batch.failCount);
+check(
+  '方法 + 地址都对上',
+  batch.items.map((it) => it.parsed.method + ' ' + it.parsed.url).join('|') ===
+    'POST https://api.x.com/v1/order|GET https://api.x.com/v1/user?page=2|DELETE https://api.x.com/v1/item/9',
+  batch.items.map((it) => it.parsed.method + ' ' + it.parsed.url).join('|')
+);
+
+const PARTIAL = ["curl 'https://a.com/1'", "curl -H 'x: 1'", "curl 'https://c.com/3'"].join('\n');
+const pb = parseCurlBatch(PARTIAL);
+check('部分失败：切出 3 段', pb.total === 3, pb.total);
+check('部分失败：成功 2 条', pb.okCount === 2, pb.okCount);
+check('部分失败：失败 1 条', pb.failCount === 1, pb.failCount);
+check('部分失败：失败那条带 error', !!(pb.items.find((x) => !x.ok) || {}).error);
+
+const none = parseCurlBatch('hello world');
+check('全解析失败时 ok=false', none.ok === false);
+check('全解析失败时带 message', typeof none.message === 'string');
+
+/* ---------- 汇总 ---------- */
 const failed = results.filter((r) => !r.ok);
 console.log('===== cURL 解析测试 =====');
 for (const r of results) console.log((r.ok ? '  PASS  ' : '  FAIL  ') + r.name + (r.extra ? '  -> ' + r.extra : ''));

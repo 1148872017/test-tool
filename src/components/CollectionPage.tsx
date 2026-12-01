@@ -387,6 +387,12 @@ export default function CollectionPage({
     };
   }, []);
 
+  /*
+   * 载入完成后清空多选（v0.74.9）。
+   *
+   * 数据换了一批，之前选的 id 可能已经不存在了 —— 留着会让「已选 3 条」
+   * 变成谎话（实际只找得到 1 条）。
+   */
   const loadAll = async () => {
     const seq = loadSeq.current + 1;
     loadSeq.current = seq;
@@ -405,6 +411,13 @@ export default function CollectionPage({
       // 期间又发了一次：这份结果作废，别去覆盖新的一次
       if (seq !== loadSeq.current) return;
       const page = listPayload(res);
+      /*
+       * 数据换了一批，之前选中的 id 可能已经不在列表里 —— 留着会让
+       * 「已选 3 条」变成谎话（实际只找得到 1 条）。所以按当前列表过一遍，
+       * 只保留仍然存在的（v0.74.9）。
+       */
+      const alive = new Set(page.items.map((r: any) => String(r.id)));
+      setPicked((prev) => prev.filter((id) => alive.has(id)));
       setSlot({ data: page.items, error: '', detail: '', at: Date.now(), total: page.total, truncated: page.truncated });
       // 只缓存成功的结果：失败时缓存里留着的是上一次的完整数据，比空表诚实
       writeRecordsCache(conf.key, page);
@@ -802,6 +815,62 @@ export default function CollectionPage({
   };
 
   /**
+   * cURL 批量导入（v0.74.9）：直接落库，不逐条填表。
+   *
+   * 三种动作（由弹窗里每条冲突单独选好带过来）：
+   *   new       库里没有 → 新增
+   *   overwrite 有冲突且用户选「覆盖」→ 用 `existingId` 走更新
+   *   duplicate 有冲突且用户选「都留」→ 新增，名称加后缀避免同名看混
+   *   （skip 在弹窗里就被过滤掉了，不会传进来）
+   *
+   * 为什么逐条调 saveRecord 而不是做一个批量通道：
+   *   每条要做的动作不同（新增/更新），而且导入条数是个位数到几十条，
+   *   逐条走的是同一个 IPC，出问题也只看得到明确的一条。
+   */
+  const onCurlImportMany = async (plan: any[]) => {
+    let created = 0;
+    let updated = 0;
+    const failed: string[] = [];
+
+    for (const p of plan) {
+      const d = p.parsed || {};
+      const data: any = {
+        name: d.name || '',
+        method: d.method || 'GET',
+        url: d.url || '',
+        headers: d.headers || '',
+        body: d.body || '',
+        source: 'cURL 导入'
+      };
+
+      try {
+        if (p.action === 'overwrite' && p.existingId) {
+          await api.saveRecord({ collection: conf.key, id: p.existingId, data });
+          updated += 1;
+        } else {
+          // 都留：名称加后缀，否则两条同名在列表里根本分不出来
+          if (p.action === 'duplicate') data.name = (data.name || '未命名') + '-2';
+          await api.saveRecord({ collection: conf.key, data });
+          created += 1;
+        }
+      } catch (e: any) {
+        failed.push((d.name || d.url || '？') + '：' + (e && e.message ? e.message : e));
+      }
+    }
+
+    if (failed.length) {
+      toast(`导入完成：新增 ${created}、更新 ${updated}，失败 ${failed.length} 条`, 'warning');
+      // 失败明细给到警告弹窗，别让用户只知道「有几条失败」却不知道是哪几条
+      setFormWarnings(failed.map((f) => ({ field: 'url', text: f })));
+    } else {
+      toast(`导入完成：新增 ${created} 条` + (updated ? `，更新 ${updated} 条` : ''));
+    }
+
+    await loadAll();
+    onCounts();
+  };
+
+  /**
    * 导入压测报告 → 预填一张 runs 表单（还没 id，保存就是新增）。
    * 只填能自动算的指标，结论留空让用户写。
    */
@@ -1124,6 +1193,16 @@ export default function CollectionPage({
       setAccountPicker({ accounts, resolve });
     });
 
+  /**
+   * 多选（v0.74.9）：只存 id。
+   *
+   * 为什么不存整行对象：删除、刷新之后行对象会换新引用，存 id 才能和最新数据对上；
+   * 而且「选中 3 条、其中 1 条被别处删了」时，按 id 过滤一下就不会误操作。
+   */
+  const [picked, setPicked] = useState<string[]>([]);
+  /** 批量删除进行中（按钮转圈，防连点） */
+  const [bulkBusy, setBulkBusy] = useState(false);
+
   /** 删除 = 移入回收站（软删除），之后还能在「回收站」里恢复 */
   const remove = async (r: any) => {
     try {
@@ -1134,6 +1213,33 @@ export default function CollectionPage({
       onCounts();
     } catch (e: any) {
       toast('移入回收站失败：' + (e && e.message ? e.message : e), 'error');
+    }
+  };
+
+  /**
+   * 批量移入回收站（v0.74.9）。
+   *
+   * 走一个专门的批量通道而不是循环调 remove：
+   *   选 100 条 = 100 次 IPC 往返 + 100 次写盘，界面会卡住好几秒；
+   *   主进程那边是一个事务，中途失败整体回滚，不会出现「删了一半」。
+   */
+  const removePicked = async () => {
+    const ids = picked.slice();
+    if (!ids.length) return;
+    setBulkBusy(true);
+    try {
+      const res: any = await api.removeRecords(ids);
+      const n = (res && res.removed) || 0;
+      // 如实说改了几条：选的里面可能有的已经被删过了
+      toast(n === ids.length ? `已移入回收站 ${n} 条` : `已移入回收站 ${n} 条（${ids.length - n} 条之前就删过了）`);
+      setPicked([]);
+      if (detail && ids.indexOf(detail.id) >= 0) setDetail(null);
+      await loadAll();
+      onCounts();
+    } catch (e: any) {
+      toast('批量移入回收站失败：' + (e && e.message ? e.message : e), 'error');
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -1402,6 +1508,30 @@ export default function CollectionPage({
       }
       bar={
         <>
+          {/*
+            批量操作条（v0.74.9）：只在有选中时出现。
+
+            为什么不常驻：没选中时它是一排灰按钮，白占位置还把筛选条挤下去；
+            而「删」这种不可逆操作，藏起来比摆着更容易看清「我现在在删什么」。
+          */}
+          {picked.length ? (
+            <Space size={6} className="pg-bulk-bar">
+              <span className="pg-bulk-count">已选 {picked.length} 条</span>
+              <Button
+                size="small"
+                danger
+                icon={<DeleteOutlined />}
+                loading={bulkBusy}
+                onClick={removePicked}
+              >
+                移入回收站
+              </Button>
+              <Button size="small" type="text" onClick={() => setPicked([])} disabled={bulkBusy}>
+                取消选择
+              </Button>
+              <span className="pg-status-sep">·</span>
+            </Space>
+          ) : null}
           {/* 没有标签时左栅整个不渲染，折叠按钮跟着一起收（留着就是一个点了没反应的摆设） */}
           {tagList.length ? (
             <Button
@@ -1621,6 +1751,27 @@ export default function CollectionPage({
             /* 有数据时用遮罩（不闪、不清屏）；没数据时用骨架行，避免「转圈 → 空白 → 行突然出现」 */
             loading={loading && filtered.length > 0}
             sticky={{ offsetHeader: 0 }}
+            /*
+             * 多选（v0.74.9）。
+             *
+             * 只在「有数据」时给 rowSelection —— 空列表还摆着一排复选框，
+             * 看起来像「有什么可选但没显示出来」。
+             */
+            rowSelection={
+              filtered.length
+                ? {
+                    selectedRowKeys: picked as any,
+                    onChange: (keys) => setPicked(keys as string[]),
+                    /* 勾选列别太宽：这一页的信息密度已经很高了 */
+                    columnWidth: 40,
+                    getCheckboxProps: (r: any) => ({
+                      /* 正在批量删的时候禁止再勾，避免改到一半的集合 */
+                      disabled: bulkBusy,
+                      'aria-label': '选择 ' + (r.title || r.id)
+                    })
+                  }
+                : undefined
+            }
             showSorterTooltip={false}
             pagination={{
               pageSize: PAGE_SIZE,
@@ -1799,7 +1950,12 @@ export default function CollectionPage({
         <ImportReportModal open={reportOpen} onClose={() => setReportOpen(false)} onImport={importReport} />
       ) : null}
 
-      <CurlImportModal open={curlOpen} onClose={() => setCurlOpen(false)} onImport={onCurlImport} />
+      <CurlImportModal
+        open={curlOpen}
+        onClose={() => setCurlOpen(false)}
+        onImport={onCurlImport}
+        onImportMany={onCurlImportMany}
+      />
 
       {/* 「⋯ → 管理模块… / 管理项目…」：只嵌那一套选项集，保存也只保存那一套 */}
       <Modal

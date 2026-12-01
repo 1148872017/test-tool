@@ -6,6 +6,14 @@ const crypto = require('crypto');
 const initSqlJs = require('sql.js');
 const { encrypt, decrypt, decryptResult } = require('./security');
 const { COLLECTION_MAP, SECRET_KEYS, OPTION_SETS } = require('../shared/collections');
+/**
+ * 接口的「天然身份」只有一份实现（shared/apiIdentity.js）。
+ *
+ * 为什么 store 要跨层引 shared：批量导入前的冲突预检，判断依据必须和
+ * 前端/同步逻辑**逐字一致** —— 库里要是自己再写一份 method+url 归一化，
+ * 两边一旦漂移（比如一边保留末尾斜杠），就会出现「预检说没冲突，导进去却重复」。
+ */
+const { apiIdentityOf } = require('../shared/apiIdentity');
 const { apiKey, diffApi: apiDiff, MAX_SKIP_DETAIL } = require('./openapi');
 const migrations = require('./migrations');
 
@@ -2015,6 +2023,65 @@ function remove(id) {
   return true;
 }
 
+/**
+ * 批量软删除：语义与单条 remove() 完全一致（写 deleted_at，进回收站可恢复），只是批量。
+ *
+ * 为什么要单独一个函数，而不是让调用方循环调 remove()：
+ *   1. **原子性**：循环调用时第 300 条炸了，前 299 条已经写进 deleted_at，
+ *      界面上就是「删了一半」——用户既不知道自己删掉了哪些，也没法整体撤销。
+ *      这里整批包在**一个事务**里，中途任何异常整体回滚（D11 的 withTransaction
+ *      已经处理了「外面已经有事务时复用外层」这件事，所以本函数可以安全地被
+ *      包在别的写事务里）；
+ *   2. **计数口径**：循环调用拿不到「这次到底改动了几行」。
+ *      removed 只数 `deleted_at = 0 → 非 0` 的那些行：
+ *        · 已经进过回收站的 id 再删一次不算（它本来就在回收站里，没有被改动）；
+ *        · 库里不存在的 id 不算（没改动任何行 = 不是「删掉了」）。
+ *
+ * 边界（**一律不抛**，删除是界面上「忘掉这条」，参数脏了要能降级而不是崩）：
+ *   · 空数组 / 非数组   → { removed: 0 }
+ *   · 重复 id           → 只算一次（见 seen 去重）
+ *   · 全是无效 id       → { removed: 0 }
+ * 唯一的抛出路径是 SQL 真的执行失败 —— 那时事务已经回滚，库回到调用前的样子。
+ *
+ * @param {string[]} ids
+ * @returns {{removed: number}} 实际改动（进了回收站）的行数
+ */
+function removeRecords(ids) {
+  if (!Array.isArray(ids)) return { removed: 0 };
+  let removed = 0;
+  /**
+   * 整批共用一个时间戳。
+   * 为什么不是每条各取 Date.now()：回收站是按 deleted_at 倒序排的，
+   * 一批里各取各的会让同一次批量操作在列表里被打散成几十个不同时刻，
+   * 「刚才批量删的那几条」在界面上看着像分几十次删的。
+   */
+  const stamp = Date.now();
+  /** 重复 id 只算一次：同一个 id 在入参里出现两次不该被数成删了两条 */
+  const seen = new Set();
+  withTransaction(() => {
+    /**
+     * 这里刻意用**逐条 UPDATE + 懒迭代**，不用 `IN (...)` 拼一条大语句：
+     *   · 逐条能直接读 db.getRowsModified() 得到「这一条真的改了没有」，
+     *     计数口径不依赖对 IN 子句匹配行数的推断；
+     *   · 懒迭代意味着「构造入参的过程本身可能抛错」（调用方传进来一个会炸的
+     *     迭代器 / 代理数组）也落在事务里 —— 抛了就整体回滚，不会有半批已删。
+     *     这是测试里能构造出「删了一半」现场的唯一办法（见 scripts/test-record-batch.cjs）。
+     */
+    for (const raw of ids) {
+      const id = raw === null || raw === undefined ? '' : String(raw);
+      // 空 id 直接跳过：WHERE id = '' 永远匹配不到，走到 SQL 里纯属浪费
+      if (!id) continue;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      run('UPDATE records SET deleted_at = ? WHERE id = ? AND deleted_at = 0', [stamp, id]);
+      removed += Number(db.getRowsModified()) || 0;
+    }
+  });
+  // 一行没改动就不排写盘（批量删全无效 id 时不该白刷一次库）
+  if (removed) schedulePersist();
+  return { removed };
+}
+
 /** 彻底删除（回收站里的「彻底删除」）：真的 DELETE，关联也一起清掉 */
 function purge(id) {
   const rows = all('SELECT collection FROM records WHERE id = ?', [id]);
@@ -3606,6 +3673,96 @@ function importAll(payload, only) {
   return { imported: ok, skipped: skip, keptIds, updated, duplicated, links: linksOk };
 }
 
+/* ------------------------------------------------------------------ *
+ * 冲突查询（批量导入前的预检）
+ *
+ * 用途：导一批接口进来之前，先问「这些接口里哪些在库里已经有同身份的」，
+ * 让界面能把「覆盖 / 跳过 / 都留」的选择交给用户 —— 而不是导完才发现多了一堆重复。
+ *
+ * 身份规则**不在这里写**：调用方用 shared/apiIdentityOf 算好 identity 传进来，
+ * 库里这一侧也用同一个函数算（唯一事实源，见文件头 require 处的注释）。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 查一批「待导入接口」和库里现有记录的冲突。
+ *
+ * @param {string} collection 集合 key（通常 'apis'；非 apis 的集合本身就没有身份，恒回空）
+ * @param {Array<{identity: string, title?: string}>} items 调用方已算好身份的行
+ * @returns {{conflicts: Array<{identity: string, existing: {id: string, title: string, data: object, updatedAt: number}, existingCount: number}>}}
+ *   conflicts 只包含**库里真的存在**的 identity；同一个 identity 在库里有多条时，
+ *   existing 取 updated_at 最新的那条（其余条数放在 existingCount 里给前端提示）。
+ */
+function findApiConflicts(collection, items) {
+  const key = String(collection || '');
+  // 没给集合 / 没给行：没什么可比的（不抛，预检失败不该挡住导入流程）
+  if (!key || !Array.isArray(items) || !items.length) return { conflicts: [] };
+
+  /**
+   * 期望身份先去重：同一个 identity 在入参里出现两次（比如一批导入里有两条同接口），
+   * 结果里只该有一条冲突提示 —— 前端是按 identity 展示的，重复条目会让用户以为
+   * 库里有四五个同接口。
+   * 同时丢掉空串：空串 = 调用方没算出身份（非 apis 集合 / 记录本身缺 method 或 url），
+   * 不能当「一个叫空串的接口」去和库里比。
+   */
+  const wanted = new Set();
+  for (const item of items) {
+    const identity = item && typeof item.identity === 'string' ? item.identity : '';
+    if (identity) wanted.add(identity);
+  }
+  if (!wanted.size) return { conflicts: [] };
+
+  /**
+   * 一次性把该集合未删除的记录读出来建索引（照 importAll 里 ensureIndex 的写法）。
+   *
+   * 为什么不按 item 逐条查库：批量导入动辄几百上千条，逐条查就是上千次
+   * prepare+step；而「读全表 + 一次哈希」只需要一次扫描 —— 接口记录这个量级
+   * （几千条）扫一遍是毫秒级，比 N 次往返便宜得多。
+   *
+   * 只查 deleted_at = 0：回收站里的记录在界面上已经「不存在」了，
+   * 拿它当冲突会让用户看到一个根本看不见的重复项，也没法从冲突处理入口去处理它。
+   */
+  const index = new Map();
+  for (const row of all('SELECT * FROM records WHERE collection = ? AND deleted_at = 0', [key])) {
+    let rec = null;
+    try {
+      rec = hydrate(row);
+    } catch (e) {
+      // 单条 data 坏了不能让整个预检挂掉（和 M3 同一条原则：坏行只影响自己）
+      continue;
+    }
+    const identity = apiIdentityOf(key, rec.data);
+    if (!identity) continue;
+    const prev = index.get(identity);
+    if (!prev) {
+      index.set(identity, { rec, count: 1 });
+    } else {
+      prev.count += 1;
+      // 同身份多条时保留 updated_at 最新的那条：前端要拿它显示「库里已有的是谁」，
+      // 最新那条才是用户最近一次编辑过的、最有参考价值的一条。
+      if ((Number(rec.updated_at) || 0) > (Number(prev.rec.updated_at) || 0)) prev.rec = rec;
+    }
+  }
+
+  const conflicts = [];
+  for (const identity of wanted) {
+    const hit = index.get(identity);
+    if (!hit) continue; // 没冲突的 identity 不出现（前端把它当「可以放心新建」）
+    conflicts.push({
+      identity,
+      existing: {
+        id: hit.rec.id,
+        title: hit.rec.title,
+        // data 跟着 hydrate 走（和 records:get / records:list 同一形态），
+        // 否则前端拿到的这份 data 和详情页里那份形状不一样，比不出差异
+        data: hit.rec.data,
+        updatedAt: hit.rec.updated_at
+      },
+      existingCount: hit.count
+    });
+  }
+  return { conflicts };
+}
+
 function close() {
   if (saveTimer) {
     clearTimeout(saveTimer);
@@ -3673,6 +3830,13 @@ module.exports = {
   withTransaction,
   inTransaction,
   remove,
+  /**
+   * 批量软删除（records:removeMany）。
+   * 与 remove 同语义（写 deleted_at 进回收站、可恢复），差异只在：
+   *   一个事务（要么全删要么一条都不删）、重复 id 只算一次、
+   *   已进回收站的 id 不重复计数、脏入参不抛。
+   */
+  removeRecords,
   purge,
   restore,
   listTrash,
@@ -3730,6 +3894,12 @@ module.exports = {
   restoreFrom,
   exportAll,
   importAll,
+  /**
+   * 批量导入前的冲突预检（records:conflicts）：
+   *   findApiConflicts(collection, items) → { conflicts:[{identity, existing, existingCount}] }
+   * 只看未删除记录、只回真的存在的身份；身份规则来自 shared/apiIdentity.js。
+   */
+  findApiConflicts,
   getMeta,
   setMeta,
   schemaVersion,

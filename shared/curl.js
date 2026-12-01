@@ -422,6 +422,26 @@ function parseCurl(raw) {
     });
   }
 
+  /*
+   * 没有 URL = 这条命令没法变成接口记录（v0.74.9 修）。
+   *
+   * 以前这里直接 return ok:true，url 是空串 —— 于是：
+   *   · 单条导入时用户看到「解析结果」，但地址栏空的，保存后是个没有地址的接口；
+   *   · 批量导入时更糟：`curl -H 'x: 1'` 这种残缺命令会被当成成功条目，
+   *     一次塞进好几条空记录。
+   * 现在明确判失败，让用户知道这条不行。
+   *
+   * 为什么放在最前面：错误信息要比下面那些 warnings 更早、更直接。
+   */
+  if (!url) {
+    return {
+      ok: false,
+      message:
+        '没解析出接口地址。cURL 里需要有一个 URL 参数，' +
+        '比如 curl \'https://example.com/api/user\'。（如果你粘的是多行命令，检查是不是被截断了）'
+    };
+  }
+
   return {
     ok: true,
     method,
@@ -434,4 +454,173 @@ function parseCurl(raw) {
   };
 }
 
-module.exports = { parseCurl, normalize, tokenize, guessName, guessBodyType, METHODS };
+/**
+ * 把一段文本切成「多条 curl 命令」（v0.74.9）。
+ *
+ * ============================================================
+ * 为什么需要它
+ * ============================================================
+ * 以前粘 5 条 curl 只会解析第 1 条，**其余静默丢弃**（parseCurl 只认第一个 URL）。
+ * 用户以为导了 5 条，实际只有 1 条 —— 而且没有任何提示。
+ *
+ * ============================================================
+ * 为什么不能用正则 split
+ * ============================================================
+ * `curl` 这个词会出现在 URL 参数里（`?q=curl`）、请求体里（`{"tool":"curl"}`）、
+ * 甚至 header 值里。按行首 `^curl` 匹配能挡住大部分，但挡不住：
+ *   · `curl ... ; curl ...`（DevTools 复制多选时常见，一行两条）；
+ *   · 跨行的字符串字面量（body 里有换行）。
+ * 所以这里做**字符级扫描**，只在「引号外」认切分点。
+ *
+ * 切分点（仅在引号外）：
+ *   1. 行首的 `curl`（忽略前导空白）—— 最常见的形态；
+ *   2. `;` —— shell 的命令分隔符；
+ *   3. `&&` / `||` —— 链式命令。
+ *
+ * 不切的情况：
+ *   · 一行以 `\` 或 `^` 结尾（续行，属于同一条命令）；
+ *   · 切分点出现在引号内。
+ *
+ * @param {string} raw 用户粘贴的原文
+ * @returns {string[]} 每条命令的原文（已 trim，空串被过滤）
+ */
+function splitCurlCommands(raw) {
+  const text = String(raw == null ? '' : raw).replace(/^\uFEFF/, '');
+  if (!text.trim()) return [];
+
+  const out = [];
+  let buf = '';
+  let quote = null; // null | "'" | '"'
+  let i = 0;
+
+  const flush = () => {
+    const s = buf.trim();
+    if (s) out.push(s);
+    buf = '';
+  };
+
+  /** 从位置 p 往回看，这一行到目前为止是否只有空白（即 p 处于行首位置） */
+  const atLineStart = (p) => {
+    for (let k = p - 1; k >= 0; k -= 1) {
+      const ch = text[k];
+      if (ch === '\n') return true;
+      if (ch !== ' ' && ch !== '\t' && ch !== '\r') return false;
+    }
+    return true;
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    /* ---------- 引号状态机 ---------- */
+    if (quote === "'") {
+      buf += ch;
+      if (ch === "'") quote = null;
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      buf += ch;
+      // 双引号里 `\"` 是转义，不能当结束
+      if (ch === '\\' && i + 1 < text.length) {
+        buf += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      buf += ch;
+      i += 1;
+      continue;
+    }
+
+    /* ---------- 引号外：找切分点 ---------- */
+
+    // 1) `;` 分隔（后面可能还有别的命令）
+    if (ch === ';') {
+      // 只在前面的内容看起来像一条 curl 时才切；否则 `;` 可能只是 body 里的符号
+      if (/^\s*curl\b/i.test(buf)) flush();
+      else buf += ch;
+      i += 1;
+      continue;
+    }
+
+    // 2) `&&` / `||` 链式命令
+    if ((ch === '&' && text[i + 1] === '&') || (ch === '|' && text[i + 1] === '|')) {
+      if (/^\s*curl\b/i.test(buf)) flush();
+      else buf += ch + text[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // 3) 行首的 `curl` → 新命令开始（当前缓冲里已经有一条完整的才切）
+    if ((ch === 'c' || ch === 'C') && atLineStart(i) && buf.trim() && /^\s*curl\b/i.test(text.slice(i, i + 5))) {
+      flush();
+    }
+
+    buf += ch;
+    i += 1;
+  }
+
+  flush();
+  return out;
+}
+
+/**
+ * 批量解析：把多段 curl 一次性解析成结构化的接口列表（v0.74.9）。
+ *
+ * 单条失败不影响其他条 —— 逐条返回 ok/error，UI 里能标红某几条让用户改，
+ * 而不是「有一条错就整批失败」。
+ *
+ * @param {string} raw
+ * @returns {{ ok: boolean, items: Array<object>, total: number, okCount: number, failCount: number, message?: string }}
+ *   items[i] = { index, raw, ok, parsed?, error? }
+ */
+function parseCurlBatch(raw) {
+  const commands = splitCurlCommands(raw);
+  if (!commands.length) {
+    return { ok: false, items: [], total: 0, okCount: 0, failCount: 0, message: '没有识别到 cURL 命令' };
+  }
+
+  const items = commands.map((cmd, index) => {
+    try {
+      const parsed = parseCurl(cmd);
+      if (parsed && parsed.ok) return { index, raw: cmd, ok: true, parsed };
+      return {
+        index,
+        raw: cmd,
+        ok: false,
+        error: (parsed && parsed.message) || '解析失败'
+      };
+    } catch (e) {
+      return { index, raw: cmd, ok: false, error: '解析出错：' + (e && e.message ? e.message : e) };
+    }
+  });
+
+  const okCount = items.filter((it) => it.ok).length;
+  const failCount = items.length - okCount;
+  return {
+    ok: okCount > 0,
+    items,
+    total: items.length,
+    okCount,
+    failCount,
+    message: okCount ? undefined : '这 ' + items.length + ' 条都没解析出来，检查一下是不是完整的 cURL 命令'
+  };
+}
+
+module.exports = {
+  parseCurl,
+  parseCurlBatch,
+  splitCurlCommands,
+  normalize,
+  tokenize,
+  guessName,
+  guessBodyType,
+  METHODS
+};

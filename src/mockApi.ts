@@ -974,6 +974,60 @@ const isTrashed = (id: string) => {
       return true;
     },
 
+    /**
+     * 批量删除（v0.74.9），语义和 removeRecord 一致：只打 deleted_at。
+     * 返回实际改动条数（已删过的、不存在的都不算），和主进程口径一致。
+     */
+    removeRecords: async (ids: string[]) => {
+      const list = Array.isArray(ids) ? ids : [];
+      const seen = new Set<string>();
+      let removed = 0;
+      for (const id of list) {
+        if (seen.has(id)) continue; // 重复 id 只算一次
+        seen.add(id);
+        for (const key of Object.keys(db)) {
+          const row = db[key].find((r: any) => r.id === id);
+          if (row) {
+            if (!row.deleted_at) {
+              row.deleted_at = now();
+              removed += 1;
+            }
+            break;
+          }
+        }
+      }
+      return { removed };
+    },
+
+    /** 冲突查询（v0.74.9）：按「方法 + 路径」找库里已有的接口 */
+    findApiConflicts: async (payload: any) => {
+      const { apiIdentityOf } = require('../shared/apiIdentity');
+      const collection = String((payload && payload.collection) || 'apis');
+      const items = Array.isArray(payload && payload.items) ? payload.items : [];
+      const rows = (db[collection] || []).filter((r: any) => !r.deleted_at);
+      const byIdentity = new Map<string, any>();
+      for (const r of rows) {
+        const id = apiIdentityOf(collection, r.data || {});
+        if (!id) continue;
+        const prev = byIdentity.get(id);
+        // 同 identity 多条时取 updated_at 最新的那条
+        if (!prev || (r.updated_at || 0) > (prev.updated_at || 0)) byIdentity.set(id, r);
+      }
+      const conflicts: any[] = [];
+      for (const it of items) {
+        const id = String((it && it.identity) || '');
+        if (!id) continue;
+        const hit = byIdentity.get(id);
+        if (hit) {
+          conflicts.push({
+            identity: id,
+            existing: { id: hit.id, title: hit.title, data: hit.data, updatedAt: hit.updated_at }
+          });
+        }
+      }
+      return { ok: true, conflicts };
+    },
+
     /* ---- 回收站（deleted_at > 0 就是在回收站里）---- */
     trashList: async () => {
       const out: any[] = [];

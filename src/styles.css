@@ -2864,6 +2864,23 @@ body {
 }
 
 /*
+ * 集合页：批量操作条（v0.74.9）。
+ *
+ * 只在有选中时出现（没选中时不占位置），所以不需要预留高度。
+ * 用主题色强调「现在处于批量状态」，和普通筛选 chip 区分开。
+ */
+.pg-bulk-bar {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.pg-bulk-count {
+  font-weight: 600;
+  color: var(--primary);
+  white-space: nowrap;
+}
+
+/*
  * 配置开关条（v0.74.3）。
  *
  * 为什么单独一行而不是塞进 .codegen-bar：打开后还要放「选哪份配置 + 去生成」，

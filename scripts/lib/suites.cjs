@@ -38,6 +38,7 @@ const NOT_A_SUITE = ['test-preflight.cjs', 'test-selfcheck.cjs'];
 /** unit 档：纯函数 + 临时目录，任何机器都能跑（npm test 只跑这一档，64 个套件） */
 const unit = [
   'test-accounts.cjs',
+  'test-api-identity.cjs',
   'test-api-bricks.cjs',
   'test-allure-steps.cjs',
   'test-allure.cjs',
@@ -88,6 +89,7 @@ const unit = [
   'test-notes.cjs',
   'test-openapi.cjs',
   'test-pin-workspace.cjs',
+  'test-record-batch.cjs',
   'test-recycle.cjs',
   'test-report-archive.cjs',
   'test-rules.cjs',

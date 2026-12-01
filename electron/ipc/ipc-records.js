@@ -228,6 +228,46 @@ function register(deps) {
     return store.remove(id);
   }));
 
+  /**
+   * 批量软删除。
+   *
+   * 参数形状：preload 那边 `removeRecords(ids)` **直接把数组当 payload 传**
+   * （不是 {ids}），理由：这里要的就是一个 id 数组，再包一层对象就多一处
+   * 「拆包写错」的机会；同时兼容 `{ids:[...]}` 的老式调用（以后哪个调用方
+   * 顺手包了对象也不用回来改这一行）。
+   *
+   * 返回 `{ok:true, removed}`：
+   *   removed 是**实际改动**的行数（进回收站的条数），不是入参长度 ——
+   *   重复 id / 无效 id / 已进回收站的 id 都不计。界面上「已移入回收站 N 条」
+   *   必须按这个数写，否则用户会发现回收站里没那么多。
+   *
+   * 这里不自己 try/catch：批量删除的可能性只有「SQL 执行失败」，
+   * store.removeRecords 已经整体回滚，交给 ipcWrap 转成带 code 的异常。
+   */
+  handle('records:removeMany', ipcWrap(async (e, arg) => {
+    assertUnlocked();
+    const ids = Array.isArray(arg) ? arg : (arg && arg.ids);
+    const res = store.removeRecords(ids);
+    return { ok: true, removed: res.removed };
+  }));
+
+  /**
+   * 批量导入前的冲突预检（只读）。
+   *
+   * payload: { collection, items:[{identity, title?}] }
+   * 返回 { ok:true, conflicts:[{identity, existing:{id,title,data,updatedAt}, existingCount}] }
+   *
+   * 身份由调用方用 shared/apiIdentityOf 算好传进来（渲染层 import 的是同一份
+   * shared 模块，零外部服务也能直接用）；库里那一侧由 store 用同一个函数算，
+   * 两边规则不可能漂移。
+   */
+  handle('records:conflicts', ipcWrap(async (e, payload = {}) => {
+    assertUnlocked();
+    const { collection, items } = payload || {};
+    const res = store.findApiConflicts(collection, items);
+    return { ok: true, conflicts: res.conflicts };
+  }));
+
   handle('records:counts', ipcWrap(async () => {
     assertUnlocked();
     return store.counts();
