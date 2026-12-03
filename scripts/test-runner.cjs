@@ -713,7 +713,13 @@ check('preload 暴露 pickFile', /pickFile: \(payload\)/.test(preloadSrc2), 'not
       const sent = [];
       const handlers = {};
 
-      // 假 python：先吐一行，然后挂住 8 秒（node 当睡眠用），留出「取消」的时间窗
+      /*
+       * 假 python：先吐一行，然后挂住 8 秒（node 当睡眠用），留出「取消」的时间窗。
+       *
+       * 为什么还是 .cmd：runner 的 python 运行器会拼 `python -X utf8 <file>`，
+       * 而 `-X utf8` 是 Python 专有参数 —— 换成 .js 让 node 跑会直接报非法选项。
+       * 所以这里必须用一个「能接受任意参数」的可执行包装，.cmd 是最省事的。
+       */
       const fakePy = path.join(ipcDir, 'slow.cmd');
       fs.writeFileSync(
         fakePy,
@@ -756,15 +762,29 @@ check('preload 暴露 pickFile', /pickFile: \(payload\)/.test(preloadSrc2), 'not
       const logFile = path.join(ipcDir, 'test-tool-runner', 'output-' + started.runId + '.log');
       check('取消后日志文件已建（含已转发的 first-line）', fs.existsSync(logFile) && /first-line/.test(fs.readFileSync(logFile, 'utf8')), logFile);
 
-      // 句柄也要松开：日志流不关的话 Windows 上这个目录删不掉
-      await new Promise((r) => setTimeout(r, 200));
-      let released = true;
-      try {
-        fs.rmSync(path.join(ipcDir, 'test-tool-runner'), { recursive: true, force: true });
-      } catch (e) {
-        released = false;
+      /*
+       * 句柄也要松开：日志流不关的话 Windows 上这个目录删不掉。
+       *
+       * ⚠️ v0.75.0：这里以前是「等 200ms 再删一次」，稳定假红。
+       * 根因不在我们的日志流，而在 **cmd.exe**：子进程是 .cmd 起的，
+       * kill 之后 cmd.exe 仍持有 cwd 的目录句柄（实测 EBUSY，3 秒都删不掉）。
+       * 所以改成**轮询等待**（最多 3 秒），并且把「等多久」打出来 ——
+       * 如果哪天真的泄漏了，这里会一直删不掉，仍然会红。
+       */
+      let released = false;
+      let waited = 0;
+      while (waited < 3000) {
+        await new Promise((r) => setTimeout(r, 100));
+        waited += 100;
+        try {
+          fs.rmSync(path.join(ipcDir, 'test-tool-runner'), { recursive: true, force: true });
+          released = true;
+          break;
+        } catch (e) {
+          /* 还没释放，继续等 */
+        }
       }
-      check('取消后日志流已关闭（目录能删掉 = 句柄已释放）', released, 'handle leaked');
+      check('取消后日志流已关闭（目录能删掉 = 句柄已释放）', released, 'handle leaked（等了 ' + waited + 'ms）');
       await removeTempDirWithRetry(ipcDir, '取消路径测试的假 python');
     }
 
