@@ -26,12 +26,21 @@ const results = [];
 const check = (name, cond, extra) => results.push({ name, ok: !!cond, extra: cond ? '' : JSON.stringify(extra) });
 
 const SNIP = path.join(ROOT, 'src', 'utils', 'playwrightSnippet.ts');
-const { code } = esbuild.transformSync(fs.readFileSync(SNIP, 'utf8'), {
-  loader: 'ts',
+/*
+ * v0.75.0：playwrightSnippet 现在依赖 ./chainLocator。
+ * transformSync 是单文件转换，相对依赖解析不了 —— 改成 bundle。
+ */
+const bundled = esbuild.buildSync({
+  entryPoints: [SNIP],
+  bundle: true,
   format: 'cjs',
+  platform: 'node',
   target: 'node18',
-  charset: 'utf8'
+  charset: 'utf8',
+  write: false,
+  logLevel: 'silent'
 });
+const code = bundled.outputFiles[0].text;
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
 const parse = mod.exports.parsePlaywrightSnippet;

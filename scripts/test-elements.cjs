@@ -352,6 +352,12 @@ function loadTsxModule(file, extraStubs) {
         if (!snippetMod) snippetMod = loadTsxModule(path.join(ROOT, 'src', 'utils', 'playwrightSnippet.ts'));
         return snippetMod;
       },
+      /**
+       * v0.75.0：playwrightSnippet 现在依赖 ./chainLocator（链式定位检测 + CSS 改写建议）。
+       * 它是**纯函数模块**（零依赖），所以登记真实现而不是空壳 ——
+       * 空壳会让「链式被正确挑出来」这类行为断言假绿。
+       */
+      './chainLocator': () => loadTsxModule(path.join(ROOT, 'src', 'utils', 'chainLocator.ts')),
       './SniffPanel': () => ({
         __esModule: true,
         default: (props) => ({ __comp: 'SniffPanel', props: props || {} }),

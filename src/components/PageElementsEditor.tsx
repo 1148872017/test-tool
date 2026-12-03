@@ -5,6 +5,7 @@ import { LOCATOR_MODES, previewLocatorCode } from '../../shared/locatorModes';
 import api from '../api';
 import SniffPanel, { type SniffBrowser, type SniffPhase, type SniffTarget } from './SniffPanel';
 import { elementNameIssue, elementIdentifier, isLegalIdentifier, parsePlaywrightSnippet } from '../utils/playwrightSnippet';
+import type { ChainItem } from '../utils/playwrightSnippet';
 
 import {
   blankRow,
@@ -458,6 +459,14 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
      * 图里那段跨行链式调用就吃过这个亏：以为全认了，其实 `.filter` 被丢了。
      */
     ignored: { text: string; reason: string }[];
+    /**
+     * v0.75.0：识别到但**没导入**的链式定位。
+     *
+     * 为什么单独一块而不是塞进 ignored：ignored 是「这行没认出来」，
+     * 而链式是「认出来了但不能这么导」—— 后者需要用户做决定（raw / CSS 改写），
+     * 混在忽略列表里会被当成噪音划过去。
+     */
+    chains: ChainItem[];
   }>({
     open: false,
     busy: false,
@@ -466,7 +475,8 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
     err: '',
     command: '',
     route: '',
-    ignored: []
+    ignored: [],
+    chains: []
   });
 
   /** 卸载时要不要顺手关浏览器：面板开着就说明这一轮还没收尾 */
@@ -706,7 +716,13 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
 
   /** 打开录制小窗（不自动拉起，用户先看清要做什么） */
   const openCodegen = () => {
-    setCodegen({ open: true, busy: false, text: '', msg: '', err: '', command: '', route: '', ignored: [] });
+    /*
+     * 这里是**整体替换**（不是 Object.assign），所以每个字段都得列出来 ——
+     * v0.75.0 加 chains 时漏了这一处，导致打开弹窗后 codegen.chains 是 undefined，
+     * 渲染时 `codegen.chains.length` 直接抛 TypeError，整个编辑器白屏。
+     * 以后再加字段，记得这里也要加。
+     */
+    setCodegen({ open: true, busy: false, text: '', msg: '', err: '', command: '', route: '', ignored: [], chains: [] });
   };
 
   /** 拉起录制器：Python 系用配置的 Python；Java 用本机 Node 版 Playwright（主进程先探测） */
@@ -744,14 +760,39 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
    */
   const importSnippet = () => {
     const parsed = parsePlaywrightSnippet(codegen.text);
+
+    /**
+     * v0.75.0：链式定位单独处理 —— 不静默导入，也不静默丢弃。
+     *
+     * 三种情况：
+     *   ① 只有链式、没有单段 → 不导入任何东西，把链式清单交给用户决定
+     *   ② 单段 + 链式混合 → 单段照常导入，链式清单一起回传（批量粘贴不中断）
+     *   ③ 只有单段 → 老行为不变
+     */
+    const chains = parsed.chains || [];
+
     if (!parsed.rows.length) {
+      if (chains.length) {
+        // 只有链式：不报错，把清单摆出来让用户选
+        setCodegen((s) =>
+          Object.assign({}, s, {
+            err: '',
+            ignored: parsed.ignored || [],
+            chains,
+            msg: ''
+          })
+        );
+        return;
+      }
       setCodegen((s) =>
         Object.assign({}, s, {
-          err: '没从这段代码里认出定位器。录完请点录制器里的「Copy」复制完整代码再贴'
+          err: '没从这段代码里认出定位器。录完请点录制器里的「Copy」复制完整代码再贴',
+          chains: []
         })
       );
       return;
     }
+
     const existing = new Set(rows.filter((r) => r.name.trim()).map((r) => r.mode + '\u0000' + r.selector));
     const added = parsed.rows.filter((r) => !existing.has(r.mode + '\u0000' + r.selector));
     const next = rows
@@ -768,11 +809,62 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
         err: '',
         // v0.69：把被忽略的行**原文**一起回传，用户才知道丢了什么
         ignored: parsed.ignored || [],
+        // v0.75.0：链式清单一起回传（批量粘贴时单段照常导入，链式单独提示）
+        chains,
         msg:
           '已添加 ' + added.length + ' 个元素' +
           (parsed.duplicates ? '，跳过重复 ' + parsed.duplicates + ' 个' : '') +
           (parsed.skipped ? '，忽略 ' + parsed.skipped + ' 行' : '') +
+          (chains.length ? '，另有 ' + chains.length + ' 条链式定位待处理' : '') +
           '。可以继续贴，或直接关掉这个窗口。'
+      })
+    );
+  };
+
+  /**
+   * 把一条链式定位按「原生表达式」导入（v0.75.0）。
+   *
+   * 为什么给这个出口：链式能生成代码、能跑，只是**不能实时校验**。
+   * 用户可能就想要这份代码，不该因为校验不了就完全不给。
+   */
+  const importChainAsRaw = (item: ChainItem) => {
+    const next = rows
+      .filter((r) => r.name.trim() || r.selector.trim())
+      .concat([
+        {
+          name: elementIdentifier(item.text, rows.length + 1),
+          mode: 'raw' as any,
+          selector: item.text,
+          desc: 'codegen（链式，不跨语言）'
+        }
+      ]);
+    commit(next);
+    setCodegen((s) =>
+      Object.assign({}, s, {
+        chains: s.chains.filter((c) => c.text !== item.text),
+        msg: '已按「原生表达式」导入 1 条（能生成代码，不能实时校验）'
+      })
+    );
+  };
+
+  /** 采纳 CSS 改写建议（v0.75.0）：这条能生成 + 能校验 */
+  const importChainAsCss = (item: ChainItem) => {
+    if (!item.suggestion) return;
+    const next = rows
+      .filter((r) => r.name.trim() || r.selector.trim())
+      .concat([
+        {
+          name: elementIdentifier(item.suggestion.selector, rows.length + 1),
+          mode: 'css' as any,
+          selector: item.suggestion.selector,
+          desc: 'codegen（链式改写为 CSS）'
+        }
+      ]);
+    commit(next);
+    setCodegen((s) =>
+      Object.assign({}, s, {
+        chains: s.chains.filter((c) => c.text !== item.text),
+        msg: '已按 CSS 写法导入 1 条（能生成 + 能校验）'
       })
     );
   };
@@ -1244,6 +1336,102 @@ export default function PageElementsEditor({ value, onChange, placeholder, pageU
                 </div>
               </div>
             ) : null}
+          </div>
+        ) : null}
+
+        {/*
+          v0.75.0：链式定位单独一块。
+          为什么不塞进上面的「没认出来」：那些是「认不出」，这些是「认出来了但不能这么导」——
+          后者要用户做决定（raw / CSS 改写），混在忽略列表里会被当成噪音划过去。
+        */}
+        {(codegen.chains || []).length ? (
+          <div
+            style={{
+              marginBottom: 10,
+              padding: '10px 12px',
+              background: 'var(--warn-bg, #fffbe6)',
+              border: '1px solid var(--warn-line, #ffe58f)',
+              borderRadius: 6,
+              fontSize: 12,
+              lineHeight: 1.8
+            }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              ⚠ 识别到 {(codegen.chains || []).length} 条链式定位，没有自动导入
+            </div>
+            <div style={{ color: 'var(--text-2)', marginBottom: 8 }}>
+              链式定位（<code>.locator(...).filter(...).getByRole(...)</code>）能生成代码，
+              但<b>没法做实时校验</b> —— 校验只能跑浏览器里的 DOM 查询，跑不了 Playwright 的
+              filter / getByRole。硬导进去还会丢掉父级条件，定位到错元素。
+            </div>
+
+            {(codegen.chains || []).map((c, k) => (
+              <div
+                key={k}
+                style={{
+                  marginTop: 8,
+                  padding: '8px 10px',
+                  background: 'var(--surface, #fff)',
+                  border: '1px solid var(--line-soft, #e8eaf2)',
+                  borderRadius: 6
+                }}
+              >
+                <code
+                  style={{
+                    fontFamily: 'Consolas, Monaco, monospace',
+                    fontSize: 11.5,
+                    color: 'var(--text-2)',
+                    wordBreak: 'break-all',
+                    display: 'block',
+                    marginBottom: 6
+                  }}
+                >
+                  {c.text}
+                </code>
+
+                {c.suggestion ? (
+                  <>
+                    <div style={{ marginBottom: 4 }}>
+                      建议改写成（<b>能生成 + 能校验</b>）：
+                    </div>
+                    <code
+                      style={{
+                        fontFamily: 'Consolas, Monaco, monospace',
+                        fontSize: 11.5,
+                        color: 'var(--primary)',
+                        wordBreak: 'break-all',
+                        display: 'block',
+                        marginBottom: 4
+                      }}
+                    >
+                      {c.suggestion.selector}
+                    </code>
+                    {c.suggestion.note ? (
+                      <div style={{ color: 'var(--text-3)', fontSize: 11, marginBottom: 6 }}>
+                        ⚠ {c.suggestion.note}
+                      </div>
+                    ) : null}
+                    <Space size={6} wrap>
+                      <Button size="small" type="primary" onClick={() => importChainAsCss(c)}>
+                        用这条导入
+                      </Button>
+                      <Button size="small" onClick={() => importChainAsRaw(c)}>
+                        还是用原生表达式
+                      </Button>
+                    </Space>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ color: 'var(--text-3)', fontSize: 11, marginBottom: 6 }}>
+                      没法改写成 CSS：{c.reason}
+                    </div>
+                    <Button size="small" onClick={() => importChainAsRaw(c)}>
+                      按原生表达式导入（不能校验）
+                    </Button>
+                  </>
+                )}
+              </div>
+            ))}
           </div>
         ) : null}
 

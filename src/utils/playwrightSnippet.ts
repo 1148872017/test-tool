@@ -18,15 +18,41 @@
  * 其中 mode ∈ 9 种定位方式，role 存成「角色:可访问名」（和 locatorModes 的约定一致）。
  */
 
+import { detectChain, suggestCssRewrite } from './chainLocator';
+
 export type ParsedRow = { name: string; mode: string; selector: string; desc: string };
 /** 被忽略的一行：原文 + 为什么没认（v0.69 起回传给界面，不再只说「忽略 N 行」） */
 export type IgnoredLine = { text: string; reason: string };
+
+/**
+ * 链式定位（v0.75.0）。
+ *
+ * 为什么单独列出来而不是直接导入：链式定位**能生成代码但不能实时校验**
+ * （校验只能跑浏览器里的 DOM 查询，跑不了 Playwright 的 filter / getByRole）。
+ * 老解析器只取第一个 getByXxx，父级整个丢掉 —— 于是「张三那一行的编辑按钮」
+ * 变成「页面上所有含张三的编辑按钮」，**静默导入一条错的**。
+ *
+ * 现在：挑出来单独交给用户决定（按 raw 导入 / 用 CSS 改写建议 / 取消）。
+ */
+export type ChainItem = {
+  /** 原始那一行 */
+  text: string;
+  /** 链式调用有几段 */
+  count: number;
+  /** 能改写成可校验的 CSS 时给出建议；不能就是 null（不给假建议） */
+  suggestion: { selector: string; mode: string; note: string } | null;
+  /** 不能改写时的原因 */
+  reason: string;
+};
+
 export type ParseResult = {
   rows: ParsedRow[];
   skipped: number;
   duplicates: number;
   /** 被忽略的行明细（最多 8 条，界面只展示这些） */
   ignored: IgnoredLine[];
+  /** v0.75.0：识别到但没导入的链式定位（界面要单独提示，不能静默丢） */
+  chains: ChainItem[];
 };
 
 /**
@@ -383,6 +409,7 @@ export function parsePlaywrightSnippet(text: string): ParseResult {
   const rows: ParsedRow[] = [];
   const seen = new Set<string>();
   const ignored: IgnoredLine[] = [];
+  const chains: ChainItem[] = [];
   let duplicates = 0;
   let skipped = 0;
 
@@ -392,6 +419,25 @@ export function parsePlaywrightSnippet(text: string): ParseResult {
   };
 
   for (const line of joinLogicalLines(src)) {
+    /**
+     * v0.75.0：链式定位先挑出来，**不按单段解析**。
+     *
+     * 老逻辑只取第一个 getByXxx，父级 `.locator('.user-row')` 整个丢掉 ——
+     * 「张三那一行的编辑按钮」被解析成「页面上所有含张三的编辑按钮」，
+     * 静默导入一条错的。这里改成：识别到链式就单独收集，交给界面提示用户。
+     */
+    const chain = detectChain(line);
+    if (chain.chained) {
+      const sug = suggestCssRewrite(line);
+      chains.push({
+        text: line.slice(0, 300),
+        count: chain.locators,
+        suggestion: sug.ok ? { selector: sug.selector || '', mode: sug.mode || 'css', note: sug.note || '' } : null,
+        reason: sug.ok ? '' : sug.reason || '暂不支持这种链式组合'
+      });
+      continue;
+    }
+
     let mode = '';
     // 没认出定位值时，尽量给出**具体**原因（比统一一句「没找到定位器」有用得多）
     let skipReason = '';
@@ -475,5 +521,5 @@ export function parsePlaywrightSnippet(text: string): ParseResult {
     });
   }
 
-  return { rows, skipped, duplicates, ignored };
+  return { rows, skipped, duplicates, ignored, chains };
 }

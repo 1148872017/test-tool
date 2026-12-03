@@ -46,6 +46,7 @@ const unit = [
   'test-bricks-save.cjs',
   'test-bundle.cjs',
   'test-code-highlight.cjs',
+  'test-chain-locator.cjs',
   'test-codegen-switch.cjs',
   'test-codegen.cjs',
   'test-codelab.cjs',

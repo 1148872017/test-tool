@@ -225,12 +225,22 @@ const gen = (mode, sel, lang) => lm.previewLocatorCode(mode, sel, lang || 'java'
 
 {
   const SNIP = path.join(ROOT, 'src', 'utils', 'playwrightSnippet.ts');
-  const { code } = esbuild.transformSync(fs.readFileSync(SNIP, 'utf8'), {
-    loader: 'ts',
+  /*
+   * v0.75.0：playwrightSnippet 现在依赖 ./chainLocator。
+   * 以前是 transformSync（单文件转换）+ new Function 手动注入 require ——
+   * 相对依赖解析不了。改成 bundle，把依赖一起打进来，行为不变。
+   */
+  const bundled = esbuild.buildSync({
+    entryPoints: [SNIP],
+    bundle: true,
     format: 'cjs',
+    platform: 'node',
     target: 'node18',
-    charset: 'utf8'
+    charset: 'utf8',
+    write: false,
+    logLevel: 'silent'
   });
+  const code = bundled.outputFiles[0].text;
   const mod = { exports: {} };
   new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
   const parse = mod.exports.parsePlaywrightSnippet;
@@ -299,22 +309,38 @@ const gen = (mode, sel, lang) => lm.previewLocatorCode(mode, sel, lang || 'java'
 
 {
   const SNIP = path.join(ROOT, 'src', 'utils', 'playwrightSnippet.ts');
-  const { code } = esbuild.transformSync(fs.readFileSync(SNIP, 'utf8'), {
-    loader: 'ts',
+  /*
+   * v0.75.0：playwrightSnippet 现在依赖 ./chainLocator。
+   * 以前是 transformSync（单文件转换）+ new Function 手动注入 require ——
+   * 相对依赖解析不了。改成 bundle，把依赖一起打进来，行为不变。
+   */
+  const bundled = esbuild.buildSync({
+    entryPoints: [SNIP],
+    bundle: true,
     format: 'cjs',
+    platform: 'node',
     target: 'node18',
-    charset: 'utf8'
+    charset: 'utf8',
+    write: false,
+    logLevel: 'silent'
   });
+  const code = bundled.outputFiles[0].text;
   const mod = { exports: {} };
   new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
   const parse = mod.exports.parsePlaywrightSnippet;
 
   /** 解析器产出的后缀，必须全是 parseRefine 认识的 key */
   const known = Array.from(lm.REFINE_KEYS);
+  /*
+   * v0.75.0：第三条样例（`.locator().filter().nth()`）**本身就是链式**，
+   * 现在会被识别器挑进 chains、不再进 rows —— 这是有意的行为变化
+   * （链式定位不能实时校验，静默导入会丢父级条件）。
+   * 所以这里换成单段 + 后缀的样例，往返测试的目的（后缀能被认回）不变。
+   */
   const samples = [
     'page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("登录").setExact(true)).click();',
     'page.getByRole(AriaRole.CHECKBOX, new Page.GetByRoleOptions().setChecked(true)).click();',
-    'page.locator(".a").filter(new Locator.FilterOptions().setHasText("x")).nth(1).click();'
+    'page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("提交").setDisabled(true)).click();'
   ];
   for (const s of samples) {
     const r = parse(s);
@@ -327,9 +353,10 @@ const gen = (mode, sel, lang) => lm.previewLocatorCode(mode, sel, lang || 'java'
     );
     check(
       '往返：再生成的代码非空且不含未替换的占位符',
-      lm.previewLocatorCode(r.rows[0].mode, sel, 'java').length > 10 &&
+      !!r.rows[0] &&
+        lm.previewLocatorCode(r.rows[0].mode, sel, 'java').length > 10 &&
         lm.previewLocatorCode(r.rows[0].mode, sel, 'java').indexOf('%') < 0,
-      lm.previewLocatorCode(r.rows[0].mode, sel, 'java')
+      r.rows[0] ? lm.previewLocatorCode(r.rows[0].mode, sel, 'java') : '(rows 为空)'
     );
   }
 }
@@ -344,12 +371,22 @@ const gen = (mode, sel, lang) => lm.previewLocatorCode(mode, sel, lang || 'java'
  */
 {
   const SNIP = path.join(ROOT, 'src', 'utils', 'playwrightSnippet.ts');
-  const { code } = esbuild.transformSync(fs.readFileSync(SNIP, 'utf8'), {
-    loader: 'ts',
+  /*
+   * v0.75.0：playwrightSnippet 现在依赖 ./chainLocator。
+   * 以前是 transformSync（单文件转换）+ new Function 手动注入 require ——
+   * 相对依赖解析不了。改成 bundle，把依赖一起打进来，行为不变。
+   */
+  const bundled = esbuild.buildSync({
+    entryPoints: [SNIP],
+    bundle: true,
     format: 'cjs',
+    platform: 'node',
     target: 'node18',
-    charset: 'utf8'
+    charset: 'utf8',
+    write: false,
+    logLevel: 'silent'
   });
+  const code = bundled.outputFiles[0].text;
   const mod = { exports: {} };
   new Function('require', 'module', 'exports', code)(require, mod, mod.exports);
   const parse = mod.exports.parsePlaywrightSnippet;
