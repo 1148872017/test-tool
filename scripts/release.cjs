@@ -55,6 +55,68 @@ function fmtSize(bytes) {
   return bytes + ' B';
 }
 
+/**
+ * 本地有没有未推送的提交（v0.76.0）。
+ *
+ * 为什么必须拦：GitHub 建 tag 时指向**远端 HEAD**。本地有没推的提交时，
+ * tag 会指向旧代码 —— 线上源码包和安装包不是同一份，而这件事从 Release 页面
+ * 上完全看不出来。
+ *
+ * 真实事故（v0.75.0 发版时）：`git status` 显示 ahead 2，是我自己多看了一眼
+ * 才发现的。这种「靠人记得看」的检查不该存在。
+ *
+ * 为什么不用 `git status` 的文本：那是给人看的，格式会随 git 版本变。
+ * 用 `git rev-list --count @{u}..HEAD` 拿数字，稳定。
+ *
+ * @returns {{ ok: boolean, ahead?: number, message: string }}
+ */
+function checkUnpushed() {
+  const git = (args) =>
+    execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+  /* 1. 有没有上游分支（新分支还没 push 过时没有） */
+  let upstream = '';
+  try {
+    upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+  } catch (e) {
+    return {
+      ok: false,
+      message:
+        '当前分支没有上游分支（还没 push 过）。\n' +
+        '  发版前必须先推送：git push -u origin <分支>\n' +
+        '  否则 GitHub 上的 tag 会指向旧代码，线上源码包和安装包不是同一份。'
+    };
+  }
+
+  /* 2. 领先几个提交 */
+  let ahead = 0;
+  try {
+    ahead = Number(git(['rev-list', '--count', '@{u}..HEAD'])) || 0;
+  } catch (e) {
+    return { ok: false, message: '查未推送提交失败：' + String((e && e.message) || e).slice(0, 200) };
+  }
+
+  if (ahead > 0) {
+    let list = '';
+    try {
+      list = git(['log', '--oneline', '@{u}..HEAD']);
+    } catch (e) {
+      /* 拿不到明细不影响拦截 */
+    }
+    return {
+      ok: false,
+      ahead,
+      message:
+        '本地有 ' + ahead + ' 个提交没推送（相对 ' + upstream + '）：\n' +
+        (list ? list.split('\n').map((l) => '    ' + l).join('\n') + '\n' : '') +
+        '  发版前必须先推送：git push\n' +
+        '  否则 GitHub 上的 tag 会指向旧代码，线上源码包和安装包不是同一份。'
+    };
+  }
+
+  return { ok: true, ahead: 0, message: '' };
+}
+
 /** git credential 里取 token（前提：本机 push 过，凭据管理器里有） */
 function gitToken() {
   let out;
@@ -193,6 +255,20 @@ async function main() {
     console.error('\n必需附件缺失，先跑 scripts\\pack.ps1。');
     return 2;
   }
+
+  /*
+   * ---- 本地有未推送的提交 → 拒绝发版（v0.76.0）----
+   *
+   * 为什么必须拦：GitHub 建 tag 时指向的是**远端 HEAD**。
+   * 本地有没推的提交时，tag 会指向旧代码 —— 线上源码包和安装包不是同一份，
+   * 而这件事从 Release 页面上完全看不出来。
+   */
+  const pushCheck = checkUnpushed();
+  if (!pushCheck.ok) {
+    console.error('\n' + pushCheck.message);
+    return 2;
+  }
+  console.log('  [ok] 本地提交都已推送（tag 会指向新代码）');
 
   const token = gitToken();
   if (!token) {
