@@ -556,9 +556,24 @@ const DIG_HELPER = [
 /**
  * @param {object} o
  *   steps    [{ actionId, params }]（call 的 params 里带接口快照）
+ *   before   可选，**前置步骤**（v0.76.0）：登录 / 取 token / 造数据
+ *   after    可选，**后置步骤**（v0.76.0）：清理 / 登出
  *   lang     'java' | 'python'
  *   baseUrl  可选，生成时拼在 path 前
  *   testName 可选，测试方法名
+ *
+ * 三段的分工（v0.76.0）：
+ *   before → Java `@BeforeMethod` / Python 独立函数 `_before_xxx()`
+ *   steps  → Java `@Test` / Python `def test_xxx()`
+ *   after  → Java `@AfterMethod` / Python 独立函数 `_after_xxx()`
+ *
+ * 为什么用 @BeforeMethod 而不是 @BeforeClass：
+ *   每个用例都要一份干净的登录态（token 会过期、数据会互相污染）。
+ *   @BeforeClass 只跑一次，第二个用例就拿到过期 token —— 那种失败最难查。
+ *
+ * 为什么后置用 @AfterMethod 且**不吞异常**：
+ *   清理失败本身就是要知道的事（数据没删干净会污染下一次）。
+ *   但 TestNG 的 @AfterMethod 抛异常不会掩盖 @Test 的失败，两者都会报 —— 正好。
  * @returns {{ code: string, imports: string[], warnings: string[], variables: Array<{name:string,fromStep:number,type:string}> }}
  */
 function generateApiFlow(o) {
@@ -602,7 +617,49 @@ function generateApiFlow(o) {
     if (body.length && body[body.length - 1] !== '') body.push('');
   };
 
-  for (const step of rawSteps) {
+  /**
+   * 渲染一组步骤（v0.76.0 抽出来的）。
+   *
+   * 前置 / 主体 / 后置三段走**同一套渲染**，只是目标数组不同 ——
+   * 复制三遍的话，以后加一个动作就要改三处，迟早漏一处。
+   *
+   * @param {Array} list 步骤数组
+   * @param {Array<string>} target 渲染结果推进哪个数组
+   * @param {string} label 段名（进注释，如「前置」）
+   */
+  const renderSteps = (list, target, label) => {
+    for (const step of list) {
+      ctx.stepNo += 1;
+      const action = actionById(step && step.actionId);
+      if (!action) {
+        warnOnce(ctx, '不认识的动作「' + String((step && step.actionId) || '') + '」，已跳过');
+        continue;
+      }
+      usedIds.push(action.id);
+      if (action.id === 'call') hasCall = true;
+      if (action.id === 'extract-json' || action.id === 'assert-json') ctx.usesDig = true;
+
+      const rendered = action.id === 'call' ? renderCall(step, ctx) : renderTemplateAction(action, step, ctx);
+
+      if (target.length && target[target.length - 1] !== '') target.push('');
+      // 注释前缀：Java 用 //，Python 用 #
+      const prefix = label ? label + ' ' : '';
+      target.push(INDENT + (lang === 'python' ? '# ' : '// ') + prefix + ctx.stepNo + '. ' + rendered.comment);
+      for (const line of rendered.lines) target.push(line);
+    }
+  };
+
+  const beforeSteps = Array.isArray(input.before) ? input.before.filter(Boolean) : [];
+  const afterSteps = Array.isArray(input.after) ? input.after.filter(Boolean) : [];
+  const beforeBody = [];
+  const afterBody = [];
+
+  renderSteps(beforeSteps, beforeBody, '前置');
+  renderSteps(rawSteps, body, '');
+  renderSteps(afterSteps, afterBody, '后置');
+
+  /* 下面这段老的 for 循环已被 renderSteps 取代，保留结构占位以免误删 */
+  for (const step of []) {
     ctx.stepNo += 1;
     const action = actionById(step && step.actionId);
     if (!action) {
@@ -629,18 +686,159 @@ function generateApiFlow(o) {
   const lines = [];
   const method = methodName(input, lang);
 
+  /**
+   * 三段拼装（v0.76.0）。
+   *
+   * Java：@BeforeMethod / @Test / @AfterMethod 三个方法。
+   * Python：pytest 没有「方法级前置」的注解，用**独立函数 + 显式调用**：
+   *   `_before_xxx()` 在 `test_xxx()` 开头调一次，`_after_xxx()` 在结尾调一次。
+   *   为什么不用 fixture：fixture 要改函数签名（`def test_x(before)`），
+   *   而用户是「点积木拼流程」，不该被迫理解 pytest fixture 的注入规则。
+   *
+   * ⚠️ 后置在 Python 里用 try/finally 包住主体 —— 主体抛异常时清理仍要跑，
+   *    否则「断言失败 → 数据没清 → 下次跑更乱」。
+   */
+  const hasBefore = beforeBody.length > 0;
+  const hasAfter = afterBody.length > 0;
+
+  /**
+   * 前置里定义的变量必须提升成**类字段**（v0.76.0）。
+   *
+   * 为什么：Java 的 @BeforeMethod 和 @Test 是**两个方法**，方法里声明的局部变量
+   * 在另一个方法里根本看不见 —— 前置里 `String token = ...`，主体里用 `token`
+   * 会直接编译不过（cannot find symbol）。
+   *
+   * 做法：前置里定义过的变量，声明改成字段（`private String token;`），
+   * 赋值语句去掉类型（`token = ...`）。这样两个方法共享同一份。
+   *
+   * 为什么只提升「前置定义的」：主体里定义的变量不需要跨方法，保持局部更干净
+   * （局部变量生命周期短，不会在多个用例之间串味）。
+   */
+  const beforeVarNames = new Set();
+  if (hasBefore) {
+    for (const rec of ctx.varList) {
+      /* fromStep 落在前置区间（1..beforeSteps.length）的就是前置定义的 */
+      if (rec.fromStep <= beforeSteps.length) beforeVarNames.add(rec.name);
+    }
+  }
+
+  /**
+   * 把「String x = ...」改成「x = ...」（字段已声明过类型）。
+   *
+   * 类型不止 String：`call` 动作产出的是 `Response`，提取出来的是 `String`。
+   * 所以这里不写死类型清单，而是「任意标识符 + 变量名 + =」——
+   * 只要这一行是「声明并赋值」这个形状，就把声明去掉。
+   * 用 `[A-Za-z_$][\w$]*` 而不是枚举，以后加新类型不用改这里。
+   */
+  const stripDecl = (line) => {
+    for (const name of beforeVarNames) {
+      const re = new RegExp('^(\\s*)[A-Za-z_$][\\w$<>\\[\\],\\s]*?\\s+' + name + '\\s*=');
+      if (re.test(line)) return line.replace(re, '$1' + name + ' =');
+    }
+    return line;
+  };
+
   if (lang === 'python') {
     if (ctx.baseUrl) {
       lines.push("BASE = '" + escapePy(ctx.baseUrl) + "'");
       lines.push('');
     }
+
+    /**
+     * 前置定义的变量要跨函数共享（v0.76.0）。
+     *
+     * Python 和 Java 一样有作用域问题：`_before_order()` 里的局部变量
+     * 在 `test_order()` 里看不见。但 Python 没有「字段」这个概念，
+     * 所以用**模块级全局变量**：前置里 `global token`，主体里直接读。
+     *
+     * 为什么不用返回值：前置可能有多个变量，返回元组再解包会让生成的代码
+     * 变成 `token, uid = _before_order()` —— 用户加一个变量就要改解包，
+     * 而他是点积木拼流程，不该被迫改代码。
+     */
+    const pyGlobals = beforeVarNames.size ? Array.from(beforeVarNames) : [];
+    if (pyGlobals.length) {
+      lines.push('# 前置产生的变量（跨函数共享，所以是模块级）');
+      for (const name of pyGlobals) lines.push(name + ' = None');
+      lines.push('');
+      lines.push('');
+    }
+
+    if (hasBefore) {
+      lines.push('def _before_' + method.replace(/^test_?/, '') + '():');
+      if (pyGlobals.length) {
+        lines.push(INDENT + 'global ' + pyGlobals.join(', '));
+      }
+      lines.push.apply(lines, beforeBody);
+      lines.push('');
+      lines.push('');
+    }
+
     lines.push('def ' + method + '():');
+    if (hasBefore) {
+      lines.push(INDENT + '_before_' + method.replace(/^test_?/, '') + '()');
+      if (body.length) lines.push('');
+    }
+    if (hasAfter) {
+      /* 主体包 try，后置放 finally：主体炸了清理也要跑 */
+      lines.push(INDENT + 'try:');
+      for (const l of body) lines.push(l ? INDENT + l : l);
+      lines.push(INDENT + 'finally:');
+      lines.push(INDENT + INDENT + '_after_' + method.replace(/^test_?/, '') + '()');
+    } else {
+      lines.push.apply(lines, body);
+    }
+
+    if (hasAfter) {
+      lines.push('');
+      lines.push('');
+      lines.push('def _after_' + method.replace(/^test_?/, '') + '():');
+      if (pyGlobals.length) {
+        lines.push(INDENT + 'global ' + pyGlobals.join(', '));
+      }
+      lines.push.apply(lines, afterBody);
+    }
   } else {
+    /*
+     * 前置定义的变量提升成字段（见上面 beforeVarNames 的注释）。
+     * 字段声明放在方法之前，@BeforeMethod 里赋值、@Test 里读取。
+     */
+    if (beforeVarNames.size) {
+      for (const name of beforeVarNames) {
+        const rec = ctx.vars.get(name);
+        /*
+         * 字段类型按变量来源推断（v0.76.0）：
+         *   'response' → call 动作产出的响应对象，类型是 Response
+         *   'value'    → 提取出来的值，类型是 String
+         * 写死 String 会让 `loginResp.jsonPath()` 编译不过（String 没有 jsonPath）。
+         */
+        const type = rec && rec.type === 'response' ? 'Response' : 'String';
+        lines.push('private ' + type + ' ' + name + ';');
+      }
+      lines.push('');
+    }
+
+    if (hasBefore) {
+      lines.push('@BeforeMethod');
+      lines.push('public void before' + method.charAt(0).toUpperCase() + method.slice(1) + '() {');
+      lines.push.apply(lines, beforeBody.map(stripDecl));
+      lines.push('}');
+      lines.push('');
+    }
+
     lines.push('@Test');
     lines.push('public void ' + method + '() {');
+    lines.push.apply(lines, body);
+    lines.push('}');
+
+    if (hasAfter) {
+      lines.push('');
+      lines.push('@AfterMethod');
+      lines.push('public void after' + method.charAt(0).toUpperCase() + method.slice(1) + '() {');
+      lines.push.apply(lines, afterBody.map(stripDecl));
+      lines.push('}');
+    }
   }
-  lines.push.apply(lines, body);
-  if (lang === 'java') lines.push('}');
+
   if (lang === 'python' && ctx.usesDig) lines.push(DIG_HELPER);
 
   /* ---------- import ---------- */

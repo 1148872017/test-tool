@@ -1096,9 +1096,18 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
 
   let panel = rt2.render(Panel, props);
   check(
-    '三栏齐了（积木库 / 已选步骤 / 生成结果）',
-    hasText(panel, '积木库') && hasText(panel, '已选步骤') && hasText(panel, '生成结果'),
+    '三栏齐了（积木库 / 主体步骤 / 生成结果）',
+    hasText(panel, '积木库') && hasText(panel, '主体步骤') && hasText(panel, '生成结果'),
     'missing column'
+  );
+  /*
+   * v0.76.0：第二栏现在是三段（前置 / 主体 / 后置）。
+   * 这条单独断言，免得以后有人把某一段删了却没人发现。
+   */
+  check(
+    '第二栏有三段（前置 / 主体 / 后置）',
+    hasText(panel, '前置（准备）') && hasText(panel, '主体步骤') && hasText(panel, '后置（清理）'),
+    'missing section'
   );
   check(
     '积木库按 4 个分类分组（请求 / 提取 / 断言 / 变量）',
@@ -1207,11 +1216,11 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
   const Panel3 = rt3.load(PANEL).default;
   const Panel3Props = Object.assign({}, props, { initialState: BOOT, flows: [] });
   let panel3 = rt3.render(Panel3, Panel3Props);
-  check('用 initialState 恢复 3 步（切视图回来不丢）', hasText(panel3, '已选步骤（3）'), 'no restore');
+  check('用 initialState 恢复 3 步（切视图回来不丢）', hasText(panel3, '主体步骤（3）'), 'no restore');
 
   /* 点第 3 步（assert-status）→ 它的「响应变量」下拉只能列第 1、2 步的变量 */
   const stepRow = collect(panel3).find(
-    (n) => n.props && n.props.title === '点击修改参数；按住可拖动排序' && textOf(n).indexOf('断言状态码') >= 0
+    (n) => n.props && n.props.title === '点击修改参数' && textOf(n).indexOf('断言状态码') >= 0
   );
   check('步骤行可点击编辑', !!stepRow, 'no step row');
   stepRow.props.onClick();
@@ -1330,7 +1339,7 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
   );
   loadSelect.props.onChange('fl-api');
   panel7 = rt7.render(Panel7, Panel7Props);
-  check('载入后恢复 3 步并出代码', hasText(panel7, '已选步骤（3）') && codeAreaOf(panel7).props.value.indexOf('.post("/api/login")') >= 0, 'load failed');
+  check('载入后恢复 3 步并出代码', hasText(panel7, '主体步骤（3）') && codeAreaOf(panel7).props.value.indexOf('.post("/api/login")') >= 0, 'load failed');
   check('载入后恢复 baseUrl（结果里出现 baseUri）', codeAreaOf(panel7).props.value.indexOf('.baseUri("http://localhost:8080")') >= 0, codeAreaOf(panel7).props.value);
   check('载入后弹 toast', loaded.notify.some(([m]) => m.indexOf('已载入流程「接口流程-1125」') >= 0), loaded.notify);
 
@@ -1583,6 +1592,101 @@ const nodesOf = (tree, type) => collect(tree).filter((n) => n.type === type);
     realHtml.indexOf('/api/login') >= 0,
     realHtml.slice(0, 200)
   );
+
+  /* ============================================================
+   * v0.76.0：前置 / 后置三段
+   * ============================================================ */
+  {
+    const { generateApiFlow } = require('../shared/apiFlowGen.js');
+
+    const mkCall = (name, path, as) => ({
+      actionId: 'call',
+      params: { apiId: '1', as, __api: { name, method: 'POST', path, headers: '', body: '' } }
+    });
+
+    /* ---- Java：三段各生成一个方法 ---- */
+    const j = generateApiFlow({
+      lang: 'java',
+      testName: 'testOrder',
+      before: [mkCall('登录', '/login', 'loginResp')],
+      steps: [mkCall('下单', '/order', 'orderResp')],
+      after: [mkCall('清理', '/clean', 'cleanResp')]
+    });
+
+    check('Java：有 @BeforeMethod', j.code.indexOf('@BeforeMethod') >= 0, '');
+    check('Java：有 @Test', j.code.indexOf('@Test') >= 0, '');
+    check('Java：有 @AfterMethod', j.code.indexOf('@AfterMethod') >= 0, '');
+    check(
+      'Java：三个方法名对得上（beforeXxx / testXxx / afterXxx）',
+      /public void beforeTestOrder\(\)/.test(j.code) &&
+        /public void testOrder\(\)/.test(j.code) &&
+        /public void afterTestOrder\(\)/.test(j.code),
+      ''
+    );
+    check('Java：前置注释带「前置」前缀', j.code.indexOf('// 前置 1.') >= 0, '');
+    check('Java：后置注释带「后置」前缀', j.code.indexOf('// 后置 3.') >= 0, '');
+
+    /* ---- Java：前置变量提升成字段（否则跨方法编译不过）---- */
+    check(
+      '🔴 Java：前置定义的变量提升成类字段',
+      /private Response loginResp;/.test(j.code),
+      j.code.split('\n').filter((l) => l.indexOf('private') >= 0)
+    );
+    check(
+      '🔴 Java：前置里的声明去掉类型（改成赋值）',
+      /^\s+loginResp = given\(\)/m.test(j.code) && !/^\s+Response loginResp = given\(\)/m.test(j.code),
+      ''
+    );
+    check(
+      'Java：字段类型按来源推断（response → Response，不是 String）',
+      /private Response loginResp;/.test(j.code),
+      ''
+    );
+
+    /* ---- Python：独立函数 + try/finally ---- */
+    const p = generateApiFlow({
+      lang: 'python',
+      testName: 'test_order',
+      before: [mkCall('登录', '/login', 'loginResp')],
+      steps: [mkCall('下单', '/order', 'orderResp')],
+      after: [mkCall('清理', '/clean', 'cleanResp')]
+    });
+
+    check('Python：有 _before_order()', p.code.indexOf('def _before_order():') >= 0, '');
+    check('Python：有 _after_order()', p.code.indexOf('def _after_order():') >= 0, '');
+    check('Python：主体里调 _before_order()', /def test_order\(\):\s*\n\s+_before_order\(\)/.test(p.code), '');
+    check(
+      '🔴 Python：主体包 try/finally，后置在 finally（主体炸了清理也要跑）',
+      /try:[\s\S]{0,400}?finally:\s*\n\s+_after_order\(\)/.test(p.code),
+      ''
+    );
+    check(
+      '🔴 Python：前置变量声明成模块级 + global（跨函数共享）',
+      /loginResp = None/.test(p.code) && /global loginResp/.test(p.code),
+      ''
+    );
+
+    /* ---- 没有前置/后置时，产物与以前一致 ---- */
+    const plain = generateApiFlow({
+      lang: 'java',
+      testName: 'testPlain',
+      steps: [mkCall('下单', '/order', 'orderResp')]
+    });
+    check('没有前置时不生成 @BeforeMethod', plain.code.indexOf('@BeforeMethod') < 0, '');
+    check('没有后置时不生成 @AfterMethod', plain.code.indexOf('@AfterMethod') < 0, '');
+    check('没有前置时不生成字段', plain.code.indexOf('private Response') < 0, '');
+    check('老行为：仍然只有一个 @Test', (plain.code.match(/@Test/g) || []).length === 1, '');
+
+    /* ---- 只有前置、没有后置 ---- */
+    const onlyBefore = generateApiFlow({
+      lang: 'java',
+      testName: 'testOnlyBefore',
+      before: [mkCall('登录', '/login', 'loginResp')],
+      steps: [mkCall('下单', '/order', 'orderResp')]
+    });
+    check('只有前置：有 @BeforeMethod', onlyBefore.code.indexOf('@BeforeMethod') >= 0, '');
+    check('只有前置：没有 @AfterMethod', onlyBefore.code.indexOf('@AfterMethod') < 0, '');
+  }
 
   /* ============================================================
    * 汇总

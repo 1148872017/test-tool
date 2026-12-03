@@ -413,6 +413,58 @@ page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("登录").se
 >   文件里重复定义 / 这一批里又出现 / 缺 method 或 url / 内容没变。
 >   以前只报一个数字，看到「跳过 2」根本不知道是哪两条。
 
+### 接口流程积木：前置 / 主体 / 后置
+
+「代码生成 → 接口流程（积木）」的步骤列表分成三段：
+
+| 段 | 放什么 | 生成成 |
+|---|---|---|
+| **前置（准备）** | 登录、取 token、造数据 | Java `@BeforeMethod` |
+| **主体步骤** | 调用接口、提取、断言 | Java `@Test` |
+| **后置（清理）** | 删数据、登出 | Java `@AfterMethod` |
+
+**怎么往某一段加步骤**：点那一段标题旁的「+ 往这里加」，按钮变成「✓ 往这里加」后，
+再点左边的积木就加到这一段。默认是主体（老习惯不变）。
+
+**前置里定义的变量，主体能直接用**：
+
+```java
+private Response loginResp;   // 自动提升成字段
+private String token;
+
+@BeforeMethod
+public void beforeTestOrder() {
+    loginResp = given()...;              // 注意：没有 Response 前缀
+    token = loginResp.jsonPath().getString("$.token");
+}
+
+@Test
+public void testOrder() {
+    // 这里能直接用 token
+}
+```
+
+> 为什么必须提升成字段：`@BeforeMethod` 和 `@Test` 是两个方法，
+> 方法里的局部变量在另一个方法里看不见 —— 不提升就编译不过。
+
+**Python 用模块级全局变量**（没有「字段」概念）：
+
+```python
+loginResp = None
+token = None
+
+def _before_order():
+    global loginResp, token
+    ...
+
+def test_order():
+    _before_order()
+    try:
+        ...
+    finally:
+        _after_order()   # 主体炸了清理也要跑
+```
+
 ### 快速识别：链式定位会提示，不会静默导入
 
 「页面元素 → ⚡ 快速识别」支持手写定位（不只是 codegen 录制的）。

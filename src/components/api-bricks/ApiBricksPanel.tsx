@@ -82,7 +82,13 @@ type Props = {
    */
   packageName?: string;
   /** 每次变化都回报给调用方（配合 initialState 做跨视图保留） */
-  onStateChange?: (state: { steps: ApiBricksStep[]; baseUrl: string; testName: string }) => void;
+  onStateChange?: (state: {
+    steps: ApiBricksStep[];
+    before: ApiBricksStep[];
+    after: ApiBricksStep[];
+    baseUrl: string;
+    testName: string;
+  }) => void;
 };
 
 type Draft = {
@@ -90,6 +96,13 @@ type Draft = {
   params: Record<string, any>;
   editingIndex: number;
   key?: string;
+  /**
+   * 这一步属于哪一段（v0.76.0）。
+   *
+   * 新增时由「当前聚焦的段」决定；编辑时跟着原步骤走（不能改段，
+   * 否则「把前置改成主体」这种操作会让人以为拖错了）。
+   */
+  phase?: 'before' | 'main' | 'after';
 };
 
 /** 「结果」栏的头部样式（和 ui-bricks 面板保持一致） */
@@ -129,9 +142,33 @@ export default function ApiBricksPanel(props: Props) {
   const [steps, setSteps] = useState<ApiBricksStep[]>(() =>
     Array.isArray(boot.steps) ? boot.steps : []
   );
+  /**
+   * 前置 / 后置（v0.76.0）。
+   *
+   * 为什么是**两个独立数组**而不是给 steps 加 phase 字段：
+   *   生成器那边就是三段（before / steps / after），界面结构跟着数据走最省心；
+   *   加 phase 字段的话，每次增删改都要判断「这个操作该作用在哪一段」，
+   *   而拖拽排序跨段时语义又很模糊（把前置拖到主体里算不算？）。
+   *
+   * 代价：三套增删改。所以下面把「增删改移」抽成了带 target 参数的函数。
+   */
+  const [beforeSteps, setBeforeSteps] = useState<ApiBricksStep[]>(() =>
+    Array.isArray(boot.before) ? boot.before : []
+  );
+  const [afterSteps, setAfterSteps] = useState<ApiBricksStep[]>(() =>
+    Array.isArray(boot.after) ? boot.after : []
+  );
   const [baseUrl, setBaseUrl] = useState(() => String(boot.baseUrl || ''));
   const [testName, setTestName] = useState(() => String(boot.testName || ''));
   const [draft, setDraft] = useState<Draft | null>(null);
+  /**
+   * 当前「往哪一段加」（v0.76.0）。
+   *
+   * 为什么需要它：点积木时得知道加到前置还是主体。
+   * 默认 main —— 老用户的操作路径完全不变（点积木 → 加到主体）。
+   * 想加前置就点前置区的「+ 加一步」，那个按钮会把这里切成 before。
+   */
+  const [addPhase, setAddPhase] = useState<'before' | 'main' | 'after'>('main');
   const [error, setError] = useState('');
   const [dragIdx, setDragIdx] = useState(-1);
   /** null = 跟着生成器走；字符串 = 用户手改过（步骤一变就重置） */
@@ -157,19 +194,30 @@ export default function ApiBricksPanel(props: Props) {
   const [flowWarn, setFlowWarn] = useState(false);
 
   /** 全部可用变量（提取 / 断言 / 插入变量的下拉都从这里出） */
-  const allVars = useMemo(() => collectVariables(steps), [steps]);
+  /*
+   * 变量下拉要包含**前置**里定义的（v0.76.0）。
+   * 漏了的话，前置提取的 token 在主体步骤的下拉里根本选不到 ——
+   * 用户只能手打变量名，打错就是运行时才炸。
+   * 后置放最后：它读得到前面所有变量，但不该给前面提供变量。
+   */
+  const allVars = useMemo(
+    () => collectVariables(beforeSteps.concat(steps, afterSteps)),
+    [beforeSteps, steps, afterSteps]
+  );
 
   /** 实时预览：步骤 / 语言 / BaseUrl / 方法名任意一项变了立刻重算 */
   const gen = useMemo(
     () =>
       generateApiFlow({
         steps: toGeneratorSteps(steps),
+        before: toGeneratorSteps(beforeSteps),
+        after: toGeneratorSteps(afterSteps),
         lang,
         baseUrl,
         testName,
         packageName
       }),
-    [steps, lang, baseUrl, testName, packageName]
+    [steps, beforeSteps, afterSteps, lang, baseUrl, testName, packageName]
   );
 
   // 代码变了就把手改的内容交还给生成器（否则用户改一次，后面所有步骤都停在旧文本上）
@@ -273,8 +321,8 @@ export default function ApiBricksPanel(props: Props) {
 
   // 步骤 / BaseUrl / 方法名变了就回报（调用方用它做跨视图保留）
   useEffect(() => {
-    if (onStateChange) onStateChange({ steps, baseUrl, testName });
-  }, [steps, baseUrl, testName]);
+    if (onStateChange) onStateChange({ steps, before: beforeSteps, after: afterSteps, baseUrl, testName });
+  }, [steps, beforeSteps, afterSteps, baseUrl, testName]);
 
   /** v0.63：从「流程模板」跳过来时自动载入那一条（只生效一次，见 UI 侧同一段注释） */
   const appliedOpenFlow = useRef(false);
@@ -289,16 +337,24 @@ export default function ApiBricksPanel(props: Props) {
   /* ---------------- 步骤增删改移 ---------------- */
 
   const openNew = (action: any) => {
-    setDraft({ actionId: action.id, params: stepDefaults(action), editingIndex: -1 });
+    setDraft({
+      actionId: action.id,
+      params: stepDefaults(action),
+      editingIndex: -1,
+      /* 加到当前聚焦的那一段（默认 main，老行为不变） */
+      phase: addPhase
+    });
     setError('');
   };
 
-  const openEdit = (step: ApiBricksStep, index: number) => {
+  const openEdit = (step: ApiBricksStep, index: number, phase?: 'before' | 'main' | 'after') => {
     setDraft({
       actionId: step.actionId,
       params: Object.assign({}, step.params),
       editingIndex: index,
-      key: step.key
+      key: step.key,
+      /* 编辑时跟着原步骤走：不能靠 addPhase，否则「点前置里的步骤」会改到主体去 */
+      phase: phase || 'main'
     });
     setError('');
   };
@@ -350,7 +406,15 @@ export default function ApiBricksPanel(props: Props) {
       actionId: draft.actionId,
       params: Object.assign({}, draft.params)
     };
-    setSteps((prev) =>
+    /*
+     * 按 phase 写进对应的数组（v0.76.0）。
+     *
+     * 编辑（editingIndex >= 0）只改**本段**里的那一条 —— 因为 openEdit 传进来的
+     * phase 就是这条步骤原来所在的段，不会串到别的段去。
+     */
+    const phase = draft.phase || 'main';
+    const setter = phase === 'before' ? setBeforeSteps : phase === 'after' ? setAfterSteps : setSteps;
+    setter((prev) =>
       draft.editingIndex >= 0
         ? prev.map((s, i) => (i === draft.editingIndex ? step : s))
         : prev.concat([step])
@@ -387,6 +451,8 @@ export default function ApiBricksPanel(props: Props) {
 
   const clearAll = () => {
     setSteps([]);
+    setBeforeSteps([]);
+    setAfterSteps([]);
     setManual(null);
     setDraft(null);
     setError('');
@@ -408,6 +474,144 @@ export default function ApiBricksPanel(props: Props) {
   const draftVars = draft
     ? collectVariables(steps, draft.editingIndex >= 0 ? draft.editingIndex : steps.length)
     : allVars;
+
+  /**
+   * 渲染一段步骤列表（v0.76.0）。
+   *
+   * 三段（前置 / 主体 / 后置）共用这一份渲染 —— 复制三遍的话，
+   * 以后改一个按钮就要改三处，迟早漏一处。
+   *
+   * @param list   这一段自己的步骤数组
+   * @param setter 对应的 setState
+   * @param label  段标题
+   * @param hint   段说明（空 = 不显示）
+   */
+  const renderStepList = (
+    list: ApiBricksStep[],
+    setter: React.Dispatch<React.SetStateAction<ApiBricksStep[]>>,
+    label: string,
+    hint: string,
+    phaseOf: 'before' | 'main' | 'after'
+  ) => {
+    const move = (i: number, delta: number) => {
+      const to = i + delta;
+      if (to < 0 || to >= list.length) return;
+      const next = list.slice();
+      const [x] = next.splice(i, 1);
+      next.splice(to, 0, x);
+      setter(next);
+    };
+    const remove = (i: number) => {
+      setter(list.filter((_, k) => k !== i));
+    };
+
+    return (
+      <div className="codegen-source" style={{ gap: 4 }}>
+        <div className="codegen-label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span>
+            {label + '（' + list.length + '）'}
+            {hint ? (
+              <span className="muted" style={{ fontSize: 11, marginLeft: 6, fontWeight: 400 }}>
+                {hint}
+              </span>
+            ) : null}
+          </span>
+          {/*
+            点这里 = 把「往哪一段加」切到本段（v0.76.0）。
+            为什么不做成「点积木时弹窗问加到哪」：那每次加步骤都要多一次点击，
+            而绝大多数步骤是加到主体的。用「先选段、再点积木」更顺。
+          */}
+          <Button
+            size="small"
+            type={addPhase === phaseOf ? 'primary' : 'default'}
+            onClick={() => setAddPhase(phaseOf)}
+            title={addPhase === phaseOf ? '当前往这一段加步骤' : '点这里，之后点的积木会加到这一段'}
+            style={{ fontSize: 11, height: 20, padding: '0 6px' }}
+          >
+            {addPhase === phaseOf ? '✓ 往这里加' : '+ 往这里加'}
+          </Button>
+        </div>
+        {list.length ? (
+          <div style={{ flex: 1, overflowY: 'auto', minHeight: 0 }}>
+            {list.map((st, i) => (
+              <div
+                key={st.key}
+                onClick={() => openEdit(st, i, phaseOf)}
+                title="点击修改参数"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '3px 4px',
+                  borderRadius: 6,
+                  cursor: 'pointer',
+                  border: '1px solid transparent'
+                }}
+              >
+                <span className="muted" style={{ fontSize: 11, width: 16 }}>
+                  {i + 1}.
+                </span>
+                <span
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: 12,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  {summarizeStep(st)}
+                </span>
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<ArrowUpOutlined />}
+                  disabled={i === 0}
+                  aria-label={'上移第 ' + (i + 1) + ' 步'}
+                  title="上移"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    move(i, -1);
+                  }}
+                />
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<ArrowDownOutlined />}
+                  disabled={i === list.length - 1}
+                  aria-label={'下移第 ' + (i + 1) + ' 步'}
+                  title="下移"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    move(i, 1);
+                  }}
+                />
+                <Button
+                  size="small"
+                  type="text"
+                  danger
+                  icon={<DeleteOutlined />}
+                  aria-label={'删除第 ' + (i + 1) + ' 步'}
+                  title="删除"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    remove(i);
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <Empty
+            description="点左边积木加一步"
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            style={{ marginTop: 12 }}
+          />
+        )}
+      </div>
+    );
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 0 }}>
@@ -532,103 +736,37 @@ export default function ApiBricksPanel(props: Props) {
           })}
         </div>
 
-        {/* 已选步骤 */}
-        <div className="codegen-source" style={{ gap: 4 }}>
-          <div className="codegen-label">{'已选步骤（' + steps.length + '）'}</div>
-          {steps.length ? (
-            <div style={{ flex: 1, overflowY: 'auto', minHeight: 0 }}>
-              {steps.map((s, i) => (
-                <div
-                  key={s.key}
-                  draggable
-                  onDragStart={() => setDragIdx(i)}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={() => {
-                    dropAt(dragIdx, i);
-                    setDragIdx(-1);
-                  }}
-                  onClick={() => openEdit(s, i)}
-                  title="点击修改参数；按住可拖动排序"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '3px 4px',
-                    borderRadius: 6,
-                    cursor: 'pointer',
-                    background: dragIdx === i ? '#eef4ff' : 'transparent',
-                    border: '1px solid transparent'
-                  }}
-                >
-                  <span className="muted" style={{ fontSize: 11, width: 16 }}>
-                    {i + 1}.
-                  </span>
-                  <span
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      fontSize: 12,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap'
-                    }}
-                  >
-                    {summarizeStep(s)}
-                  </span>
-                  {/*
-                    整行是「点开修改 / 拖动排序」的容器，里面的三个图标按钮必须各自有名字：
-                    读屏只念「按钮」的话，一二三步的上下移完全分不出来。
-                    title 只是鼠标悬停提示，键盘和触屏看不到，所以两个都给，名字里带上第几步。
-                  */}
-                  <Button
-                    size="small"
-                    type="text"
-                    icon={<ArrowUpOutlined />}
-                    disabled={i === 0}
-                    aria-label={'上移第 ' + (i + 1) + ' 步'}
-                    title="上移"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      moveStep(i, -1);
-                    }}
-                  />
-                  <Button
-                    size="small"
-                    type="text"
-                    icon={<ArrowDownOutlined />}
-                    disabled={i === steps.length - 1}
-                    aria-label={'下移第 ' + (i + 1) + ' 步'}
-                    title="下移"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      moveStep(i, 1);
-                    }}
-                  />
-                  <Button
-                    size="small"
-                    type="text"
-                    danger
-                    icon={<DeleteOutlined />}
-                    aria-label={'删除第 ' + (i + 1) + ' 步'}
-                    title="删除"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeStep(i);
-                    }}
-                  />
-                </div>
-              ))}
-            </div>
-          ) : (
-            <Empty
-              description="点左边积木加一步"
-              image={Empty.PRESENTED_IMAGE_SIMPLE}
-              style={{ marginTop: 24 }}
-            />
-          )}
-          <Button size="small" onClick={clearAll} disabled={!steps.length}>
-            清空
-          </Button>
+        {/*
+          三段（v0.76.0）：前置 / 主体 / 后置。
+
+          为什么分成三块而不是一个列表加标签：
+            用户要一眼看出「哪些是准备工作、哪些是真正的用例、哪些是收尾」。
+            混在一个列表里，前置和主体长得一模一样，很容易把断言写进前置里。
+
+          ⚠️ 布局：这三段都在**第二栏内部**纵向排列，所以外面要包一层 flex column。
+             直接平铺会让它们变成 grid 的三个格子（跑到第三栏去），
+             实测就是「后置被挤到左下角、和积木库重叠」。
+        */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0, overflowY: 'auto' }}>
+          {renderStepList(beforeSteps, setBeforeSteps, '前置（准备）', '登录 / 取 token / 造数据', 'before')}
+
+          {renderStepList(steps, setSteps, '主体步骤', '', 'main')}
+
+          {renderStepList(afterSteps, setAfterSteps, '后置（清理）', '删数据 / 登出', 'after')}
+
+          <div style={{ display: 'flex', gap: 6 }}>
+            <Button
+              size="small"
+              onClick={() => {
+                setSteps([]);
+                setBeforeSteps([]);
+                setAfterSteps([]);
+              }}
+              disabled={!steps.length && !beforeSteps.length && !afterSteps.length}
+            >
+              清空全部
+            </Button>
+          </div>
         </div>
 
         {/* 生成结果 */}
